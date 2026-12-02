@@ -159,6 +159,11 @@ func TestPiFixtureProcess(t *testing.T) {
 			fmt.Fprintln(os.Stdout, line)
 		}
 	}
+	state := read()
+	if state.ID != stateID || state.Type != "get_state" {
+		os.Exit(4)
+	}
+	write(`{"type":"response","id":"muxlio-state","command":"get_state","success":true,"data":{"model":{"provider":"fixture","id":"fixture-model","name":"Fixture Label"}}}`)
 	prompt := read()
 	if prompt.ID != promptID || prompt.Type != "prompt" || prompt.Message == nil {
 		os.Exit(4)

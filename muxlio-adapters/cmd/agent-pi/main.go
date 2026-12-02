@@ -46,7 +46,7 @@ func execute(ctx context.Context, req *adapter.Request) adapter.Response {
 		adapter.AppendLogChunk("stderr", summary)
 		return fail(err)
 	}
-	args, err := invocationArgs(req.Params)
+	args, err := invocationArgs(req.Authorization, req.Params)
 	if err != nil {
 		return fail(err)
 	}

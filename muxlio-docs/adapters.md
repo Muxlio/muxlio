@@ -39,6 +39,16 @@ it explicitly in `executors` with operator authorization and host execution
 `progress` and `artifacts`; it requires trusted native execution and does not
 install or download Pi.
 
+Pi owns provider credentials, models, tools, extensions, MCP, compaction, and
+context windows. Configure them with Pi's normal CLI and files; map secrets
+through the worker's executor `env` / `secretEnv`. Optional workflow
+`params.provider` and `params.model` forward to Pi's native selectors only when
+listed in `authorization.allowedModels`. Otherwise the operator's default model
+applies. With trusted policy and `workspaceWrite`, Pi may load approved
+project-local `.pi` configuration; otherwise project overrides that require trust
+are ignored (`--no-approve`). See `muxlio-adapters/cmd/agent-pi/SPEC.md` for the
+executor-facing contract.
+
 ### Generic local agents — Agent Client Protocol (ACP)
 
 Executor: `agent/acp`.

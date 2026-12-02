@@ -55,6 +55,23 @@ func TestAuthorizationRejectsUnknownFields(t *testing.T) {
 	}
 }
 
+func TestAuthorizationAllowedModels(t *testing.T) {
+	for _, model := range []string{"anthropic/claude-sonnet", "local-qwen", "", "http://evil", "a/../b"} {
+		p := &AuthorizationPolicy{
+			Mode: "restricted", Network: "none", Isolation: "native",
+			AllowedModels: []string{model},
+		}
+		err := p.Validate()
+		if model == "anthropic/claude-sonnet" || model == "local-qwen" {
+			if err != nil {
+				t.Fatalf("rejected valid model %q: %v", model, err)
+			}
+		} else if err == nil {
+			t.Fatalf("accepted invalid model %q", model)
+		}
+	}
+}
+
 func TestAuthorizationRequiresExplicitGrants(t *testing.T) {
 	for _, raw := range []string{
 		`{"mode":"restricted","isolation":"native"}`,

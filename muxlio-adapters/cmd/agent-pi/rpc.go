@@ -19,6 +19,7 @@ import (
 
 const (
 	promptID        = "muxlio-prompt"
+	stateID         = "muxlio-state"
 	abortID         = "muxlio-abort"
 	maxFrameBytes   = 4 << 20
 	shutdownGrace   = 250 * time.Millisecond
@@ -37,8 +38,13 @@ type rpcRecord struct {
 	Command string `json:"command"`
 	Success *bool  `json:"success"`
 	Error   string `json:"error"`
-	Data    struct {
+	Data struct {
 		Disposition string `json:"disposition"`
+		Model       *struct {
+			Provider string `json:"provider"`
+			ID       string `json:"id"`
+			Name     string `json:"name"`
+		} `json:"model"`
 	} `json:"data"`
 	ParentToolCallID string       `json:"parentToolCallId"`
 	ToolCallID       string       `json:"toolCallId"`
@@ -80,8 +86,11 @@ func (m rpcMessage) text() (string, error) {
 type rpcRun struct {
 	accepted, active, ended, settled, retry bool
 	abortSent, abortReplied, streamed       bool
+	stateObserved, promptStarted            bool
+	beginPrompt                             func()
 	tools                                   map[string]bool
 	terminal                                rpcMessage
+	configuredModel, servedModel            string
 	firstOutputAt                           *time.Time
 	diagnostics                             diagnosticTail
 	availability                            *contract.Availability
@@ -107,6 +116,27 @@ func (r *rpcRun) response(record rpcRecord) error {
 		return errors.New("Pi RPC reply lacks a success flag")
 	}
 	switch {
+	case record.ID == stateID && record.Command == "get_state" && !r.stateObserved:
+		if !*record.Success {
+			return errors.New("Pi rejected a state observation request")
+		}
+		if record.Data.Model != nil {
+			r.configuredModel = record.Data.Model.Provider + "/" + record.Data.Model.ID
+			if record.Data.Model.Name != "" && record.Data.Model.Name != record.Data.Model.ID {
+				r.servedModel = record.Data.Model.Name
+			}
+			r.diagnostics.add("Pi configured model " + r.configuredModel)
+			if r.servedModel != "" {
+				r.diagnostics.add("Pi model name evidence present")
+			}
+		} else {
+			r.diagnostics.add("Pi did not report a configured model")
+		}
+		r.stateObserved = true
+		if !r.promptStarted && r.beginPrompt != nil {
+			r.beginPrompt()
+			r.promptStarted = true
+		}
 	case record.ID == promptID && record.Command == "prompt" && !r.accepted:
 		if !*record.Success {
 			r.availability = piAvailability(record.Error)
@@ -327,8 +357,11 @@ func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string) rpcResult {
 	wait := make(chan error, 1)
 	go func() { wait <- cmd.Wait() }()
 
-	write := sendCommand(stdin, rpcCommand{ID: promptID, Type: "prompt", Message: &prompt})
+	write := sendCommand(stdin, rpcCommand{ID: stateID, Type: "get_state"})
 	run := rpcRun{tools: make(map[string]bool)}
+	run.beginPrompt = func() {
+		write = sendCommand(stdin, rpcCommand{ID: promptID, Type: "prompt", Message: &prompt})
+	}
 	cancelSignal := ctx.Done()
 	interrupted := false
 	var deadline <-chan time.Time

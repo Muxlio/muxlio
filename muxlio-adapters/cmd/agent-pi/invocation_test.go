@@ -12,16 +12,18 @@ import (
 )
 
 func TestInvocationArgsPinRPCMode(t *testing.T) {
-	args, err := invocationArgs(nil)
+	auth := fixtureAuthorization()
+	args, err := invocationArgs(auth, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"--mode", "rpc", "--no-session", "--offline", "--no-approve"}
+	want := []string{"--mode", "rpc", "--no-session", "--offline", "--approve"}
 	if !reflect.DeepEqual(args, want) {
 		t.Fatalf("args = %v, want %v", args, want)
 	}
 	raw, _ := json.Marshal(map[string]string{"provider": "anthropic", "model": "claude-sonnet"})
-	args, err = invocationArgs(raw)
+	auth.AllowedModels = []string{"anthropic/claude-sonnet"}
+	args, err = invocationArgs(auth, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,18 +32,49 @@ func TestInvocationArgsPinRPCMode(t *testing.T) {
 	}
 }
 
+func TestInvocationRejectsUnauthorizedModelSelection(t *testing.T) {
+	auth := fixtureAuthorization()
+	raw, _ := json.Marshal(map[string]string{"model": "claude-sonnet"})
+	if _, err := invocationArgs(auth, raw); err == nil || !strings.Contains(err.Error(), "not authorized") {
+		t.Fatalf("unauthorized model accepted: %v", err)
+	}
+	auth.AllowedModels = []string{"openai/gpt-4"}
+	if _, err := invocationArgs(auth, raw); err == nil || !strings.Contains(err.Error(), "denied") {
+		t.Fatalf("denied model accepted: %v", err)
+	}
+}
+
 func TestInvocationRejectsRunnerOverrideAndIsolation(t *testing.T) {
+	auth := fixtureAuthorization()
 	cases := []json.RawMessage{
 		json.RawMessage(`{"program":"other","args":["-h"]}`),
 		json.RawMessage(`{"isolation":{"mode":"sandbox"}}`),
 		json.RawMessage(`{"execution":{"isolation":"container"}}`),
 		json.RawMessage(`{"provider":"anthropic"}`),
 		json.RawMessage(`{"model":"-nope"}`),
+		json.RawMessage(`{"model":"https://evil.example/m"}`),
+		json.RawMessage(`{"model":"$(touch pwned)"}`),
+		json.RawMessage(`{"model":"../secret"}`),
+		json.RawMessage(`{"configDir":"/tmp"}`),
 	}
 	for _, params := range cases {
-		if _, err := invocationArgs(params); err == nil {
+		if _, err := invocationArgs(auth, params); err == nil {
 			t.Fatalf("accepted %+v", params)
 		}
+	}
+}
+
+func TestInvocationProjectTrustFollowsPolicy(t *testing.T) {
+	restricted := &contract.AuthorizationPolicy{
+		Mode: "trusted", AllowedTools: []string{"*"}, AllowedCommands: []string{"*"},
+		WorkspaceWrite: false, Network: "allowed", Isolation: "native",
+	}
+	args, err := invocationArgs(restricted, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(args, []string{"--mode", "rpc", "--no-session", "--offline", "--no-approve"}) {
+		t.Fatalf("project trust: %v", args)
 	}
 }
 

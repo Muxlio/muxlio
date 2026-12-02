@@ -43,6 +43,8 @@ func piRPCScript(stream string) func(stream, stderr string, code int, scratch st
 			body.WriteString("'\n")
 		}
 		return fmt.Sprintf(`IFS= read -r _
+printf '%%s\n' '{"type":"response","id":"muxlio-state","command":"get_state","success":true,"data":{"model":{"provider":"fixture","id":"fixture-model","name":"Fixture Label"}}}'
+IFS= read -r _
 printf '%%s\n' '{"type":"response","id":"muxlio-prompt","command":"prompt","success":true,"data":{"disposition":"started"}}'
 %sprintf '%%s\n' '%s' >&2
 printf 'report' > '%s'

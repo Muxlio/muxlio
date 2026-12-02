@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"unicode"
 )
 
 // AuthorizationPolicy is supplied exclusively by the execution host operator.
@@ -15,6 +17,10 @@ type AuthorizationPolicy struct {
 	Mode            string   `json:"mode"`
 	AllowedTools    []string `json:"allowedTools,omitempty"`
 	AllowedCommands []string `json:"allowedCommands,omitempty"`
+	// AllowedModels lists explicit provider/model or model IDs workflows may
+	// select through adapter-specific parameters. Omitted selection stays on the
+	// operator's installed default.
+	AllowedModels []string `json:"allowedModels,omitempty"`
 	WorkspaceWrite  bool     `json:"workspaceWrite"`
 	Network         string   `json:"network"`
 	Isolation       string   `json:"isolation"`
@@ -61,6 +67,11 @@ func (p *AuthorizationPolicy) Validate() error {
 			return fmt.Errorf("empty authorized command")
 		}
 	}
+	for _, model := range p.AllowedModels {
+		if err := validateAllowedModelID(model); err != nil {
+			return err
+		}
+	}
 	if p.Mode != "restricted" && (!p.WorkspaceWrite || p.Network != "allowed" || len(p.AllowedTools) != 1 || p.AllowedTools[0] != "*" || len(p.AllowedCommands) != 1 || p.AllowedCommands[0] != "*") {
 		return fmt.Errorf("trusted and compatibility modes require explicit unrestricted tools, commands, writes and network")
 	}
@@ -77,7 +88,35 @@ func (p *AuthorizationPolicy) Summary() string {
 	}
 	summary := "execution-authorization mode=" + mode + " digest=sha256:" + hex.EncodeToString(digest[:])
 	if p != nil {
-		summary += fmt.Sprintf(" tools=%d commands=%d workspaceWrite=%t network=%s isolation=%s", len(p.AllowedTools), len(p.AllowedCommands), p.WorkspaceWrite, p.Network, p.Isolation)
+		summary += fmt.Sprintf(" tools=%d commands=%d models=%d workspaceWrite=%t network=%s isolation=%s",
+			len(p.AllowedTools), len(p.AllowedCommands), len(p.AllowedModels), p.WorkspaceWrite, p.Network, p.Isolation)
 	}
 	return summary
+}
+
+func validateAllowedModelID(value string) error {
+	if value == "" || strings.ContainsFunc(value, unicode.IsControl) {
+		return fmt.Errorf("empty authorized model")
+	}
+	if strings.ContainsAny(value, "`$") || strings.Contains(value, "://") {
+		return fmt.Errorf("invalid authorized model")
+	}
+	parts := strings.Split(value, "/")
+	if len(parts) > 2 {
+		return fmt.Errorf("invalid authorized model")
+	}
+	for _, part := range parts {
+		if part == "" || strings.HasPrefix(part, "-") || strings.Contains(part, "..") {
+			return fmt.Errorf("invalid authorized model")
+		}
+		for _, r := range part {
+			if r == '/' {
+				return fmt.Errorf("invalid authorized model")
+			}
+			if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '.' && r != '_' && r != '-' && r != ':' && r != '+' {
+				return fmt.Errorf("invalid authorized model")
+			}
+		}
+	}
+	return nil
 }

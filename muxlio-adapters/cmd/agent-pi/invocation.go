@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -27,10 +28,23 @@ type piParams struct {
 	} `json:"execution"`
 }
 
-func invocationArgs(raw json.RawMessage) ([]string, error) {
+func decodePiParams(raw json.RawMessage) (piParams, error) {
 	var p piParams
-	if len(raw) != 0 && json.Unmarshal(raw, &p) != nil {
-		return nil, fmt.Errorf("invalid Pi parameters")
+	if len(raw) == 0 {
+		return p, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&p); err != nil {
+		return piParams{}, fmt.Errorf("invalid Pi parameters")
+	}
+	return p, nil
+}
+
+func invocationArgs(auth *contract.AuthorizationPolicy, raw json.RawMessage) ([]string, error) {
+	p, err := decodePiParams(raw)
+	if err != nil {
+		return nil, err
 	}
 	if p.Program != "" || len(p.Args) != 0 {
 		return nil, fmt.Errorf("Pi parameters cannot select a runner executable or raw arguments")
@@ -42,9 +56,16 @@ func invocationArgs(raw json.RawMessage) ([]string, error) {
 	if p.Provider != "" && p.Model == "" {
 		return nil, fmt.Errorf("Pi provider requires an explicit model")
 	}
+	if err := authorizeModelSelection(auth, p.Provider, p.Model); err != nil {
+		return nil, err
+	}
 	// Offline disables automatic catalog refreshes. The operator's configured
 	// models and credentials still determine where generation runs.
-	args := []string{"--mode", "rpc", "--no-session", "--offline", "--no-approve"}
+	projectApproval := "--no-approve"
+	if auth != nil && auth.Mode == "trusted" && auth.WorkspaceWrite {
+		projectApproval = "--approve"
+	}
+	args := []string{"--mode", "rpc", "--no-session", "--offline", projectApproval}
 	for _, option := range []struct{ flag, value string }{
 		{"--provider", p.Provider},
 		{"--model", p.Model},
@@ -52,12 +73,61 @@ func invocationArgs(raw json.RawMessage) ([]string, error) {
 		if option.value == "" {
 			continue
 		}
-		if strings.HasPrefix(option.value, "-") || strings.ContainsFunc(option.value, unicode.IsControl) {
+		if err := validatePiSelectionValue(option.value); err != nil {
 			return nil, fmt.Errorf("invalid Pi %s value", option.flag)
 		}
 		args = append(args, option.flag, option.value)
 	}
 	return args, nil
+}
+
+func authorizeModelSelection(auth *contract.AuthorizationPolicy, provider, model string) error {
+	if provider == "" && model == "" {
+		return nil
+	}
+	if auth == nil || len(auth.AllowedModels) == 0 {
+		return fmt.Errorf("Pi model selection is not authorized by operator policy")
+	}
+	if modelAuthorized(auth.AllowedModels, provider, model) {
+		return nil
+	}
+	return fmt.Errorf("Pi model selection denied by operator policy")
+}
+
+func modelAuthorized(allowed []string, provider, model string) bool {
+	for _, entry := range allowed {
+		if parts := strings.SplitN(entry, "/", 2); len(parts) == 2 {
+			if parts[0] == provider && parts[1] == model {
+				return true
+			}
+			continue
+		}
+		if provider == "" && entry == model {
+			return true
+		}
+	}
+	return false
+}
+
+func validatePiSelectionValue(value string) error {
+	if value == "" || strings.HasPrefix(value, "-") || strings.ContainsFunc(value, unicode.IsControl) {
+		return fmt.Errorf("invalid")
+	}
+	if strings.ContainsAny(value, "`$") || strings.Contains(value, "://") || strings.Contains(value, "..") {
+		return fmt.Errorf("invalid")
+	}
+	if strings.Contains(value, "/") {
+		return fmt.Errorf("invalid")
+	}
+	if strings.HasPrefix(value, ".") {
+		return fmt.Errorf("invalid")
+	}
+	for _, r := range value {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '.' && r != '_' && r != '-' && r != ':' && r != '+' {
+			return fmt.Errorf("invalid")
+		}
+	}
+	return nil
 }
 
 func runnerChecks(binary string) []contract.ProbeCheck {
