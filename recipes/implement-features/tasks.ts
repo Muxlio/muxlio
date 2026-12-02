@@ -2,6 +2,7 @@ import { task, artifact } from '@muxlio/sdk';
 
 export const implement = task({
   executor: 'agent/any',
+  sessionAffinity: 'implementer',
   workspaceMode: 'shared-write',
   concurrencyKeys: ['implement-features-workspace'],
   task: `Implement the requested feature in the current workspace, following
@@ -16,6 +17,7 @@ delegate to another agent. Do not commit or push; the recipe creates local commi
 });
 export const review = task({
   executor: 'agent/any',
+  sessionAffinity: 'reviewer',
   workspaceMode: 'shared-write',
   concurrencyKeys: ['implement-features-workspace'],
   task: `Independently review the feature implementation. Read the implementation
@@ -31,6 +33,7 @@ creates local commits.`,
 
 export const fix = task({
   executor: 'agent/any',
+  sessionAffinity: 'implementer',
   workspaceMode: 'shared-write',
   concurrencyKeys: ['implement-features-workspace'],
   task: `Read the verification failure report provided in context. Determine root

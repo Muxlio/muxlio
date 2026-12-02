@@ -152,6 +152,34 @@ func TestCoordinatorRestartFencesAndHoldsUncertainDispatch(t *testing.T) {
 	}
 }
 
+func TestSessionBindingReservationCannotOverwriteReset(t *testing.T) {
+	st := openTemp(t)
+	runID := "run_sessions"
+	if err := st.CreateRun(&state.Run{ID: runID, WorkflowName: "batch"}); err != nil {
+		t.Fatal(err)
+	}
+	binding := state.SessionBinding{RunID: runID, LogicalKey: "conversation", Generation: 1,
+		State: state.SessionBindingPending, InFlightAttemptID: "attempt", UpdatedAt: time.Now().UTC()}
+	if err := st.CompareAndSaveSessionBinding(binding, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompareAndSaveSessionBinding(binding, nil); !errors.Is(err, state.ErrSessionBindingChanged) {
+		t.Fatalf("second creator should lose the reservation, got %v", err)
+	}
+	if _, err := st.ResetSessionBinding(runID, binding.LogicalKey, "operator changed configuration", "operator"); err != nil {
+		t.Fatal(err)
+	}
+	stale := binding
+	stale.State, stale.InFlightAttemptID = state.SessionBindingActive, ""
+	if err := st.CompareAndSaveSessionBinding(stale, &binding); !errors.Is(err, state.ErrSessionBindingChanged) {
+		t.Fatalf("stale completion should lose the generation fence, got %v", err)
+	}
+	got, err := st.GetSessionBinding(runID, binding.LogicalKey)
+	if err != nil || got.Generation != 2 || got.State != state.SessionBindingPending {
+		t.Fatalf("operator reset was lost, got %+v, %v", got, err)
+	}
+}
+
 func TestCompleteWorkerAssignmentChecksIdentityAndLeaseAtomically(t *testing.T) {
 	st := openTemp(t)
 	if err := st.CreateRun(&state.Run{ID: "run_complete", WorkflowName: "batch"}); err != nil {

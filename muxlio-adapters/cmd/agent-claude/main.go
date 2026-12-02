@@ -1,25 +1,9 @@
 // agent-claude adapter for muxlio.
 //
 // Reads an adapter.Request from stdin, invokes the Anthropic Claude CLI
-// non-interactively, collects declared output files and the final assistant
-// text, and writes an adapter.Response to stdout.
-//
-// Params (via node.params JSON):
-//
-//	model   string   Claude model name, e.g. "sonnet"; omitted uses the CLI default
-//
-// Special input port:
-//
-//	"feature"  map with title/spec/files — expanded inline into the prompt
-//
-// Built-in output port always populated:
-//
-//	"_text"    the last assistant text from the session
-//
-// claude CLI resolution order:
-//  1. $CLAUDE_CLI env var
-//  2. ~/.local/bin/claude
-//  3. claude on PATH
+// non-interactively (one-shot or persistent session create/resume), collects
+// declared output files and the final assistant text, and writes an
+// adapter.Response to stdout.
 package main
 
 import (
@@ -30,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/muxlio/muxlio-adapters/accounting"
 	"github.com/muxlio/muxlio-adapters/adapter"
@@ -71,17 +56,23 @@ func main() {
 		adapter.Fail("agent-claude: %v", err)
 	}
 
-	// --print          non-interactive scripted mode
-	// --output-format  stream-json for machine-readable streaming events
-	// --model          selects the model
-	// --verbose        required by stream-json in print mode
-	// --add-dir        allow declared outputs in the separate scratch directory
+	var observedVersion string
 	args, err := adapter.AuthorizeRunner(req, claudeCLI, func(p *contract.AuthorizationPolicy, version string) ([]string, error) {
-		return invocationArgs(p, version, model, req.WorkDir, prompt)
+		observedVersion = version
+		return sessionInvocationArgs(p, version, model, req.WorkDir, prompt, req.Session)
 	})
 	if err != nil {
 		adapter.Fail("agent-claude: %v", err)
 	}
+	runnerVersion := observedVersion
+	if runnerVersion == "" {
+		runnerVersion = adapter.CommandCheck(contract.ProbeVersion, claudeCLI, "--version").Version
+	}
+	sessionCtx, err := prepareClaudeSession(req, workDir, runnerVersion)
+	if err != nil {
+		adapter.Fail("agent-claude: %v", err)
+	}
+
 	cmd := exec.Command(claudeCLI, args...)
 	cmd.Dir = workDir
 	stderr := &tailBuffer{limit: 8 * 1024}
@@ -100,9 +91,64 @@ func main() {
 	var textChunks adapter.BoundedBuffer
 	var runErr string
 	completed := false
+	var observedSessionID string
+	var firstOutputAt *time.Time
+	var lastCumulativeState *claudeUsageState
+	var lastCumulative bool
+	markFirstOutput := func() {
+		if firstOutputAt == nil {
+			now := time.Now().UTC()
+			firstOutputAt = &now
+		}
+	}
+	observeSessionID := func(ev map[string]json.RawMessage) {
+		rawID, hasField := ev["session_id"]
+		if !hasField || len(rawID) == 0 || string(rawID) == "null" {
+			return
+		}
+		var sid string
+		if json.Unmarshal(rawID, &sid) != nil || strings.TrimSpace(sid) == "" {
+			if req.Session != nil {
+				runErr = appendFailure(runErr, "malformed claude session_id field")
+			}
+			return
+		}
+		if observedSessionID != "" && observedSessionID != sid {
+			runErr = appendFailure(runErr, fmt.Sprintf("conflicting claude session_id values (%q vs %q)", observedSessionID, sid))
+			return
+		}
+		observedSessionID = sid
+		_ = recorderReportSession(nil, sid, runnerVersion, req.Session == nil)
+	}
+
 	var confirmedTokens *contract.TokenMeasures
 	var confirmedCosts []contract.CostMeasure
 	recorder := accounting.NewRecorder()
+	observeSessionID = func(ev map[string]json.RawMessage) {
+		rawID, hasField := ev["session_id"]
+		if !hasField || len(rawID) == 0 || string(rawID) == "null" {
+			return
+		}
+		var sid string
+		if json.Unmarshal(rawID, &sid) != nil || strings.TrimSpace(sid) == "" {
+			if req.Session != nil {
+				runErr = appendFailure(runErr, "malformed claude session_id field")
+			}
+			return
+		}
+		if observedSessionID != "" && observedSessionID != sid {
+			runErr = appendFailure(runErr, fmt.Sprintf("conflicting claude session_id values (%q vs %q)", observedSessionID, sid))
+			return
+		}
+		observedSessionID = sid
+		_ = recorder.ReportSession(contract.AccountingSession{
+			ID:       sid,
+			Provider: "anthropic",
+			Source:   "claude-session",
+			Version:  runnerVersion,
+			Isolated: req.Session == nil,
+		})
+	}
 	if model != "" {
 		_ = recorder.ReportModel(contract.AccountingModel{ID: model, Role: "requested", Source: "adapter-params"})
 	}
@@ -131,16 +177,14 @@ func main() {
 
 		switch evType {
 		case "system":
+			observeSessionID(ev)
 			var selected string
 			if json.Unmarshal(ev["model"], &selected) == nil && selected != "" {
 				_ = recorder.ReportModel(contract.AccountingModel{ID: selected, Role: "selected", Source: "claude-init"})
 			}
-		// Claude Code CLI stream-json event types:
-		//   assistant  — carries message.content (array of content blocks or string)
-		//   text       — carries data.content (incremental text delta)
-		//   result     — terminal event, carries result/text/is_error/error
-		//   completion, done — alternative terminal signals
 		case "assistant":
+			observeSessionID(ev)
+			markFirstOutput()
 			var message struct {
 				Model string `json:"model"`
 			}
@@ -152,6 +196,7 @@ func main() {
 				adapter.CaptureAgentText(&textChunks, chunk)
 			}
 		case "text":
+			markFirstOutput()
 			var payload struct {
 				Content string `json:"content"`
 			}
@@ -162,8 +207,10 @@ func main() {
 				adapter.CaptureAgentText(&textChunks, payload.Content)
 			}
 		case "completion", "done":
+			observeSessionID(ev)
 			completed = true
 		case "result":
+			observeSessionID(ev)
 			var models map[string]json.RawMessage
 			if json.Unmarshal(ev["modelUsage"], &models) == nil {
 				for id := range models {
@@ -171,22 +218,29 @@ func main() {
 				}
 			}
 			completed = true
-			entry, decodeErr := claudeAccountingEntry(ev)
+			cumulative := isClaudeUsageCumulative(ev)
+			rawEntry, decodeErr := claudeAccountingEntry(ev)
 			if decodeErr != nil {
 				adapter.AppendLogChunk("stderr", "accounting-observation-rejected")
 			}
+			entry, cumState, deltaErr := resolveClaudeTurnAccounting(sessionCtx, req, rawEntry, cumulative)
+			if deltaErr != nil {
+				adapter.AppendLogChunk("stderr", "accounting-observation-rejected")
+			}
+			lastCumulative = cumulative
+			lastCumulativeState = cumState
 			if entry.Tokens != nil {
 				confirmedTokens = entry.Tokens
-			} else {
+			} else if !cumulative {
 				entry.Tokens = confirmedTokens
 			}
 			if len(entry.Costs) > 0 {
 				confirmedCosts = entry.Costs
-			} else {
+			} else if !cumulative {
 				entry.Costs = confirmedCosts
 			}
 			if entry.Tokens == nil && len(entry.Costs) == 0 {
-				// A result without usage or cost reports no accounting.
+				// A result without verifiable turn-scoped usage or cost reports no accounting.
 			} else if err := recorder.ReplaceScope("invocation", []accounting.Part{{Scope: "invocation", Entry: entry}}); err == nil {
 				if entry.Tokens != nil {
 					_ = recorder.SetCoverage(contract.AccountingKey{Kind: "tokens"}, "partial", "source-coverage-unverified")
@@ -198,7 +252,6 @@ func main() {
 					_ = publisher.Publish(*snapshot, true)
 				}
 			}
-			// Collect final text if not already streamed.
 			for _, key := range []string{"result", "text", "content"} {
 				var s string
 				if raw, ok := ev[key]; ok {
@@ -210,7 +263,6 @@ func main() {
 					}
 				}
 			}
-			// Detect terminal errors.
 			var isErr bool
 			_ = json.Unmarshal(ev["is_error"], &isErr)
 			if isErr {
@@ -246,6 +298,12 @@ func main() {
 	if !completed {
 		runErr = appendFailure(runErr, "claude stream ended without a terminal event")
 	}
+
+	sessionHandle, sessionErr := finalizeClaudeSession(sessionCtx, req, observedSessionID, completed, runErr, lastCumulativeState, lastCumulative)
+	if sessionErr != "" {
+		runErr = appendFailure(runErr, sessionErr)
+	}
+
 	finalAccounting, accountingErr := adapter.FinalizeAccounting(recorder, publisher)
 	if accountingErr != nil {
 		adapter.AppendLogChunk("stderr", "accounting-finalization-failed: confirmed progress remains partial")
@@ -254,18 +312,16 @@ func main() {
 		diagnostics := stderr.String() + "\n" + stdoutTail.String()
 		runErr = adapter.RunnerFailure(runErr, diagnostics, "claude auth login")
 		runErr = appendFailure(runErr, "stdout tail: "+stdoutTail.String())
-		// Preserve provider-reported usage from the terminal result event so
-		// failed attempts that still returned usage are recorded, not estimated
-		// as zero/unavailable. usage is nil when no result event was parsed.
 		if availability := adapter.ClassifyAuthenticationFailure(runErr, diagnostics); availability != nil {
 			adapter.FailWithAvailability(finalAccounting, availability, "agent-claude: %s", withStderr(runErr, stderr.String()))
 		}
 		adapter.FailWithAccounting(finalAccounting, "agent-claude: %s", withStderr(runErr, stderr.String()))
 	}
 
+	// Provider turn is confirmed completed. Preserve TurnCompleted + Session even
+	// when declared output files are missing or invalid so F04 commits the
+	// advanced native conversation handle while failing output validation.
 	outputs, missing, outputErrors := adapter.CollectOutputs(req)
-
-	// Always populate "_text" with the complete assistant response.
 	outputs["_text"] = map[string]any{
 		"mime": "text/plain",
 		"data": textChunks.String(),
@@ -279,8 +335,18 @@ func main() {
 		)
 	}
 
-	_ = adapter.WriteResponse(adapter.Response{Outputs: outputs, OutputErrors: outputErrors, Error: errMsg, Accounting: finalAccounting})
+	_ = adapter.WriteResponse(adapter.Response{
+		Outputs:       outputs,
+		OutputErrors:  outputErrors,
+		Error:         errMsg,
+		Accounting:    finalAccounting,
+		Session:       sessionHandle,
+		TurnCompleted: true,
+		FirstOutputAt: firstOutputAt,
+	})
 }
+
+func recorderReportSession(_ *accounting.Recorder, _, _ string, _ bool) error { return nil }
 
 // extractAssistantText pulls text from a "message" JSON blob.
 // Supports both a plain string content and an array of content blocks.
@@ -294,12 +360,10 @@ func extractAssistantText(raw json.RawMessage) []string {
 	if json.Unmarshal(raw, &msg) != nil {
 		return nil
 	}
-	// Try plain string.
 	var s string
 	if json.Unmarshal(msg.Content, &s) == nil && s != "" {
 		return []string{s}
 	}
-	// Try array of content blocks.
 	var blocks []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
@@ -316,13 +380,10 @@ func extractAssistantText(raw json.RawMessage) []string {
 	return chunks
 }
 
-// buildPrompt constructs the full prompt from the request, expanding the
-// optional "feature" input and declaring output file paths.
 func buildPrompt(req *adapter.Request) (string, error) {
 	return adapter.ComposePrompt(req)
 }
 
-// resolveClaudeCLI returns the path to the Claude CLI executable.
 func resolveClaudeCLI() string {
 	if v := os.Getenv("CLAUDE_CLI"); v != "" {
 		return v
@@ -340,7 +401,6 @@ func resolveClaudeCLI() string {
 	return filepath.Join(home, ".local", "bin", "claude")
 }
 
-// tailBuffer retains only the most recent limit bytes written to it.
 type tailBuffer struct {
 	data  []byte
 	limit int

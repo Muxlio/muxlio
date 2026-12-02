@@ -20,6 +20,14 @@ func invocationArgs(p *contract.AuthorizationPolicy, version, model, scratch, pr
 	return args, nil
 }
 
+func sessionInvocationArgs(args []string, resumeID string) []string {
+	if resumeID == "" {
+		return args
+	}
+	pos := len(args) - 2 // Insert before the prompt separator.
+	return append(args[:pos:pos], append([]string{"--resume-id=" + resumeID}, args[pos:]...)...)
+}
+
 func runnerChecks(binary string, authArgs ...string) []contract.ProbeCheck {
 	return adapter.RunnerLoginGuidance(adapter.RunnerChecks(binary, authArgs...), "kiro-cli login")
 }

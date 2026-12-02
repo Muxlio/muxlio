@@ -72,6 +72,7 @@ func Validate(p *Plan) (errs []ValidationError) {
 	}
 
 	errs = append(errs, p.validateCollections()...)
+	errs = append(errs, validateSessionAffinities(p)...)
 
 	// Validate each subgraph.
 	names := make([]string, 0, len(p.Subgraphs))

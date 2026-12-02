@@ -5,9 +5,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/muxlio/muxlio-adapters/contract"
@@ -19,12 +21,26 @@ const SessionEnvironmentLabel = "muxlio.dev/session-environment"
 // SessionEnvironment identifies local state storage and operator configuration.
 // No credential values or provider-specific details leave the worker.
 func (s *ScriptExecutor) SessionEnvironment() string {
+	envID := os.Getenv("MUXLIO_ENVIRONMENT_ID")
 	host, _ := os.Hostname()
 	home := s.AgentHome
 	if home == "" {
 		home, _ = os.UserHomeDir()
 	}
-	raw, _ := json.Marshal([]any{host, s.workBase, s.adapterDir, home, s.Workspace, s.WorkerEnv, s.Executors})
+	envKeys := func(env map[string]string) []string {
+		keys := make([]string, 0, len(env))
+		for key := range env {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		return keys
+	}
+	config := make(map[string]any, len(s.Executors))
+	for name, executor := range s.Executors {
+		config[name] = []any{executor.Authorization, executor.Allow, executor.ExecutablePath,
+			executor.ExecutableSHA256, envKeys(executor.Env), executor.SecretEnv, executor.SessionConfigRevision}
+	}
+	raw, _ := json.Marshal([]any{envID, host, s.workBase, s.adapterDir, home, s.Workspace, envKeys(s.WorkerEnv), config})
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }
 
@@ -55,9 +71,74 @@ type sessionRecord struct {
 	Workspace       string                 `json:"workspace"`
 }
 
+type localSessionTurnIntent struct {
+	AttemptID string    `json:"attemptId"`
+	Executor  string    `json:"executor"`
+	Mode      string    `json:"mode"`
+	SessionID string    `json:"sessionId,omitempty"`
+	StartedAt time.Time `json:"startedAt"`
+}
+
+type localSessionTurnReceipt struct {
+	AttemptID         string                  `json:"attemptId"`
+	Executor          string                  `json:"executor"`
+	Mode              string                  `json:"mode"`
+	Handle            *contract.SessionHandle `json:"handle,omitempty"`
+	ProviderCompleted bool                    `json:"providerCompleted"`
+	RecordedAt        time.Time               `json:"recordedAt"`
+	Completion        *remoteCompletion       `json:"completion,omitempty"`
+}
+
 func (s *ScriptExecutor) sessionPath(executor, id string) string {
 	key := sha256.Sum256([]byte(executor + "\x00" + id))
 	return filepath.Join(s.workBase, "sessions", fmt.Sprintf("%x.json", key))
+}
+
+func (s *ScriptExecutor) sessionIntentPath(attemptID string) string {
+	if attemptID == "" {
+		return ""
+	}
+	return filepath.Join(s.workBase, "session-intents", safePathPart(attemptID)+".json")
+}
+
+func (s *ScriptExecutor) sessionReceiptPath(attemptID string) string {
+	if attemptID == "" {
+		return ""
+	}
+	return filepath.Join(s.workBase, "session-receipts", safePathPart(attemptID)+".json")
+}
+
+func writeAtomicWorkerJSON(path string, v any) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".worker-state-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(raw)
+	syncErr := tmp.Sync()
+	closeErr := tmp.Close()
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 // executeSession fences local mutable state across attempts and processes.
@@ -78,8 +159,8 @@ func (s *ScriptExecutor) executeSession(req ExecuteRequest) (ExecuteResult, erro
 	}
 	if req.Session == nil {
 		result, err := s.execute(req)
-		if result.Session != nil {
-			return ExecuteResult{Error: "adapter returned an unsolicited persistent session"}, nil
+		if result.Session != nil || result.SessionUnavailable {
+			return ExecuteResult{Error: "adapter returned unsolicited session metadata"}, nil
 		}
 		return result, err
 	}
@@ -102,6 +183,13 @@ func (s *ScriptExecutor) executeSession(req ExecuteRequest) (ExecuteResult, erro
 			return ExecuteResult{Error: err.Error()}, nil
 		}
 	}
+	authorization := s.Executors[req.Executor].Authorization
+	if len(req.SecretRefs) != 0 && s.Executors[req.Executor].SessionConfigRevision == "" {
+		return ExecuteResult{Error: "persistent session credential bindings require an operator sessionConfigRevision"}, nil
+	}
+	if (params.Isolation != nil && params.Isolation.Mode == "required") || (authorization != nil && authorization.Isolation == "required") {
+		return ExecuteResult{Error: "persistent session cannot be dispatched under per-attempt scratch-only isolation; configure a persistent session environment or fresh stateless policy"}, nil
+	}
 	invocation, _ := json.Marshal([]any{req.Workspace, req.WorkspaceMode, params.Isolation})
 	invocationEnvironment := fmt.Sprintf("%x", sha256.Sum256(invocation))
 	owner := s.sessionOwner()
@@ -121,6 +209,7 @@ func (s *ScriptExecutor) executeSession(req ExecuteRequest) (ExecuteResult, erro
 	defer cancel()
 	req.Context = ctx
 	var path string
+	var priorRecordBytes []byte
 	var release func()
 	multiplex := manifest.Supports(contract.CapabilitySessionMultiplex)
 	if req.Session.Mode == "resume" {
@@ -142,23 +231,59 @@ func (s *ScriptExecutor) executeSession(req ExecuteRequest) (ExecuteResult, erro
 		if !time.Now().Before(handle.ExpiresAt) {
 			return ExecuteResult{Error: "session expired"}, nil
 		}
+		priorRecordBytes = raw
 		if !multiplex {
 			if err := os.Remove(path); err != nil {
 				return ExecuteResult{}, err
 			}
 		}
 	}
+	intentPath := s.sessionIntentPath(req.AttemptID)
+	sessionIDForIntent := ""
+	if req.Session.Handle != nil {
+		sessionIDForIntent = req.Session.Handle.ID
+	}
+	if err := writeAtomicWorkerJSON(intentPath, localSessionTurnIntent{
+		AttemptID: req.AttemptID,
+		Executor:  req.Executor,
+		Mode:      req.Session.Mode,
+		SessionID: sessionIDForIntent,
+		StartedAt: time.Now().UTC(),
+	}); err != nil {
+		if len(priorRecordBytes) != 0 && !multiplex {
+			_ = os.WriteFile(path, priorRecordBytes, 0o600)
+		}
+		return ExecuteResult{Error: "persisting session turn intent: " + err.Error()}, nil
+	}
+
 	result, err := s.execute(req)
 	fail := func(message string) (ExecuteResult, error) {
-		// A shared lock means other turns still rely on this checkpoint.
-		if path != "" && !(multiplex && req.Session.Mode == "resume") {
+		if result.WorkerStartedAt == nil && path != "" && len(priorRecordBytes) > 0 && !multiplex {
+			// Launch never happened; restore the pre-turn checkpoint so a safe
+			// pre-launch failure does not destroy a valid prior conversation.
+			_ = os.WriteFile(path, priorRecordBytes, 0o600)
+			_ = os.Remove(intentPath)
+		} else if path != "" && !(multiplex && req.Session.Mode == "resume") {
 			_ = os.Remove(path)
 		}
 		result.Session = nil
+		result.SessionUnavailable = false
+		result.TurnCompleted = false
 		result.Error = message
 		return result, err
 	}
-	if err != nil || result.Error != "" {
+	if result.SessionUnavailable {
+		if req.Session.Mode != "create" || !req.Session.AllowStateless || result.Session != nil || result.TurnCompleted || result.SessionID != "" || len(result.AcknowledgedInputs) != 0 {
+			return fail("adapter returned invalid stateless fallback metadata")
+		}
+		if removeErr := os.Remove(intentPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			return fail("clearing stateless fallback intent: " + removeErr.Error())
+		}
+		return result, err
+	}
+	// Preserve session continuity on confirmed provider turn completion even when
+	// downstream declared output collection fails (e.g. missing output file).
+	if err != nil || (result.Error != "" && !result.TurnCompleted) {
 		return fail(result.Error)
 	}
 	if result.Session == nil {
@@ -167,6 +292,7 @@ func (s *ScriptExecutor) executeSession(req ExecuteRequest) (ExecuteResult, erro
 	handle := *result.Session
 	handle.OwnerWorker, handle.OwnerEnvironment = owner, environment
 	result.Session = &handle
+	result.TurnCompleted = true
 	if err := handle.Validate(); err != nil {
 		return fail(err.Error())
 	}
@@ -181,26 +307,46 @@ func (s *ScriptExecutor) executeSession(req ExecuteRequest) (ExecuteResult, erro
 		release, err = lockSession(ctx, path+".lock", false)
 		if err != nil {
 			result.Session = nil
+			result.TurnCompleted = false
 			result.Error = err.Error()
 			return result, nil
 		}
 		defer release()
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			result.Session = nil
+			result.TurnCompleted = false
 			result.Error = "adapter returned an existing session for create"
 			return result, nil
 		}
 	}
-	if multiplex && req.Session.Mode == "resume" {
-		return result, nil
+	if !(multiplex && req.Session.Mode == "resume") {
+		record := sessionRecord{Environment: invocationEnvironment, ExecutorVersion: manifest.ExecutorVersion, Handle: handle, Instance: s.sessionInstance, Workspace: req.Workspace}
+		if err := writeAtomicWorkerJSON(path, record); err != nil {
+			return fail(err.Error())
+		}
 	}
-	record := sessionRecord{Environment: invocationEnvironment, ExecutorVersion: manifest.ExecutorVersion, Handle: handle, Instance: s.sessionInstance, Workspace: req.Workspace}
-	raw, err := json.Marshal(record)
-	if err != nil {
-		return fail(err.Error())
+	receipt := localSessionTurnReceipt{
+		AttemptID:         req.AttemptID,
+		Executor:          req.Executor,
+		Mode:              req.Session.Mode,
+		Handle:            &handle,
+		ProviderCompleted: true,
+		RecordedAt:        time.Now().UTC(),
 	}
-	if err := os.WriteFile(path, raw, 0600); err != nil {
-		return fail(err.Error())
+	if a := req.sessionAssignment; a != nil {
+		receipt.Completion = &remoteCompletion{
+			AssignmentID: a.AssignmentID, RunID: a.RunID, ActivationID: a.ActivationID,
+			AttemptID: a.AttemptID, CoordinatorEpoch: a.CoordinatorEpoch, Generation: a.Generation,
+			State: "failed", Session: &handle, TurnCompleted: true, EvidenceOnly: true,
+			FirstOutputAt: result.FirstOutputAt, WorkerStartedAt: result.WorkerStartedAt,
+			Error: &remoteError{Code: "session_outputs_unavailable", Message: "provider turn completed before the worker could persist its workflow outputs"},
+		}
+	}
+	if err := writeAtomicWorkerJSON(s.sessionReceiptPath(req.AttemptID), receipt); err != nil {
+		return fail("persisting session turn receipt: " + err.Error())
+	}
+	if intentPath != "" {
+		_ = os.Remove(intentPath)
 	}
 	return result, nil
 }

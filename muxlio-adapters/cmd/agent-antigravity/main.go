@@ -77,8 +77,18 @@ func main() {
 	// --dangerously-skip-permissions  allow tool execution without per-tool confirmation
 	// --add-dir                       grant access to per-attempt scratch directory for outputs
 	// --model                         selects the model
+	var sessionRunnerVersion string
 	args, err := adapter.AuthorizeRunner(req, antigravityCLI, func(p *contract.AuthorizationPolicy, version string) ([]string, error) {
-		return invocationArgs(p, version, model, req.WorkDir, prompt)
+		sessionRunnerVersion = version
+		resumeID, err := adapter.NativeResumeID(req, version)
+		if err != nil {
+			return nil, err
+		}
+		args, err := invocationArgs(p, version, model, req.WorkDir, prompt)
+		if err != nil {
+			return nil, err
+		}
+		return sessionInvocationArgs(args, resumeID), nil
 	})
 	if err != nil {
 		adapter.Fail("agent-antigravity: %v", err)
@@ -107,6 +117,7 @@ func main() {
 	usageSource := ""
 	conversationID := ""
 	conversationConflict := false
+	nativeID := ""
 	accountingRecorder := adapter.NewTokenRecorder("antigravity-stream")
 	accountingRejectionLogged := false
 	reportAccountingRejection := func(err error) {
@@ -143,6 +154,21 @@ func main() {
 		}
 		var evType string
 		_ = json.Unmarshal(typeRaw, &evType)
+
+		var nativeIdentity struct {
+			ID string `json:"conversation_id"`
+		}
+		switch evType {
+		case "init":
+			_ = json.Unmarshal(ev["conversation_id"], &nativeIdentity.ID)
+		case "step_update", "result":
+			_ = json.Unmarshal(ev[evType], &nativeIdentity)
+		}
+		if err := adapter.ObserveNativeSessionID(req, &nativeID, nativeIdentity.ID); err != nil {
+			_ = cmd.Process.Kill()
+			runErr = appendFailure(runErr, err.Error())
+			break
+		}
 
 		if evType == "init" {
 			var selected string
@@ -208,14 +234,18 @@ func main() {
 					}
 				}
 			}
-			reported, usageErr := antigravityTokenCounters(ev["usage"])
-			if usageErr == nil && reported == nil {
-				reported, usageErr = antigravityTokenCounters(ev["stats"])
-			}
-			reportAccountingRejection(usageErr)
+			// Terminal summaries may cover the whole conversation. On
+			// resume only collect usage from fresh step updates.
+			if req.Session == nil || req.Session.Mode != "resume" {
+				reported, usageErr := antigravityTokenCounters(ev["usage"])
+				if usageErr == nil && reported == nil {
+					reported, usageErr = antigravityTokenCounters(ev["stats"])
+				}
+				reportAccountingRejection(usageErr)
 
-			if err := accountingRecorder.Replace(reported); err != nil {
-				reportAccountingRejection(err)
+				if err := accountingRecorder.Replace(reported); err != nil {
+					reportAccountingRejection(err)
+				}
 			}
 			// Collect final text if not already streamed.
 			for _, key := range []string{"result", "response", "text", "content"} {
@@ -231,7 +261,7 @@ func main() {
 			}
 			var status string
 			_ = json.Unmarshal(ev["status"], &status)
-			if strings.EqualFold(status, "error") {
+			if strings.EqualFold(status, "error") || (req.Session != nil && !strings.EqualFold(status, "success")) {
 				runErr = appendFailure(runErr, "antigravity reported a terminal error")
 			}
 			if raw, ok := ev["error"]; ok && len(raw) > 0 && string(raw) != "null" {
@@ -318,7 +348,7 @@ func main() {
 		runErr = appendFailure(runErr, "stream ended without a completion event")
 	}
 	if conversationID != "" && !conversationConflict {
-		_ = accountingRecorder.ReportSession(contract.AccountingSession{ID: conversationID, Provider: "google", Source: "antigravity-init", Version: runnerVersion, Isolated: true})
+		_ = accountingRecorder.ReportSession(contract.AccountingSession{ID: conversationID, Provider: "google", Source: "antigravity-init", Version: runnerVersion, Isolated: req.Session == nil || req.Session.Mode == "create"})
 	}
 	reason := "headless-monetary-source-unverified"
 	if runnerVersion == "1.5.6" {
@@ -341,6 +371,10 @@ func main() {
 		adapter.FailWithAccounting(finalAccounting, "agent-antigravity: %s", withStderr(runErr, stderr.String()))
 	}
 
+	handle, err := adapter.NativeSessionResult(req, sessionRunnerVersion, nativeID)
+	if err != nil {
+		adapter.FailWithAccounting(finalAccounting, "agent-antigravity: %v", err)
+	}
 	outputs, missing, outputErrors := adapter.CollectOutputs(req)
 
 	// Always populate "_text" with the complete assistant response.
@@ -357,7 +391,7 @@ func main() {
 		)
 	}
 
-	_ = adapter.WriteResponse(adapter.Response{Outputs: outputs, OutputErrors: outputErrors, Error: errMsg, Accounting: finalAccounting})
+	_ = adapter.WriteResponse(adapter.Response{Outputs: outputs, OutputErrors: outputErrors, Error: errMsg, Accounting: finalAccounting, Session: handle, TurnCompleted: handle != nil})
 }
 
 // extractAssistantText pulls text from a "message" JSON blob.

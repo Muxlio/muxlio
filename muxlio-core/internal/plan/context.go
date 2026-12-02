@@ -25,6 +25,14 @@ func (e *Engine) context() context.Context {
 	return e.ctx
 }
 
+// RunContext carries cancellation and the run deadline into provisioning.
+func (e *Engine) RunContext(createdAt time.Time) context.Context {
+	if e.plan.DeadlineSeconds != nil && *e.plan.DeadlineSeconds > 0 {
+		e.applyRunDeadline(createdAt.Add(time.Duration(*e.plan.DeadlineSeconds * float64(time.Second))))
+	}
+	return e.context()
+}
+
 // applyRunDeadline uses the persisted creation time, so pause, recovery and
 // explicit retry cannot extend an end-to-end deadline.
 func (e *Engine) applyRunDeadline(deadline time.Time) {

@@ -34,6 +34,10 @@ func TestSessionAdapterProcess(t *testing.T) {
 	}
 	statePath := filepath.Join(os.Getenv("SESSION_FIXTURE_STATE"), "provider-state")
 	if req.Session.Mode == "create" {
+		if req.Task == "unsupported" {
+			result.SessionUnavailable = true
+			return
+		}
 		result.Session = &contract.SessionHandle{ID: "opaque-provider-handle", Executor: req.Executor, RunnerVersion: "runner-1", ExpiresAt: time.Now().Add(time.Hour).UTC(), Recoverable: req.Task != "ephemeral"}
 		if req.Task == "non-utc" {
 			result.Session.ExpiresAt = result.Session.ExpiresAt.In(time.FixedZone("provider", 5*3600+45*60))
@@ -471,5 +475,22 @@ func TestLiveSessionInputBypassesTurnLockWithoutChangingCheckpoint(t *testing.T)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("steering created checkpoint: %v", err)
+	}
+}
+
+func TestSessionWorkerAcceptsOnlyOptionalStatelessFallback(t *testing.T) {
+	s := sessionExecutor(t)
+	req := ExecuteRequest{Executor: "test", AttemptID: "attempt", Task: "unsupported",
+		Session: &contract.SessionRequest{Mode: "create", AllowStateless: true}}
+	result, err := s.Execute(req)
+	if err != nil || result.Error != "" || !result.SessionUnavailable || result.Session != nil {
+		t.Fatalf("optional create failed: %+v, %v", result, err)
+	}
+
+	req.AttemptID = "required"
+	req.Session.AllowStateless = false
+	result, err = s.Execute(req)
+	if err != nil || result.Error == "" || result.SessionUnavailable {
+		t.Fatalf("required create accepted a fallback: %+v, %v", result, err)
 	}
 }

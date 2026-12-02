@@ -22,8 +22,11 @@ type ForkProvenance struct {
 // SubmissionMetadata is opaque discovery metadata, independent of execution state.
 // CallerID is assigned by the authenticated API, never supplied by the client.
 type SubmissionMetadata struct {
-	OriginLabel string `json:"originLabel,omitempty"`
-	CallerID    string `json:"callerId,omitempty"`
+	OriginLabel        string              `json:"originLabel,omitempty"`
+	CallerID           string              `json:"callerId,omitempty"`
+	EnvironmentProfile string              `json:"environmentProfile,omitempty"`
+	AuthRevision       string              `json:"authRevision,omitempty"`
+	Authority          *ExecutionAuthority `json:"authority,omitempty"`
 }
 
 type Run struct {
@@ -106,6 +109,7 @@ type Worker struct {
 	Capacity     int                `json:"capacity"`
 	Capabilities []WorkerCapability `json:"capabilities"`
 	Labels       map[string]string  `json:"labels,omitempty"`
+	Authority    *WorkerAuthority   `json:"authority,omitempty"`
 	LastSeen     time.Time          `json:"lastSeen"`
 	// Draining indicates the worker is finishing its current assignments but
 	// must not receive any new ones. The coordinator skips draining workers
@@ -115,12 +119,13 @@ type Worker struct {
 
 // Dispatch is a durable execute request waiting for a capable worker.
 type Dispatch struct {
-	AssignmentID string `json:"assignmentId"`
-	RunID        string `json:"runId"`
-	ActivationID string `json:"activationId"`
-	AttemptID    string `json:"attemptId"`
-	Executor     string `json:"executor"`
-	Request      []byte `json:"request"`
+	AssignmentID         string    `json:"assignmentId"`
+	RunID                string    `json:"runId"`
+	ActivationID         string    `json:"activationId"`
+	AttemptID            string    `json:"attemptId"`
+	Executor             string    `json:"executor"`
+	Request              []byte    `json:"request"`
+	ArtifactInputCeiling *[]string `json:"-"`
 }
 
 // ValueValidationFailure describes a runtime contract violation. Missing is
@@ -160,6 +165,7 @@ type AttemptResult struct {
 type ExecutionAttempt struct {
 	// Inherited from the run's immutable workspace selection.
 	WorkspaceID              string               `json:"workspaceId,omitempty"`
+	AuthRevision             string               `json:"authRevision,omitempty"`
 	OperationAttemptID       string               `json:"operationAttemptId,omitempty"`
 	OperationAction          string               `json:"operationAction,omitempty"`
 	AccountingRemoteRevision string               `json:"-"`

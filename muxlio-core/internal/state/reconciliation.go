@@ -60,6 +60,8 @@ func (s *Memory) ResolveExecutionAttempt(runID, attemptID string, r AttemptResol
 		if assignment := s.assignments[a.ActivationID]; assignment != nil && assignment.AttemptID == a.ID {
 			assignment.State = "cancelled"
 		}
+		s.reconcileSessionBindingLocked(runID, attemptID, r)
+		s.reconcileProtectedEffectLocked(runID, attemptID, r)
 		s.appendEventLocked(runID, "execution.resolved", a.ActivationID, map[string]any{"attemptId": attemptID, "outcome": r.Outcome, "reason": r.Reason})
 		return nil
 	}

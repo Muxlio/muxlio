@@ -22,10 +22,32 @@ type TransferPlan struct {
 	Method         string            `json:"method"`
 	Mode           string            `json:"mode"` // proxy or direct
 	URL            string            `json:"url"`
+	FinalizeURL    string            `json:"finalizeUrl,omitempty"`
+	UploadGrant    string            `json:"uploadGrant,omitempty"`
 	ExpiresAt      string            `json:"expiresAt,omitempty"`
 	ThresholdBytes int64             `json:"thresholdBytes,omitempty"`
 	Mime           string            `json:"mime,omitempty"`
 }
+
+// AssignmentAuth carries assignment fencing headers for scoped worker transfers.
+type AssignmentAuth struct {
+	AssignmentID     string
+	RunID            string
+	ActivationID     string
+	AttemptID        string
+	CoordinatorEpoch int64
+	Generation       int64
+}
+
+const (
+	HeaderAssignmentID     = "X-Muxlio-Assignment-ID"
+	HeaderRunID            = "X-Muxlio-Run-ID"
+	HeaderActivationID     = "X-Muxlio-Activation-ID"
+	HeaderAttemptID        = "X-Muxlio-Attempt-ID"
+	HeaderGeneration       = "X-Muxlio-Generation"
+	HeaderCoordinatorEpoch = "X-Muxlio-Coordinator-Epoch"
+	HeaderUploadGrant      = "X-Muxlio-Upload-Grant"
+)
 
 // Planner selects proxy vs direct transfer for a blob size.
 type Planner struct {
@@ -73,7 +95,9 @@ func (e *IncompleteTransfer) Error() string {
 func (e *IncompleteTransfer) Unwrap() error { return e.Cause }
 
 // Plan chooses coordinator proxy for blobs below threshold, otherwise a direct S3 URL when configured.
-func (p Planner) Plan(ctx context.Context, digest, method string, size int64, _ any) (TransferPlan, error) {
+// When opts is a *ScopedPlanOptions (or ScopedPlanOptions), direct URLs and upload plans use bounded TTLs
+// and isolated staging with two-phase finalization.
+func (p Planner) Plan(ctx context.Context, digest, method string, size int64, opts any) (TransferPlan, error) {
 	if size < 0 || size > MaxTransferBytes {
 		return TransferPlan{}, fmt.Errorf("muxlio: artifact size exceeds transfer limit")
 	}
@@ -83,10 +107,34 @@ func (p Planner) Plan(ctx context.Context, digest, method string, size int64, _ 
 	if _, err := parseDigest(digest); err != nil {
 		return TransferPlan{}, err
 	}
+	var scoped *ScopedPlanOptions
+	switch v := opts.(type) {
+	case *ScopedPlanOptions:
+		scoped = v
+	case ScopedPlanOptions:
+		scoped = &v
+	}
+	ttl := transferTTL
+	if scoped != nil {
+		ttl = scoped.TTL
+		if ttl <= 0 || ttl > ScopedTransferTTL {
+			ttl = ScopedTransferTTL
+		}
+	}
 	plan := TransferPlan{
 		Digest:         digest,
 		Method:         method,
 		ThresholdBytes: p.Threshold,
+	}
+	if scoped != nil {
+		plan.ExpiresAt = time.Now().UTC().Add(ttl).Format(time.RFC3339)
+		if method == http.MethodPut {
+			if scoped.StageID == "" || scoped.UploadGrant == "" {
+				return TransferPlan{}, fmt.Errorf("muxlio: scoped upload requires staging identity and grant")
+			}
+			plan.FinalizeURL = "/v1/artifacts/" + digest + "/finalize"
+			plan.UploadGrant = scoped.UploadGrant
+		}
 	}
 	// A verified local copy must remain reachable even when object storage
 	// is unavailable. Use the driver's proxy recovery path for these GETs.
@@ -100,8 +148,13 @@ func (p Planner) Plan(ctx context.Context, digest, method string, size int64, _ 
 		}
 	}
 	if size >= p.Threshold && p.S3 != nil && !localCopy {
-		expires := transferTTL
-		direct, err := p.S3.PresignedURL(ctx, method, digest, expires)
+		var direct string
+		var err error
+		if scoped != nil && method == http.MethodPut {
+			direct, err = p.S3.PresignedStagingPutURL(ctx, scoped.StageID, digest, ttl)
+		} else {
+			direct, err = p.S3.PresignedURL(ctx, method, digest, ttl)
+		}
 		if err != nil {
 			return TransferPlan{}, err
 		}
@@ -121,7 +174,7 @@ func (p Planner) Plan(ctx context.Context, digest, method string, size int64, _ 
 		}
 		plan.Mode = "direct"
 		plan.URL = direct
-		plan.ExpiresAt = time.Now().UTC().Add(expires).Format(time.RFC3339)
+		plan.ExpiresAt = time.Now().UTC().Add(ttl).Format(time.RFC3339)
 		return plan, nil
 	}
 	plan.Mode = "proxy"
@@ -131,9 +184,39 @@ func (p Planner) Plan(ctx context.Context, digest, method string, size int64, _ 
 
 // Client moves artifact bytes using coordinator transfer plans.
 type Client struct {
-	BaseURL string
-	Token   string
-	HTTP    *http.Client
+	BaseURL    string
+	Token      string
+	HTTP       *http.Client
+	Assignment *AssignmentAuth
+	// GrantedUploadContext allows an issued upload to finish until its grant expires.
+	// Planning and downloads still use the assignment context.
+	GrantedUploadContext context.Context
+}
+
+func (c Client) applyCoordinatorHeaders(req *http.Request) {
+	if c.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+	if c.Assignment != nil {
+		if c.Assignment.AssignmentID != "" {
+			req.Header.Set(HeaderAssignmentID, c.Assignment.AssignmentID)
+		}
+		if c.Assignment.RunID != "" {
+			req.Header.Set(HeaderRunID, c.Assignment.RunID)
+		}
+		if c.Assignment.ActivationID != "" {
+			req.Header.Set(HeaderActivationID, c.Assignment.ActivationID)
+		}
+		if c.Assignment.AttemptID != "" {
+			req.Header.Set(HeaderAttemptID, c.Assignment.AttemptID)
+		}
+		if c.Assignment.Generation > 0 {
+			req.Header.Set(HeaderGeneration, strconv.FormatInt(c.Assignment.Generation, 10))
+		}
+		if c.Assignment.CoordinatorEpoch > 0 {
+			req.Header.Set(HeaderCoordinatorEpoch, strconv.FormatInt(c.Assignment.CoordinatorEpoch, 10))
+		}
+	}
 }
 
 func (c Client) httpClient() *http.Client {
@@ -165,8 +248,8 @@ func (c Client) downloadVerified(ctx context.Context, target string, proxy bool,
 		for key, value := range headers {
 			req.Header.Set(key, value)
 		}
-		if proxy && c.Token != "" {
-			req.Header.Set("Authorization", "Bearer "+c.Token)
+		if proxy {
+			c.applyCoordinatorHeaders(req)
 		}
 		if received > 0 {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", received))
@@ -317,7 +400,7 @@ func (c Client) transfer(ctx context.Context, digest string, size int64, method 
 	planURL.Path = strings.TrimRight(planURL.Path, "/") + "/v1/artifacts/" + digest + "/transfer"
 	q := planURL.Query()
 	q.Set("method", method)
-	if size > 0 {
+	if method == http.MethodPut || size > 0 {
 		q.Set("size", strconv.FormatInt(size, 10))
 	}
 	planURL.RawQuery = q.Encode()
@@ -325,9 +408,7 @@ func (c Client) transfer(ctx context.Context, digest string, size int64, method 
 	if err != nil {
 		return err
 	}
-	if c.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Token)
-	}
+	c.applyCoordinatorHeaders(req)
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return err
@@ -349,13 +430,23 @@ func (c Client) transfer(ctx context.Context, digest string, size int64, method 
 		return err
 	}
 	if plan.Mode == "proxy" {
-		base.Path = strings.TrimRight(base.Path, "/") + target.Path
-		target = base
+		proxyTarget := *base
+		proxyTarget.Path = strings.TrimRight(proxyTarget.Path, "/") + target.Path
+		target = &proxyTarget
 	} else if plan.Mode != "direct" {
 		return fmt.Errorf("muxlio: invalid transfer mode %q", plan.Mode)
 	}
 	if method == http.MethodGet {
 		return c.downloadVerified(ctx, target.String(), plan.Mode == "proxy", digest, size, plan.Headers, dest)
+	}
+	if c.GrantedUploadContext != nil && plan.UploadGrant != "" && plan.FinalizeURL != "" {
+		until, err := time.Parse(time.RFC3339Nano, plan.ExpiresAt)
+		if err != nil {
+			return fmt.Errorf("muxlio: invalid upload grant expiry: %w", err)
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(c.GrantedUploadContext, until)
+		defer cancel()
 	}
 	var payload io.Reader
 	if body != nil {
@@ -374,8 +465,9 @@ func (c Client) transfer(ctx context.Context, digest string, size int64, method 
 		if method == http.MethodPut && body != nil {
 			op.Header.Set("Content-Type", "application/octet-stream")
 		}
-		if c.Token != "" {
-			op.Header.Set("Authorization", "Bearer "+c.Token)
+		c.applyCoordinatorHeaders(op)
+		if plan.UploadGrant != "" {
+			op.Header.Set(HeaderUploadGrant, plan.UploadGrant)
 		}
 	}
 	res, err := c.httpClient().Do(op)
@@ -386,6 +478,31 @@ func (c Client) transfer(ctx context.Context, digest string, size int64, method 
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		data, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 		return fmt.Errorf("artifact transfer HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(data)))
+	}
+	if plan.FinalizeURL != "" {
+		finURL := *base
+		finParsed, err := url.Parse(plan.FinalizeURL)
+		if err != nil {
+			return err
+		}
+		finURL.Path = strings.TrimRight(finURL.Path, "/") + finParsed.Path
+		finReq, err := http.NewRequestWithContext(ctx, http.MethodPost, finURL.String(), http.NoBody)
+		if err != nil {
+			return err
+		}
+		c.applyCoordinatorHeaders(finReq)
+		if plan.UploadGrant != "" {
+			finReq.Header.Set(HeaderUploadGrant, plan.UploadGrant)
+		}
+		finRes, err := c.httpClient().Do(finReq)
+		if err != nil {
+			return err
+		}
+		defer finRes.Body.Close()
+		if finRes.StatusCode < 200 || finRes.StatusCode >= 300 {
+			data, _ := io.ReadAll(io.LimitReader(finRes.Body, 4096))
+			return fmt.Errorf("artifact finalize HTTP %d: %s", finRes.StatusCode, strings.TrimSpace(string(data)))
+		}
 	}
 	return nil
 }

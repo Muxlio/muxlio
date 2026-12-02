@@ -92,6 +92,17 @@ func execute(req *adapter.Request) adapter.Response {
 	defer stop()
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
+	var runnerVersion, resumeID string
+	if req.Session != nil {
+		p.Program, runnerVersion, err = acpRunnerIdentity(p.Program, p.Args, cwd)
+		if err != nil {
+			return fail(err)
+		}
+		resumeID, err = adapter.NativeResumeID(req, runnerVersion)
+		if err != nil {
+			return fail(err)
+		}
+	}
 	cmd := exec.Command(p.Program, p.Args...)
 	cmd.Dir, cmd.Env = cwd, adapter.CleanEnvForChild()
 	cmd.WaitDelay = time.Second
@@ -117,9 +128,13 @@ func execute(req *adapter.Request) adapter.Response {
 		_ = meter.recorder.ReportModel(contract.AccountingModel{ID: id, Role: "selected", Source: "acp-session-config"})
 	}
 	client.PromptStarted = func(id string) { meter.started = true }
+	client.ReplayedUpdate = func(raw json.RawMessage) error {
+		meter.observe(raw)
+		return nil
+	}
 	client.Negotiated = func(caps acp.Capabilities) {
 		raw, _ := json.Marshal(caps)
-		adapter.AppendLogChunk("acp", "ACP protocol 1; agent capabilities: "+string(raw)+"; permission requests, durable sessions and session loading unsupported")
+		adapter.AppendLogChunk("acp", "ACP protocol 1; agent capabilities: "+string(raw)+"; permission requests are denied")
 	}
 	client.Update = func(raw json.RawMessage) error {
 		meter.observe(raw)
@@ -153,7 +168,14 @@ func execute(req *adapter.Request) adapter.Response {
 	if err != nil {
 		adapter.Fail("agent-acp: %v", err)
 	}
-	runErr := client.Execute(ctx, cwd, prompt)
+	var runErr error
+	if req.Session == nil {
+		runErr = client.Execute(ctx, cwd, prompt)
+	} else if req.Session.AllowStateless {
+		runErr = client.ExecuteOptionalSession(ctx, cwd, prompt)
+	} else {
+		runErr = client.ExecutePersistent(ctx, cwd, prompt, resumeID)
+	}
 	_ = stdin.Close()
 	if runErr != nil {
 		_ = cmd.Process.Kill()
@@ -177,11 +199,21 @@ func execute(req *adapter.Request) adapter.Response {
 		result := fail(runErr)
 		result.Logs = stderr.String()
 		result.Accounting = finalAccounting
+		result.SessionUnavailable = client.SessionUnavailable
+		return result
+	}
+	var handle *contract.SessionHandle
+	if !client.SessionUnavailable {
+		handle, err = adapter.NativeSessionResult(req, runnerVersion, meter.session)
+	}
+	if err != nil {
+		result := fail(err)
+		result.Accounting = finalAccounting
 		return result
 	}
 	outputs, missing, outputErrors := adapter.CollectOutputs(req)
 	outputs["_text"] = map[string]any{"mime": "text/plain", "data": text.String()}
-	result := adapter.Response{Outputs: outputs, OutputErrors: outputErrors, Logs: stderr.String(), Accounting: finalAccounting}
+	result := adapter.Response{Outputs: outputs, OutputErrors: outputErrors, Logs: stderr.String(), Accounting: finalAccounting, Session: handle, TurnCompleted: handle != nil, SessionUnavailable: client.SessionUnavailable}
 	if len(missing) > 0 {
 		result.Error = "agent-acp: missing expected output files: " + strings.Join(missing, ", ")
 	}

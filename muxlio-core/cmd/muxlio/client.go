@@ -14,9 +14,12 @@ import (
 )
 
 type runSubmission struct {
-	WorkspaceID string          `json:"workspaceId,omitempty"`
-	Plan        json.RawMessage `json:"plan"`
-	Input       json.RawMessage `json:"input"`
+	WorkspaceID        string          `json:"workspaceId,omitempty"`
+	EnvironmentProfile string          `json:"environmentProfile,omitempty"`
+	Plan               json.RawMessage `json:"plan,omitempty"`
+	PlanDigest         string          `json:"planDigest,omitempty"`
+	WorkflowID         string          `json:"workflowId,omitempty"`
+	Input              json.RawMessage `json:"input"`
 }
 
 func resolveClientServer(serverArg, dataDir, tokenFlag, tokenFile string) (string, string, error) {
@@ -42,9 +45,12 @@ func cmdRemote(command string, args []string, dataDir string) int {
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	server := fs.String("server", os.Getenv("MUXLIO_SERVER"), "coordinator URL or profile name")
 	workspaceID := fs.String("workspace-id", "", "operator-authorized workspace ID")
+	envProfile := fs.String("environment-profile", "", "operator-authorized environment profile")
+	planDigest := fs.String("plan-digest", "", "registered immutable workflow digest")
+	workflowID := fs.String("workflow-id", "", "registered named workflow ID")
 	tokenFlag := fs.String("token", "", "bearer authentication token")
 	tokenFile := fs.String("token-file", "", "file containing bearer authentication token")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderArgs(args)); err != nil {
 		return 2
 	}
 	serverURL, profileToken, err := resolveServer(*server, dataDir)
@@ -59,27 +65,60 @@ func cmdRemote(command string, args []string, dataDir string) int {
 	path, method := "/v1/runs", http.MethodGet
 	var body io.Reader
 	if command == "submit" {
-		if fs.NArg() != 2 {
-			fmt.Fprintln(os.Stderr, "usage: muxlio submit [--server URL] plan.json input.json")
-			return 2
+		if *planDigest != "" || *workflowID != "" {
+			if *planDigest != "" && *workflowID != "" {
+				fmt.Fprintln(os.Stderr, "error: select at most one of --plan-digest or --workflow-id")
+				return 2
+			}
+			if fs.NArg() > 1 {
+				fmt.Fprintln(os.Stderr, "usage: muxlio submit [--server URL] (--plan-digest DIGEST | --workflow-id ID) [input.json]")
+				return 2
+			}
+			inputPath := ""
+			if fs.NArg() == 1 {
+				inputPath = fs.Arg(0)
+			}
+			input, e := readRunInput(inputPath)
+			if e != nil {
+				fmt.Fprintln(os.Stderr, e)
+				return 1
+			}
+			raw, e := json.Marshal(runSubmission{
+				WorkspaceID:        *workspaceID,
+				EnvironmentProfile: *envProfile,
+				PlanDigest:         *planDigest,
+				WorkflowID:         *workflowID,
+				Input:              input,
+			})
+			if e != nil {
+				fmt.Fprintln(os.Stderr, e)
+				return 1
+			}
+			method = http.MethodPost
+			body = bytes.NewReader(raw)
+		} else {
+			if fs.NArg() != 2 {
+				fmt.Fprintln(os.Stderr, "usage: muxlio submit [--server URL] plan.json input.json")
+				return 2
+			}
+			p, e := os.ReadFile(fs.Arg(0))
+			if e != nil {
+				fmt.Fprintln(os.Stderr, e)
+				return 1
+			}
+			input, e := os.ReadFile(fs.Arg(1))
+			if e != nil {
+				fmt.Fprintln(os.Stderr, e)
+				return 1
+			}
+			raw, e := json.Marshal(runSubmission{WorkspaceID: *workspaceID, EnvironmentProfile: *envProfile, Plan: p, Input: input})
+			if e != nil {
+				fmt.Fprintln(os.Stderr, e)
+				return 1
+			}
+			method = http.MethodPost
+			body = bytes.NewReader(raw)
 		}
-		p, e := os.ReadFile(fs.Arg(0))
-		if e != nil {
-			fmt.Fprintln(os.Stderr, e)
-			return 1
-		}
-		input, e := os.ReadFile(fs.Arg(1))
-		if e != nil {
-			fmt.Fprintln(os.Stderr, e)
-			return 1
-		}
-		raw, e := json.Marshal(runSubmission{WorkspaceID: *workspaceID, Plan: p, Input: input})
-		if e != nil {
-			fmt.Fprintln(os.Stderr, e)
-			return 1
-		}
-		method = http.MethodPost
-		body = bytes.NewReader(raw)
 	} else if command == "pause" || command == "resume" || command == "cancel" {
 		if fs.NArg() != 1 {
 			fmt.Fprintf(os.Stderr, "usage: muxlio %s [--server URL] run-id\n", command)

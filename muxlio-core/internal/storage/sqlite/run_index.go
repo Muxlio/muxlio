@@ -65,7 +65,7 @@ func (s *Store) ListRunPage(offset, limit int, search, status, order string, fil
 	if order == "workflow" {
 		sortOrder = "workflow_name,id"
 	}
-	query := `SELECT id,workflow_name,state,NULL,NULL,error,created_at,updated_at,NULL,plan_digest,EXISTS(SELECT 1 FROM retention_pins WHERE kind='run' AND retention_pins.id=runs.id),(SELECT retained_until FROM run_retention WHERE run_id=runs.id),fork_json,COALESCE(workspace_id,json_extract(NULLIF(plan_json,''),'$.workspaceId'),''),origin_label,caller_id FROM runs` + where + ` ORDER BY ` + sortOrder + ` LIMIT ? OFFSET ?`
+	query := `SELECT id,workflow_name,state,NULL,NULL,error,created_at,updated_at,NULL,plan_digest,EXISTS(SELECT 1 FROM retention_pins WHERE kind='run' AND retention_pins.id=runs.id),(SELECT retained_until FROM run_retention WHERE run_id=runs.id),fork_json,COALESCE(workspace_id,json_extract(NULLIF(plan_json,''),'$.workspaceId'),''),origin_label,caller_id,auth_revision,authority_json,environment_profile FROM runs` + where + ` ORDER BY ` + sortOrder + ` LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
 	rows, err = s.db.Query(query, args...)
 	if err != nil {

@@ -80,6 +80,8 @@ export interface EnvironmentManifest {
   permissions?: ('host-execution' | 'network' | 'workspace-read' | 'workspace-write')[];
 }
 
+export type SessionPolicy = 'reuse' | 'required' | 'fresh';
+
 export interface ExecutorRequirements {
   environment?: EnvironmentManifest;
   executorVersion?: string;
@@ -88,6 +90,10 @@ export interface ExecutorRequirements {
   /** Omit for one-shot execution. Resume requires the exact returned handle. */
   session?: { mode: 'create' } | { mode: 'resume'; handle: ProviderSession };
   sessionId?: string;
+  /** Symbolic conversation affinity within the current run/item namespace. */
+  sessionAffinity?: string;
+  /** Automatic session continuity policy: 'reuse' (default), 'required', or 'fresh'. */
+  sessionPolicy?: SessionPolicy;
   remoteTask?: { id: string; url?: string; contextId?: string };
 }
 
@@ -159,6 +165,10 @@ export interface Node extends ExecutorRequirements {
   stateRef?: string;
   /** When the loop hits maxIterations while `while` is still true: `pause` or `fail`. */
   onExhausted?: 'pause' | 'fail';
+
+  // child
+  childRef?: string;
+  maxDepth?: number;
 
   // retry
 

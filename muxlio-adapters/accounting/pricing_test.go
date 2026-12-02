@@ -111,3 +111,45 @@ func TestRecordPricedUsesDirectQuoteWithoutEstimation(t *testing.T) {
 		t.Fatalf("alternatives added: %+v %v", summary, err)
 	}
 }
+
+func TestCompareUncachedCounterfactualAccountsForWritePremiumAndReadDiscount(t *testing.T) {
+	c, q := pricedFixture(t)
+
+	// Case 1: Heavy cache reads -> actual API-equivalent is strictly lower than uncached counterfactual.
+	qRead := q
+	qRead.Input = number(100_000)
+	qRead.CacheRead = number(90_000)
+	qRead.CacheWrite = number(0)
+	qRead.Output = number(1_000)
+	qRead.Reasoning = number(0)
+	cmpRead, err := CompareUncachedCounterfactual(c, qRead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cmpRead.DeltaFromUncached) == 0 || cmpRead.DeltaFromUncached[0] != '-' {
+		t.Fatalf("expected negative delta (net discount vs uncached) on cache-read turn, got %+v", cmpRead)
+	}
+
+	// Case 2: Pure cache-write turn -> actual API-equivalent exceeds uncached counterfactual due to write premium!
+	qWrite := q
+	qWrite.Input = number(100_000)
+	qWrite.CacheRead = number(0)
+	qWrite.CacheWrite = number(100_000)
+	qWrite.Output = number(1_000)
+	qWrite.Reasoning = number(0)
+	cmpWrite, err := CompareUncachedCounterfactual(c, qWrite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmpWrite.DeltaFromUncached == "0" || cmpWrite.DeltaFromUncached[0] == '-' {
+		t.Fatalf("expected positive delta (cache-write creation premium vs uncached), got %+v", cmpWrite)
+	}
+
+	// Case 3: Missing category or unverified model -> fails closed rather than treating unknown as 0.
+	qUnknown := qRead
+	qUnknown.CacheRead = nil
+	if _, err := CompareUncachedCounterfactual(c, qUnknown); err == nil {
+		t.Fatal("expected incomplete request accounting to fail closed")
+	}
+}
+

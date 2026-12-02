@@ -61,6 +61,7 @@ const (
 	StateDelivered  = "delivered"
 	StateDeadLetter = "deadletter"
 	StateRequeued   = "requeued"
+	StateCancelled  = "cancelled"
 )
 
 // Sentinel errors. The API maps these to stable HTTP error codes.
@@ -79,18 +80,22 @@ var (
 // API responses (json:"-"); the store retains it so the dispatcher can sign.
 type Subscription struct {
 	// PayloadMode opts into metadata-only run notifications; empty preserves lifecycle payloads.
-	PayloadMode       string   `json:"payloadMode,omitempty"`
-	ID                string   `json:"id"`
-	EventTypes        []string `json:"eventTypes"`
-	Target            string   `json:"target"`
-	Secret            string   `json:"-"`
-	SignatureScheme   string   `json:"signatureScheme,omitempty"`
-	SignatureHeader   string   `json:"signatureHeader,omitempty"`
-	SignaturePrefix   string   `json:"signaturePrefix,omitempty"`
-	SignatureEncoding string   `json:"signatureEncoding,omitempty"`
-	RedactFields      []string `json:"redactFields,omitempty"`
-	MaxRetries        int      `json:"maxRetries"`
-	Enabled           bool     `json:"enabled"`
+	PayloadMode       string     `json:"payloadMode,omitempty"`
+	ID                string     `json:"id"`
+	Revision          int64      `json:"revision,omitempty"`
+	Archived          bool       `json:"archived,omitempty"`
+	ArchivedAt        *time.Time `json:"archivedAt,omitempty"`
+	ManagedBy         string     `json:"managedBy,omitempty"`
+	EventTypes        []string   `json:"eventTypes"`
+	Target            string     `json:"target"`
+	Secret            string     `json:"-"`
+	SignatureScheme   string     `json:"signatureScheme,omitempty"`
+	SignatureHeader   string     `json:"signatureHeader,omitempty"`
+	SignaturePrefix   string     `json:"signaturePrefix,omitempty"`
+	SignatureEncoding string     `json:"signatureEncoding,omitempty"`
+	RedactFields      []string   `json:"redactFields,omitempty"`
+	MaxRetries        int        `json:"maxRetries"`
+	Enabled           bool       `json:"enabled"`
 }
 
 // Summary is a subscription without its secret, suitable for list/get responses.
@@ -104,22 +109,24 @@ type Summary = Subscription
 // MaxRetries is snapshotted from the subscription at enqueue time so a later
 // config change cannot retroactively extend an already-exhausted delivery.
 type Delivery struct {
-	ID             string     `json:"id"`
-	SubscriptionID string     `json:"subscriptionId"`
-	RunID          string     `json:"runId"`
-	EventSeq       int        `json:"eventSeq"`
-	EventID        string     `json:"eventId"`
-	EventType      string     `json:"eventType"`
-	SubjectID      string     `json:"subjectId,omitempty"`
-	Timestamp      time.Time  `json:"timestamp"`
-	Payload        any        `json:"payload,omitempty"`
-	State          string     `json:"state"`
-	Attempts       int        `json:"attempts"`
-	MaxRetries     int        `json:"maxRetries"`
-	NextAttemptAt  *time.Time `json:"nextAttemptAt,omitempty"`
-	LastError      string     `json:"lastError,omitempty"`
-	CreatedAt      time.Time  `json:"createdAt"`
-	DeliveredAt    *time.Time `json:"deliveredAt,omitempty"`
+	ID                   string     `json:"id"`
+	SubscriptionID       string     `json:"subscriptionId"`
+	SubscriptionRevision int64      `json:"subscriptionRevision,omitempty"`
+	PinnedTarget         string     `json:"pinnedTarget,omitempty"`
+	RunID                string     `json:"runId"`
+	EventSeq             int        `json:"eventSeq"`
+	EventID              string     `json:"eventId"`
+	EventType            string     `json:"eventType"`
+	SubjectID            string     `json:"subjectId,omitempty"`
+	Timestamp            time.Time  `json:"timestamp"`
+	Payload              any        `json:"payload,omitempty"`
+	State                string     `json:"state"`
+	Attempts             int        `json:"attempts"`
+	MaxRetries           int        `json:"maxRetries"`
+	NextAttemptAt        *time.Time `json:"nextAttemptAt,omitempty"`
+	LastError            string     `json:"lastError,omitempty"`
+	CreatedAt            time.Time  `json:"createdAt"`
+	DeliveredAt          *time.Time `json:"deliveredAt,omitempty"`
 }
 
 // DeadLetter is a delivery that exhausted its retries. It is a Delivery in the
@@ -177,6 +184,17 @@ type Store interface {
 	// Fanout cursors track the last enqueued sequence per subscription/run key.
 	GetCursor(runID string) (int, error)
 	SetCursor(runID string, seq int) error
+}
+
+// AdminStore extends subscription.Store with F13 revisioned administration,
+// pinned revision lookup for already-queued deliveries, secret rotation, and archive.
+type AdminStore interface {
+	Store
+	GetSubscriptionRevision(id string, revision int64) (Subscription, error)
+	UpdateSubscription(sub Subscription, expectedRevision int64, cancelPending bool) (Subscription, error)
+	SetSubscriptionEnabledCAS(id string, enabled bool, expectedRevision int64, cancelPending bool) (Subscription, error)
+	RotateSubscriptionSecret(id, newSecret string, expectedRevision int64, cancelPending bool) (Subscription, error)
+	ArchiveSubscription(id string, expectedRevision int64, cancelPending bool) (Subscription, error)
 }
 
 // EventReader is the minimum the dispatcher needs to discover new lifecycle
@@ -275,6 +293,9 @@ func (s *Subscription) Normalize() error {
 		case "eventid", "runid", "seq", "eventtype", "timestamp", "subscriptionid":
 			return fmt.Errorf("%w: %q", ErrRedactionConflict, f)
 		}
+	}
+	if s.Revision <= 0 {
+		s.Revision = 1
 	}
 	return nil
 }

@@ -497,6 +497,9 @@ func (s *Store) collectGarbage(local *artifacts.Local, policy state.Retention, n
 			return report, err
 		}
 	}
+	if !before.IsZero() {
+		_, _ = local.CleanExpiredStaging(before)
+	}
 	for id, seqs := range eventSeqs {
 		// Preserve event sequence numbers after history is removed and a run retried.
 		if _, err := tx.Exec(`INSERT INTO event_watermarks(run_id,seq) SELECT ?,MAX(seq) FROM events WHERE run_id=? ON CONFLICT(run_id) DO UPDATE SET seq=MAX(seq,excluded.seq)`, id, id); err != nil {

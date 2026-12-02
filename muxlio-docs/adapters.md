@@ -98,12 +98,18 @@ not reported (missing usage stays nil; reported zero is zero).
 | Artifacts / outputs | Yes (`artifacts`) | Yes | Yes (bounded; no URI fetch) | Yes |
 | Live progress / streaming | Yes (`progress`); provider-dependent | Yes (session updates in logs) | Yes (`progress`); optional `stream: true` + resubscribe | Yes (command output previews) |
 | Mid-run cancel | No (`cancel` not advertised) | Yes (`session/cancel`) | No remote cancel; local stop only | Yes (signal child) |
-| Durable sessions | No | No (ACP session IDs are not Muxlio checkpoints) | No | No |
+| Durable sessions | Yes (`session` v2 on `agent/codex` and `agent/claude`); No on `cursor`, `kiro`, `antigravity` | No (ACP session IDs are not Muxlio checkpoints) | No | No |
 | Interactive permissions | Provider-defined | Denied explicitly | N/A (remote agent) | N/A |
 | Remote task handoff | No | No | Yes (`remoteTask`) | No |
 | Reconcile / idempotency | No reconcile; no `idempotencyKey` | No | Reconcile yes; idempotency keys **not** advertised | No |
 | Token / credit / cost reporting | Canonical `accounting` when the provider reports consumption | Native ACP cost/credit delta only with a pre-prompt baseline | Unavailable | Unknown unless explicitly reported |
 | Host execution gate | No | Required | No | Required |
+
+For persistent sessions, set an opaque `sessionConfigRevision` in the worker's
+executor configuration when the executor uses secret handles. Increment the
+revision when changing the provider principal, default model, or effective
+provider configuration. The worker uses the revision to reject a resume after
+the configuration changes.
 
 !!! note "Do not expect full protocol coverage"
     ACP and A2A adapters implement the subsets documented in

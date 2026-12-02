@@ -64,7 +64,7 @@ func (d *Dispatcher) Tick(ctx context.Context, now time.Time) error {
 		return err
 	}
 	for _, sub := range subs {
-		if !sub.Enabled {
+		if !sub.Enabled || sub.Archived {
 			continue
 		}
 		for _, run := range runs {
@@ -89,7 +89,26 @@ func (d *Dispatcher) Tick(ctx context.Context, now time.Time) error {
 				if notify && sub.Matches(event.Type) {
 					// Redact before persistence as well as before transport. Never store an
 					// outbound copy of unredacted workflow inputs or worker output.
-					record := Delivery{ID: DeliveryID(sub.ID, run.ID, event.Seq), SubscriptionID: sub.ID, RunID: run.ID, EventSeq: event.Seq, EventID: EventID(run.ID, event.Seq), EventType: event.Type, SubjectID: event.SubjectID, Timestamp: event.Timestamp, Payload: RedactPayload(payload, sub.RedactFields), State: StatePending, MaxRetries: sub.MaxRetries, CreatedAt: now}
+					rev := sub.Revision
+					if rev <= 0 {
+						rev = 1
+					}
+					record := Delivery{
+						ID:                   DeliveryID(sub.ID, run.ID, event.Seq),
+						SubscriptionID:       sub.ID,
+						SubscriptionRevision: rev,
+						PinnedTarget:         sub.Target,
+						RunID:                run.ID,
+						EventSeq:             event.Seq,
+						EventID:              EventID(run.ID, event.Seq),
+						EventType:            event.Type,
+						SubjectID:            event.SubjectID,
+						Timestamp:            event.Timestamp,
+						Payload:              RedactPayload(payload, sub.RedactFields),
+						State:                StatePending,
+						MaxRetries:           sub.MaxRetries,
+						CreatedAt:            now,
+					}
 					if err := d.Store.EnqueueDelivery(record); err != nil {
 						return err
 					}
@@ -125,10 +144,31 @@ func (d *Dispatcher) Tick(ctx context.Context, now time.Time) error {
 		if err != nil {
 			return err
 		}
-		if !sub.Enabled {
+		if !sub.Enabled || sub.Archived {
 			continue
 		}
-		err = d.deliver(ctx, sub, record)
+		// F13: Already-queued deliveries retain their pinned destination and
+		// revision configuration unless explicitly requeued/cancelled; never
+		// silently retarget an in-flight payload to a newly configured URL!
+		deliverSub := sub
+		if record.SubscriptionRevision > 0 {
+			if adminStore, ok := d.Store.(AdminStore); ok {
+				if pinned, pErr := adminStore.GetSubscriptionRevision(record.SubscriptionID, record.SubscriptionRevision); pErr == nil {
+					pinned.Enabled = sub.Enabled
+					pinned.Archived = sub.Archived
+					// If the target did not change and secret was rotated atomically,
+					// use the active rotated secret; if target changed, keep pinned!
+					if pinned.Target == sub.Target {
+						pinned.Secret = sub.Secret
+					}
+					deliverSub = pinned
+				}
+			}
+		}
+		if record.PinnedTarget != "" && deliverSub.Target != record.PinnedTarget {
+			deliverSub.Target = record.PinnedTarget
+		}
+		err = d.deliver(ctx, deliverSub, record)
 		// Shutdown is not a receiver failure. Leave the delivery pending for
 		// replay, including when acknowledgement raced cancellation.
 		if ctx.Err() != nil {

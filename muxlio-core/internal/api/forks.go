@@ -16,6 +16,7 @@ func handleForkRun(w http.ResponseWriter, r *http.Request, s state.Store, runner
 	var request struct {
 		Plan             *plan.Plan      `json:"plan,omitempty"`
 		PlanDigest       string          `json:"planDigest,omitempty"`
+		WorkflowID       string          `json:"workflowId,omitempty"`
 		Input            json.RawMessage `json:"input"`
 		ReuseActivations []string        `json:"reuseActivations"`
 		Start            bool            `json:"start"`
@@ -36,22 +37,43 @@ func handleForkRun(w http.ResponseWriter, r *http.Request, s state.Store, runner
 		writeError(w, 503, CodeRunnerUnavailable, "run execution is unavailable")
 		return
 	}
-	if request.Plan != nil && request.PlanDigest != "" {
-		writeError(w, 400, CodeInvalidJSON, "select plan or planDigest")
+	selectors := 0
+	if request.Plan != nil {
+		selectors++
+	}
+	if request.PlanDigest != "" {
+		selectors++
+	}
+	if request.WorkflowID != "" {
+		selectors++
+	}
+	if selectors > 1 {
+		writeError(w, 400, CodeInvalidJSON, "select at most one of plan, planDigest, or workflowId")
 		return
 	}
-	if _, err := s.GetRun(sourceID); err != nil {
+	sourceRun, err := s.GetRun(sourceID)
+	if err != nil {
 		writeError(w, 404, CodeNotFound, err.Error())
 		return
 	}
-	if request.PlanDigest != "" {
-		raw, err := s.GetWorkflowVersion(request.PlanDigest)
-		if errors.Is(err, state.ErrWorkflowVersionRetired) {
-			writeError(w, http.StatusGone, CodeWorkflowVersionRetired, err.Error())
+	hasInlinePlan := request.Plan != nil
+	targetDigest := request.PlanDigest
+	if request.WorkflowID != "" {
+		nw, nwErr := s.GetNamedWorkflow(request.WorkflowID)
+		if nwErr != nil {
+			writeError(w, 404, CodeNotFound, nwErr.Error())
 			return
 		}
-		if err != nil {
-			writeError(w, 404, CodeNotFound, err.Error())
+		targetDigest = nw.CurrentDigest
+	}
+	if targetDigest != "" {
+		raw, gErr := s.GetWorkflowVersion(targetDigest)
+		if errors.Is(gErr, state.ErrWorkflowVersionRetired) {
+			writeError(w, http.StatusGone, CodeWorkflowVersionRetired, gErr.Error())
+			return
+		}
+		if gErr != nil {
+			writeError(w, 404, CodeNotFound, gErr.Error())
 			return
 		}
 		request.Plan = &plan.Plan{}
@@ -60,7 +82,23 @@ func handleForkRun(w http.ResponseWriter, r *http.Request, s state.Store, runner
 			return
 		}
 	}
+	targetPlan := request.Plan
+	if targetPlan == nil {
+		var srcPlan plan.Plan
+		if err := json.Unmarshal(sourceRun.PlanJSON, &srcPlan); err == nil {
+			targetPlan = &srcPlan
+		}
+		targetDigest = sourceRun.PlanDigest
+	}
+	submissionMeta, ok := authorizeSubmissionRequest(
+		w, CallerFromRequest(r), runner, targetPlan, hasInlinePlan,
+		targetDigest, request.WorkflowID, sourceRun.WorkspaceID, "", "",
+	)
+	if !ok {
+		return
+	}
 	engine := plan.NewEngineWithStore(request.Plan, nil, s)
+	engine.SubmissionMetadata = submissionMeta
 	id, err := engine.ForkRun(sourceID, request.Input, request.ReuseActivations)
 	if err != nil {
 		writeError(w, 400, CodeRunError, err.Error())

@@ -45,7 +45,8 @@ func TestSchedulesAPI(t *testing.T) {
 	request(http.MethodPost, "/v1/schedules", []byte(`{"unknown":true}`), http.StatusBadRequest)
 	request(http.MethodPut, "/v1/schedules", nil, http.StatusMethodNotAllowed)
 	request(http.MethodGet, "/v1/schedules/missing/fires", nil, http.StatusNotFound)
-	request(http.MethodGet, "/v1/schedules/daily", nil, http.StatusNotFound)
+	request(http.MethodGet, "/v1/schedules/missing", nil, http.StatusNotFound)
+	request(http.MethodGet, "/v1/schedules/daily", nil, http.StatusOK)
 	var listed struct {
 		Schedules []schedule.Schedule `json:"schedules"`
 	}

@@ -150,7 +150,50 @@ produce an integrity failure. Reuploading valid bytes restores the artifact.
 Run and activation metadata remain available after payload cleanup.
 
 The report identifies `artifactStorage: "local"`. GC sweeps the runtime's local
-CAS and SQLite event/log/plan caches; it does not enumerate or delete remote S3
-objects, worker workspaces, or transfer staging files. Remote bucket lifecycle
-rules must preserve content referenced by runs and pins; a blanket age-based
-bucket expiration cannot provide that guarantee.
+CAS, expired local `.staging/` transfer files, and SQLite event/log/plan caches;
+it does not enumerate or delete remote S3 canonical objects or worker workspaces.
+Remote bucket lifecycle rules must preserve canonical content referenced by runs
+and pins; a blanket age-based bucket expiration on canonical objects cannot
+provide that guarantee, though a short lifecycle rule (for example 24 hours) on
+the `.staging/` prefix safely collects abandoned direct uploads.
+
+## Assignment-scoped artifact authorization
+
+Scoped workers authenticate with per-worker credentials (`AccessGrant` with
+`workerId` and `worker` permission, or enrolled worker credentials) rather than
+the legacy cluster `workerToken`. Artifact access is derived from the worker's
+active leased assignment:
+
+- **Reads:** `GET` and `HEAD` transfers succeed only when the requested digest
+  appears as an authorized input or dependency artifact reference on the active
+  assignment (`state = active`, current `coordinatorEpoch` and `generation`,
+  unexpired lease), or was committed by that exact assignment generation.
+  Knowing an arbitrary `sha256:` digest does not grant read access or reveal
+  whether the object exists in CAS.
+- **Uploads and quotas:** `GET /v1/artifacts/<digest>/transfer?method=PUT&size=<bytes>`
+  transactionally verifies assignment ownership and reserves `(1 object, size)`
+  against the assignment's upload object and byte quotas. Replayed declarations
+  for the same `(assignmentId, generation, digest)` with the same size are
+  idempotent and do not double-count quota; deduplicated content still counts
+  against the assignment's quota so global hash existence is not leaked.
+- **Staging isolation and fenced finalization:** Scoped uploads write to isolated
+  staging (`.staging/<stageId>`) via coordinator proxy or bounded-TTL presigned
+  S3 `PUT` URLs (`5m` maximum TTL), then call `POST /v1/artifacts/<digest>/finalize`.
+  Finalization re-verifies active worker credentials, assignment ownership,
+  `coordinatorEpoch`, and `generation`, checks exact SHA-256 and byte length,
+  and atomically promotes the object into canonical CAS.
+- **Input provenance:** Scoped workers can read artifact inputs authorized by
+  the submitting principal or produced by an accepted dependency in the same run.
+  A scoped submission can use digests in its operator-granted `artifactDigests`
+  list when the grant includes `artifacts:read`.
+- **Residual direct-transfer window:** Already issued S3 presigned URLs remain
+  cryptographically valid against their isolated `.staging/<stageId>` key until
+  their short TTL expires; Muxlio does not promise immediate revocation of an
+  already issued presigned URL. However, uncommitted staging writes are never
+  visible to runs and cannot be finalized after credential revocation. Managed
+  cleanup can finish transfers authorized before the generation was fenced,
+  within the configured grace period. Verified bytes from that window are
+  retained in run history. Remaining staging is removed by reconciliation.
+- **Legacy compatibility:** Explicit cluster `workerToken` configurations remain
+  supported for trusted historical installs, and scoped worker credentials never
+  silently downgrade to cluster-token privileges.

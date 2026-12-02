@@ -16,10 +16,10 @@ func (s *Store) AutomationHistoryPage(kind, id string, offset, limit int) ([]jso
 	var args []any
 	switch kind {
 	case "schedules":
-		query = `SELECT json_object('scheduleId',schedule_id,'dueAt',due_at,'through',through_at,'state',state,'runId',run_id) FROM schedule_fires WHERE schedule_id=? ORDER BY julianday(due_at) DESC,due_at DESC LIMIT ? OFFSET ?`
+		query = `SELECT json_object('scheduleId',schedule_id,'revision',revision,'triggerKind',trigger_kind,'dueAt',due_at,'through',through_at,'state',state,'reason',reason,'runId',run_id) FROM schedule_fires WHERE schedule_id=? ORDER BY julianday(due_at) DESC,due_at DESC LIMIT ? OFFSET ?`
 		args = []any{id, limit, offset}
 	case "triggers":
-		query = `SELECT json_object('triggerId',trigger_id,'idempotencyKey',idempotency_key,'runId',run_id,'state',state,'reason',reason,'timestamp',timestamp) FROM trigger_deliveries WHERE trigger_id=? ORDER BY id DESC LIMIT ? OFFSET ?`
+		query = `SELECT json_object('triggerId',trigger_id,'revision',revision,'eventId',event_id,'idempotencyKey',idempotency_key,'routeMode',route_mode,'correlationNamespace',correlation_namespace,'correlationKey',correlation_key,'correlationGeneration',correlation_generation,'runId',run_id,'state',state,'reason',reason,'timestamp',timestamp) FROM trigger_deliveries WHERE trigger_id=? ORDER BY id DESC LIMIT ? OFFSET ?`
 		args = []any{id, limit, offset}
 	case "subscriptions":
 		query = `SELECT json_remove(record_json,'$.payload') FROM subscription_deliveries WHERE subscription_id=? ORDER BY julianday(json_extract(record_json,'$.createdAt')) DESC,id DESC LIMIT ? OFFSET ?`
@@ -71,26 +71,15 @@ func (s *Store) ArtifactRevisionPage(runID string, before, limit int) ([]state.E
 }
 
 func (s *Store) SetAutomationEnabled(kind, id string, enabled bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	switch kind {
 	case "schedules":
-		var found int
-		if err := s.db.QueryRow(`SELECT 1 FROM schedules WHERE id=?`, id).Scan(&found); err != nil {
-			return err
-		}
-		_, err := s.db.Exec(`INSERT INTO automation_switches(kind,id,enabled) VALUES('schedules',?,?) ON CONFLICT(kind,id) DO UPDATE SET enabled=excluded.enabled`, id, enabled)
+		_, err := s.SetSchedulePaused(id, !enabled, 0, "", time.Now().UTC())
 		return err
-	case "triggers", "subscriptions":
-		// Table names come only from this fixed enum, never a user-provided identifier.
-		result, err := s.db.Exec(`UPDATE `+kind+` SET definition_json=json_set(definition_json,'$.enabled',json(?)) WHERE id=?`, map[bool]string{true: "true", false: "false"}[enabled], id)
-		if err != nil {
-			return err
-		}
-		n, err := result.RowsAffected()
-		if err == nil && n == 0 {
-			return sql.ErrNoRows
-		}
+	case "triggers":
+		_, err := s.SetTriggerEnabledCAS(id, enabled, 0)
+		return err
+	case "subscriptions":
+		_, err := s.SetSubscriptionEnabledCAS(id, enabled, 0, false)
 		return err
 	default:
 		return sql.ErrNoRows

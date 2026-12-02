@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/muxlio/muxlio-adapters/accounting"
+	"github.com/muxlio/muxlio-adapters/contract"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
@@ -67,6 +68,35 @@ func (x *measuredExecutor) snapshot() []queueSample {
 	defer x.mu.Unlock()
 	return append([]queueSample{}, x.samples...)
 }
+func (x *measuredExecutor) SupportsSessionV2(executor string) bool {
+	if s, ok := x.inner.(interface{ SupportsSessionV2(string) bool }); ok {
+		return s.SupportsSessionV2(executor)
+	}
+	return false
+}
+func (x *measuredExecutor) Descriptor(executor string) (*contract.AdapterManifest, error) {
+	if d, ok := x.inner.(interface {
+		Descriptor(string) (*contract.AdapterManifest, error)
+	}); ok {
+		return d.Descriptor(executor)
+	}
+	return nil, errors.New("descriptor unavailable")
+}
+
+type sessionObservation struct {
+	BindingCount           int                        `json:"bindingCount"`
+	ReceiptCount           int                        `json:"receiptCount"`
+	ActiveBindings         int                        `json:"activeBindings"`
+	InvalidatedGenerations int                        `json:"invalidatedGenerations"`
+	UncertainBindings      int                        `json:"uncertainBindings"`
+	UnsupportedBindings    int                        `json:"unsupportedBindings"`
+	CreatedTurns           int                        `json:"createdTurns"`
+	ResumedTurns           int                        `json:"resumedTurns"`
+	StatelessTurns         int                        `json:"statelessTurns"`
+	TTFOSamplesMS          []float64                  `json:"ttfoSamplesMs,omitempty"`
+	Bindings               []state.SessionBinding     `json:"bindings,omitempty"`
+	Receipts               []state.SessionTurnReceipt `json:"receipts,omitempty"`
+}
 
 type observation struct {
 	SchemaVersion              int                          `json:"schemaVersion"`
@@ -84,6 +114,7 @@ type observation struct {
 	Error                      string                       `json:"error,omitempty"`
 	Run                        *state.Run                   `json:"run"`
 	Accounting                 accounting.AccountingSummary `json:"accounting"`
+	Sessions                   *sessionObservation          `json:"sessions,omitempty"`
 }
 
 func writeJSON(path string, v any) error {
@@ -298,6 +329,49 @@ func runCase(dir, name string, p *plan.Plan, executor workers.Executor, capacity
 		if readErr != nil {
 			err = errors.Join(err, readErr)
 		}
+		bindings, _ := s.ListSessionBindings(id)
+		receipts, _ := s.ListSessionTurnReceipts(id)
+		if len(bindings) > 0 || len(receipts) > 0 {
+			attByID := make(map[string]state.ExecutionAttempt, len(attempts))
+			for _, a := range attempts {
+				attByID[a.ID] = a
+			}
+			so := &sessionObservation{
+				BindingCount: len(bindings),
+				ReceiptCount: len(receipts),
+				Bindings:     bindings,
+				Receipts:     receipts,
+			}
+			for _, b := range bindings {
+				switch b.State {
+				case state.SessionBindingActive:
+					so.ActiveBindings++
+				case state.SessionBindingUncertain:
+					so.UncertainBindings++
+				case state.SessionBindingUnsupported:
+					so.UnsupportedBindings++
+				case state.SessionBindingInvalidated:
+					so.InvalidatedGenerations++
+				}
+				so.InvalidatedGenerations += len(b.InvalidatedGenerations)
+			}
+			for _, rc := range receipts {
+				switch rc.Mode {
+				case "create":
+					so.CreatedTurns++
+				case "resume":
+					so.ResumedTurns++
+				case "stateless":
+					so.StatelessTurns++
+				}
+				if rc.FirstOutputAt != nil {
+					if att, ok := attByID[rc.AttemptID]; ok && att.WorkerStartedAt != nil && !rc.FirstOutputAt.Before(*att.WorkerStartedAt) {
+						so.TTFOSamplesMS = append(so.TTFOSamplesMS, float64(rc.FirstOutputAt.Sub(*att.WorkerStartedAt))/float64(time.Millisecond))
+					}
+				}
+			}
+			obs.Sessions = so
+		}
 		for _, a := range attempts {
 			if a.AwaitReconciliationReason != "" {
 				obs.ManualInterventionRequired = true
@@ -448,6 +522,20 @@ func runCase(dir, name string, p *plan.Plan, executor workers.Executor, capacity
 	case "agent-authored":
 		err = verifyAuthored(run, dir)
 		obs.Correct = err == nil
+	case "session-oneshot-normal", "session-oneshot-stable-prefix", "session-native-reuse", "session-worker-restart", "session-long-compaction":
+		st, _ := run.Output.(map[string]any)
+		doneFlag, _ := st["done"].(bool)
+		counts, _ := st["counts"].(map[string]any)
+		obs.Correct = doneFlag && counts != nil && fmt.Sprint(counts["critical"]) == "3" && fmt.Sprint(counts["warning"]) == "5" && fmt.Sprint(counts["info"]) == "4"
+	case "session-parallel-affinities":
+		items, _ := run.Output.([]any)
+		obs.Correct = len(items) == 4
+		for _, it := range items {
+			m, _ := it.(map[string]any)
+			if ok, _ := m["done"].(bool); !ok {
+				obs.Correct = false
+			}
+		}
 	}
 	if !obs.Correct && err == nil {
 		err = errors.New("output failed independent correctness check")

@@ -175,6 +175,227 @@ export interface BuildContext {
 
 // --- IR builder implementation ---
 
+const SESSION_AFFINITY_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+export function assertValidSessionRequirements(opts: ExecutorRequirements & { params?: unknown }): void {
+  const { sessionAffinity, sessionPolicy, session, sessionId, remoteTask, params } = opts;
+  if (sessionAffinity !== undefined && !SESSION_AFFINITY_RE.test(sessionAffinity)) {
+    throw new Error(
+      `muxlio: invalid sessionAffinity '${sessionAffinity}'; use 1..128 ASCII letters, digits, '.', '_', ':', or '-' starting with an alphanumeric character`,
+    );
+  }
+  if (
+    sessionPolicy !== undefined &&
+    sessionPolicy !== 'reuse' &&
+    sessionPolicy !== 'required' &&
+    sessionPolicy !== 'fresh'
+  ) {
+    throw new Error(`muxlio: invalid sessionPolicy '${String(sessionPolicy)}'; expected 'reuse', 'required', or 'fresh'`);
+  }
+  if (sessionAffinity !== undefined && sessionPolicy === 'fresh') {
+    throw new Error('muxlio: sessionAffinity cannot be combined with sessionPolicy "fresh"');
+  }
+  const paramSessionId =
+    params !== null && typeof params === 'object' && !Array.isArray(params)
+      ? (params as Record<string, unknown>)['sessionId']
+      : undefined;
+  const hasExplicitLegacy =
+    session !== undefined ||
+    (sessionId !== undefined && sessionId !== '') ||
+    remoteTask !== undefined ||
+    (typeof paramSessionId === 'string' && paramSessionId !== '');
+  if ((sessionAffinity !== undefined || sessionPolicy !== undefined) && hasExplicitLegacy) {
+    throw new Error(
+      'muxlio: sessionAffinity and sessionPolicy cannot be combined with explicit session, sessionId, or remoteTask',
+    );
+  }
+}
+
+function isAnyAgentExecutor(executor: string | undefined): boolean {
+  return executor === 'any' || executor === 'agent/any';
+}
+
+function extractSessionSecurityShape(node: Node): string {
+  const params =
+    node.params !== null && typeof node.params === 'object' && !Array.isArray(node.params)
+      ? (node.params as Record<string, unknown>)
+      : {};
+  const shape = {
+    workspaceMode: node.workspaceMode ?? 'snapshot',
+    executorVersion: node.executorVersion ?? '',
+    contractVersion: node.contractVersion ?? '',
+    environmentDigest: node.environment?.digest ?? '',
+    model: typeof params['model'] === 'string' ? params['model'] : '',
+    executionPolicy: params['executionPolicy'] ?? null,
+    secretRefs: params['secretRefs'] ?? null,
+    isolation: params['isolation'] ?? null,
+  };
+  const canonicalize = (v: unknown): string => {
+    if (Array.isArray(v)) return '[' + v.map(canonicalize).join(',') + ']';
+    if (v !== null && typeof v === 'object') {
+      const o = v as Record<string, unknown>;
+      return (
+        '{' +
+        Object.keys(o)
+          .filter((k) => o[k] !== undefined)
+          .sort()
+          .map((k) => JSON.stringify(k) + ':' + canonicalize(o[k]))
+          .join(',') +
+        '}'
+      );
+    }
+    return JSON.stringify(v);
+  };
+  return canonicalize(shape);
+}
+
+export function assertValidPlanSessionAffinity(plan: Plan): void {
+  const subgraphs = plan.subgraphs ?? {};
+
+  const affinitiesInSameScope = (node: Node, visited: Set<string>): Set<string> => {
+    const out = new Set<string>();
+    if (node.kind === 'execute' && node.sessionAffinity) {
+      out.add(node.sessionAffinity);
+    }
+    // branch and loop execute within the same namespace & map-item scope;
+    // map enters per-item ancestry and child enters an isolated child namespace.
+    const nested =
+      node.kind === 'branch'
+        ? [node.thenRef, node.elseRef]
+        : node.kind === 'loop'
+          ? [node.bodyRef]
+          : [];
+    for (const sgName of nested) {
+      if (!sgName || visited.has(sgName)) continue;
+      const sg = subgraphs[sgName];
+      if (!sg) continue;
+      visited.add(sgName);
+      for (const child of sg.nodes ?? []) {
+        for (const aff of affinitiesInSameScope(child, visited)) out.add(aff);
+      }
+      visited.delete(sgName);
+    }
+    return out;
+  };
+
+  const directDepsOf = (node: Node, localIds: Set<string>): Set<string> => {
+    const deps = new Set<string>();
+    const visitExpr = (expr: Expr | undefined): void => {
+      if (!expr) return;
+      if (expr.op === 'ref' && expr.node && localIds.has(expr.node)) deps.add(expr.node);
+      visitExpr(expr.expr);
+      visitExpr(expr.left);
+      visitExpr(expr.right);
+      for (const sub of Object.values(expr.fields ?? {})) visitExpr(sub);
+      for (const sub of expr.elements ?? []) visitExpr(sub);
+    };
+    for (const binding of Object.values(node.inputs ?? {})) {
+      if (binding?.ref?.node && localIds.has(binding.ref.node)) deps.add(binding.ref.node);
+      visitExpr(binding?.expr);
+    }
+    for (const expr of [node.items, node.key, node.condition, node.while, node.initState]) {
+      visitExpr(expr);
+    }
+    deps.delete(node.id);
+    return deps;
+  };
+
+  for (const [sgName, sg] of Object.entries(subgraphs)) {
+    const nodes = sg.nodes ?? [];
+    for (const node of nodes) {
+      if (node.kind === 'execute') assertValidSessionRequirements(node);
+    }
+    const localIds = new Set(nodes.map((n) => n.id));
+    const directDeps = new Map<string, Set<string>>();
+    for (const node of nodes) {
+      directDeps.set(node.id, directDepsOf(node, localIds));
+    }
+    const dependsOn = (target: string, prerequisite: string): boolean => {
+      const seen = new Set<string>();
+      const stack = [...(directDeps.get(target) ?? [])];
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        if (cur === prerequisite) return true;
+        if (seen.has(cur)) continue;
+        seen.add(cur);
+        for (const prev of directDeps.get(cur) ?? []) stack.push(prev);
+      }
+      return false;
+    };
+
+    const nodeAffinities = nodes.map((n) => affinitiesInSameScope(n, new Set([sgName])));
+    for (let i = 0; i < nodes.length; i++) {
+      for (let j = i + 1; j < nodes.length; j++) {
+        const a = nodes[i]!;
+        const b = nodes[j]!;
+        for (const aff of nodeAffinities[i]!) {
+          if (!nodeAffinities[j]!.has(aff)) continue;
+          if (!dependsOn(a.id, b.id) && !dependsOn(b.id, a.id)) {
+            throw new Error(
+              `muxlio: ambiguous execution order for sessionAffinity '${aff}' between '${a.id}' and '${b.id}' in subgraph '${sgName}'; declare an explicit dependency or 'after' ordering`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // Check static executor and security/config compatibility within each scope.
+  const scopeGroups = new Map<string, Array<{ sgName: string; node: Node }>>();
+  const walkScope = (sgName: string, scopeId: string, callStack: Set<string>): void => {
+    const visitKey = `${sgName}@${scopeId}`;
+    if (callStack.has(visitKey)) return;
+    const sg = subgraphs[sgName];
+    if (!sg) return;
+    callStack.add(visitKey);
+    for (const node of sg.nodes ?? []) {
+      if (node.kind === 'execute' && node.sessionAffinity) {
+        const key = `${scopeId}|${node.sessionAffinity}`;
+        const list = scopeGroups.get(key) ?? [];
+        list.push({ sgName, node });
+        scopeGroups.set(key, list);
+      } else if (node.kind === 'branch') {
+        if (node.thenRef) walkScope(node.thenRef, scopeId, callStack);
+        if (node.elseRef) walkScope(node.elseRef, scopeId, callStack);
+      } else if (node.kind === 'loop' && node.bodyRef) {
+        walkScope(node.bodyRef, scopeId, callStack);
+      } else if (node.kind === 'map' && node.bodyRef) {
+        walkScope(node.bodyRef, `${scopeId}/map:${node.id}`, callStack);
+      } else if (node.kind === 'child' && node.childRef) {
+        walkScope(node.childRef, `${scopeId}/child:${node.childRef}:${node.id}`, callStack);
+      }
+    }
+    callStack.delete(visitKey);
+  };
+  walkScope(plan.root || 'root', 'root', new Set());
+
+  for (const entries of scopeGroups.values()) {
+    let pinnedExecutor: string | undefined;
+    let pinnedShape: string | undefined;
+    let firstNodeId = '';
+    for (const { node } of entries) {
+      if (node.executor && !isAnyAgentExecutor(node.executor)) {
+        if (pinnedExecutor === undefined) {
+          pinnedExecutor = node.executor;
+        } else if (pinnedExecutor !== node.executor) {
+          throw new Error(
+            `muxlio: incompatible executors '${pinnedExecutor}' and '${node.executor}' sharing sessionAffinity '${node.sessionAffinity}'`,
+          );
+        }
+      }
+      const shape = extractSessionSecurityShape(node);
+      if (pinnedShape === undefined) {
+        pinnedShape = shape;
+        firstNodeId = node.id;
+      } else if (pinnedShape !== shape) {
+        throw new Error(
+          `muxlio: incompatible configuration between '${firstNodeId}' and '${node.id}' sharing sessionAffinity '${node.sessionAffinity}'`,
+        );
+      }
+    }
+  }
+}
+
 class IRBuilder implements BuildContext {
   private nodes: Node[] = [];
   private outputBindings: Record<string, Binding> = {};
@@ -237,6 +458,7 @@ class IRBuilder implements BuildContext {
   // --- Node builders ---
 
   execute(id: string, opts: ExecuteOptions): ExecuteResult {
+    assertValidSessionRequirements(opts);
     this.requiredExecutors.add(opts.executor);
     for (const executor of opts.fallbackExecutors ?? []) this.requiredExecutors.add(executor);
     const node: Node = {
@@ -249,6 +471,8 @@ class IRBuilder implements BuildContext {
       requiredCapabilities: opts.requiredCapabilities,
       session: opts.session,
       sessionId: opts.sessionId,
+      sessionAffinity: opts.sessionAffinity,
+      sessionPolicy: opts.sessionPolicy,
       remoteTask: opts.remoteTask,
       workspaceMode: opts.workspaceMode,
       concurrencyKeys: opts.concurrencyKeys,
@@ -513,6 +737,7 @@ export function defineWorkflow(def: WorkflowDefinition): CompiledWorkflow {
   }
 
   assertNoLiteralCredentials(plan);
+  assertValidPlanSessionAffinity(plan);
   plan.digest = computeDigest(plan);
   return { plan };
 }

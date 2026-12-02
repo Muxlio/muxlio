@@ -202,3 +202,29 @@ git log --oneline -2 FETCH_HEAD
 ```
 
 Once you want to keep the result, save the fetched tip to a local branch, for example `git branch review/muxlio-feature-batch FETCH_HEAD`. Export any commits you want to retain before removing the sandbox. [Docker Git workflow](https://docs.docker.com/ai/sandboxes/workflows/git/#sandbox-remote-behavior)
+
+## Reusable runtime profiles and managed provisioning
+
+Operators can configure reusable `environmentProfiles` in `config.json`. The local provisioner requires a v3 workload and mixins, a host-configured Docker Sandbox network policy, and a proxy credential for each agent. It adds per-sandbox network permissions and enrolls a run-scoped worker using a single-use credential. The worker supervisor shares a user with the agent, so this backend supports only `trusted-sandbox-only` profiles. [Kit composition](https://docs.docker.com/learn/content/build-your-first-sandbox-kit/) · [Local network rules](https://docs.docker.com/ai/governance/local/network-rules/)
+
+Set an operator-owned `executorAuthorization` policy for each agent listed in
+`allowedCapabilities`. Muxlio copies each policy into the sandbox worker's executor
+configuration. Use the same authorization fields as the worker's `authorization`
+setting. Set the tools, workspace access, and network access to match the
+executor's needs. [Execution authorization](architecture/execution-security.md)
+
+During cleanup, `limits.artifactTransferGraceSeconds` gives uploads with existing
+grants a bounded window to finish after cancellation or an execution timeout.
+Cleanup retains verified bytes in run history, including uploads that finished
+before the fence and had yet to appear in an assignment result. The fence
+immediately blocks result publication, new grants, and artifact reads.
+The worker credential is revoked before destruction, and unfinished transfers are
+recorded as lost outputs if the window closes or an operator forces cleanup.
+
+| Executor | Provider | Supported modes | Notes |
+| --- | --- | --- | --- |
+| `agent/codex` | `openai` | `proxy-api-key` | Configure with `sbx secret set openai`. OAuth requires a manually registered worker. |
+| `agent/claude` | `anthropic` | `proxy-api-key` | Configure with `sbx secret set anthropic`; interactive subscription OAuth is unsupported for headless provisioning |
+| `agent/cursor` | `cursor` | `proxy-api-key` | Configure with `sbx secret set cursor` and `sbx/cursor-mixin` |
+
+Host home directories (`~/.claude`, `~/.codex`, `~/.cursor`) are never mounted or copied into managed sandboxes, and outer `sbx` VM containment never substitutes for inner per-attempt `isolation.mode: "required"` unless `isolationBackends` is explicitly configured and advertised inside the sandbox. Submit or preflight a workflow against an authorized profile with `--environment-profile <name>` or `"environmentProfile"` in `POST /v1/runs` and `POST /v1/runs/preflight`.

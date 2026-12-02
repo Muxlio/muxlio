@@ -8,6 +8,41 @@ function attemptRowMarkup(a){
  const timing=`Admitted ${date(a.startedAt)} · Worker ${a.workerStartedAt?date(a.workerStartedAt):'unavailable'}`;
  return renderViewTemplate("operations/attempt-row-markup-attempt-card", [viewValue(esc(step)), viewValue(esc(a.executor||'Executor unavailable')), viewValue(esc(a.retryNumber??'—')), viewValue(esc(timing)), viewValue(esc(a.id)), viewValue(esc(a.id)), viewValue(a.awaitReconciliationReason?renderStatusBadge('awaiting_reconciliation','Needs reconciliation'):''), viewValue(esc(stateClass(a.state))), viewValue(esc(a.state)), viewValue(esc(a.effect||'Effect policy unavailable')), viewValue(buildAttemptAccountingMarkup(a.accounting)), viewValue(esc(a.executionDurationMs==null?'Unavailable':fmtDuration(a.executionDurationMs))), viewValue(esc(a.activationId)), viewValue(esc(a.id)), viewValue(outcome||a.operationRef?renderViewTemplate("operations/attempt-row-markup-attempt-outcome", [viewValue(validation?renderViewTemplate("operations/attempt-row-markup-attempt-validation"):''), viewValue(outcome?renderViewTemplate("shared/paragraph", [viewValue(esc(outcome))]):''), viewValue(a.operationRef?renderViewTemplate("operations/attempt-row-markup-subtle", [viewValue(esc(a.operationRef.id)), viewValue(a.operationRef.pollAt?` · next poll ${esc(date(a.operationRef.pollAt))}`:'')]):'')]):'')]);
 }
+function buildOperationsSessionsMarkup(payload: RunSessionsPayload | null){
+ if(!payload?.attributions?.length)return '';
+ const cards=payload.attributions.map(attr=>{
+  const name=(attr.affinityId||attr.logicalKey||'session').replace(/^explicit:/,'');
+  const stateLabel=attr.state||'stateless';
+  const tone={active:'succeeded',pending:'queued',unsupported:'waiting',invalidated:'paused',uncertain:'failed'}[stateLabel]||'';
+  const badge=renderStatusBadge(tone,stateLabel);
+  const cov=attr.cacheCoverage;
+  const hitLabel=cov?.hitRate!=null?`${(Number(cov.hitRate)*100).toFixed(1).replace(/\.0$/,'')}% (${cov.compatibleTurns}/${cov.totalTurns})`:'Unavailable';
+  const metrics=[
+   ['Turns',String(attr.turnCount||0)],
+   ['Cache read',cov?.compatibleCacheReadTokens!=null?fmtTokens(cov.compatibleCacheReadTokens):'Unavailable'],
+   ['Uncached input',cov?.uncachedInputSubtotal!=null?fmtTokens(cov.uncachedInputSubtotal):'Unavailable'],
+   ['Cache hit rate',hitLabel],
+   ['Tokens',attr.accounting?.tokens?.knownSubtotal!=null?fmtTokens(attr.accounting.tokens.knownSubtotal):'Unavailable'],
+  ].map(([k,v])=>renderDefinitionRow(k,v)).join('');
+  const modelsText=attr.modelsObserved?.length?`Models: ${attr.modelsObserved.join(', ')}`:'Models unavailable';
+  const reasonMarkup=attr.reason?renderViewTemplate("shared/paragraph",[viewValue(esc(attr.reason))]):'';
+  return renderViewTemplate("operations/operations-session-card",[
+   viewValue(esc(name)),
+   viewValue(esc(attr.generation)),
+   viewValue(esc(attr.selectedExecutor||'Executor unpinned')),
+   viewValue(esc(modelsText)),
+   viewValue(badge),
+   viewValue(esc(attr.ownerWorker?`owner ${attr.ownerWorker}`:'unpinned')),
+   viewValue(metrics),
+   viewValue(reasonMarkup),
+  ]);
+ }).join('');
+ return renderViewTemplate("operations/operations-sessions-section",[
+  viewValue(esc(`${payload.attributions.length} session generation${payload.attributions.length===1?'':'s'}`)),
+  viewValue(cards),
+ ]);
+}
+
 function renderRunOperations(run){
  if(operationsRun?.id!==run.id)operationsOffset=0;
  operationsRun=run;
@@ -19,7 +54,14 @@ function renderRunOperations(run){
  const rows=[['Plan version',run.planDigest||'Unavailable'],['End-to-end deadline',run.deadlineSeconds?date(new Date(Date.parse(run.createdAt)+run.deadlineSeconds*1000)):'No deadline'],['Attempts',`${overview.attempts??0}${limits.maxAttempts!=null?' / '+limits.maxAttempts:''}`],['Activations',`${overview.activations??0}${limits.maxActivations!=null?' / '+limits.maxActivations:''}`],['Active attempt limit',limits.maxActiveAttempts??'Unlimited'],['Accounting limits',(limits.accounting||[]).map(l=>`${l.kind} ${l.maximum} ${l.provider||l.currency||''} ${l.unit||l.basis||''} · ${l.onMissing||'fail-closed'}`).join('; ')||'Unlimited'],['Retention',run.pinned?'Pinned':run.retainedUntil?`Retained until ${date(run.retainedUntil)}`:'Service retention policy']];
  const markup=buildOperationsUsageSectionMarkup(overview.accounting,overview.attempts??0,states);
  if(typeof replaceHTMLPreservingDetails==="function")replaceHTMLPreservingDetails(panel,markup);else panel.innerHTML=markup;
- const settings=(document.getElementById('runSettings') as UIElement);if(settings){const html=renderViewTemplate("operations/html-execution-contract", [viewValue(rows.map(([label,value])=>renderDefinitionRow(label, value)).join('')), viewValue(run.fork?renderViewTemplate("operations/html-p", [viewValue(encodeURIComponent(run.fork.sourceRunId)), viewValue(esc(run.fork.sourceRunId)), viewValue(run.fork.reuseActivations?.length||0)]):'')]);if(typeof replaceHTMLPreservingDetails==='function')replaceHTMLPreservingDetails(settings,html);else settings.innerHTML=html;}
+ const settings=(document.getElementById('runSettings') as UIElement);
+ const renderSettings=(sessionsPayload: RunSessionsPayload | null)=>{
+  if(!settings)return;
+  const html=buildOperationsSessionsMarkup(sessionsPayload)+renderViewTemplate("operations/html-execution-contract", [viewValue(rows.map(([label,value])=>renderDefinitionRow(label, value)).join('')), viewValue(run.fork?renderViewTemplate("operations/html-p", [viewValue(encodeURIComponent(run.fork.sourceRunId)), viewValue(esc(run.fork.sourceRunId)), viewValue(run.fork.reuseActivations?.length||0)]):'')]);
+  if(typeof replaceHTMLPreservingDetails==='function')replaceHTMLPreservingDetails(settings,html);else settings.innerHTML=html;
+ };
+ renderSettings(typeof inspectorRunSessions!=='undefined'&&inspectorRunSessions?.runId===run.id?inspectorRunSessions:null);
+ if(typeof api==='function'){api(`/v1/runs/${encodeURIComponent(run.id)}/sessions`).then(s=>{if(operationsRun?.id===run.id){if(typeof inspectorRunSessions!=='undefined')inspectorRunSessions=s;renderSettings(s);}}).catch(()=>{});}
  if(typeof wbActiveTab!=='undefined'&&wbActiveTab==='operations')loadRunOperations();
 }
 async function loadRunOperations(){
@@ -71,5 +113,5 @@ async function loadSessionControls(runId,handle){
    try{await api(`/v1/runs/${encodeURIComponent(runId)}/sessions/${encodeURIComponent(handle.id)}/inputs`,{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':requestId},body:JSON.stringify(payload)});status.textContent='Input accepted. Awaiting delivery acknowledgement.';form.reset();requestId=crypto.randomUUID();submitted=null;}
    catch(err){status.textContent=err.message;}finally{button.disabled=false;}
   };
- }catch(err){if(current===runId&&(document.getElementById('sessionControls') as UIElement)===panel)panel.textContent=`Session inputs unavailable: ${err.message}`;}
+ }catch(err){if(current===runId&&(document.getElementById('sessionControls') as UIElement)===panel){if(/404|not found/i.test(String(err?.message||'')))panel.remove();else panel.textContent=`Session inputs unavailable: ${err.message}`;}}
 }

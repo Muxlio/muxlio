@@ -262,9 +262,11 @@ var tools = []toolDef{
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"workspaceId": map[string]any{"type": "string", "description": "Operator-authorized workspace identity. Use list_workspaces to find the canonical ID, then use the same ID in preflight_run and list_runs."},
-				"originLabel": map[string]any{"type": "string", "description": "Optional opaque, user-visible origin label."},
-				"planDigest":  map[string]any{"type": "string", "description": "Immutable content digest returned by get_workflow, register_workflow_version, or list_workflow_versions. Supply instead of plan; the coordinator loads the stored definition and validates typed input."},
+				"workspaceId":        map[string]any{"type": "string", "description": "Operator-authorized workspace identity. Use list_workspaces to find the canonical ID, then use the same ID in preflight_run and list_runs."},
+				"environmentProfile": map[string]any{"type": "string", "description": "Optional operator-configured managed environment profile."},
+				"originLabel":        map[string]any{"type": "string", "description": "Optional opaque, user-visible origin label."},
+				"workflowId":         map[string]any{"type": "string", "description": "Named workflow ID registered on the coordinator. Supply instead of plan or planDigest to run its current revision."},
+				"planDigest":         map[string]any{"type": "string", "description": "Immutable content digest returned by get_workflow, register_workflow_version, or list_workflow_versions. Supply instead of plan; the coordinator loads the stored definition and validates typed input."},
 				"plan": map[string]any{
 					"description": "The complete inline Plan IR as a JSON object. Use for one-off runs.",
 					"type":        "object",
@@ -279,7 +281,11 @@ var tools = []toolDef{
 				},
 			},
 			"required": []string{"input"},
-			"oneOf":    []any{map[string]any{"required": []string{"plan"}, "not": map[string]any{"required": []string{"planDigest"}}}, map[string]any{"required": []string{"planDigest"}, "not": map[string]any{"required": []string{"plan"}}}},
+			"oneOf": []any{
+				map[string]any{"required": []string{"plan"}, "not": map[string]any{"anyOf": []any{map[string]any{"required": []string{"planDigest"}}, map[string]any{"required": []string{"workflowId"}}}}},
+				map[string]any{"required": []string{"planDigest"}, "not": map[string]any{"anyOf": []any{map[string]any{"required": []string{"plan"}}, map[string]any{"required": []string{"workflowId"}}}}},
+				map[string]any{"required": []string{"workflowId"}, "not": map[string]any{"anyOf": []any{map[string]any{"required": []string{"plan"}}, map[string]any{"required": []string{"planDigest"}}}}},
+			},
 		},
 	},
 	{
@@ -519,12 +525,23 @@ var tools = []toolDef{
 					"description": "JSON input to validate against the plan's inputSchema. Defaults to {} when omitted.",
 					"type":        "object",
 				},
+				"planDigest": map[string]any{
+					"type":        "string",
+					"description": "Optional registered workflow digest to preflight instead of an inline plan.",
+				},
+				"workflowId": map[string]any{
+					"type":        "string",
+					"description": "Optional named workflow ID to preflight instead of an inline plan.",
+				},
+				"environmentProfile": map[string]any{
+					"type":        "string",
+					"description": "Optional operator-configured managed environment profile.",
+				},
 				"workspaceId": map[string]any{
 					"type":        "string",
 					"description": "Optional workspace identity. Use list_workspaces to find the canonical ID for workspace-aware validation.",
 				},
 			},
-			"required": []string{"plan"},
 		},
 	},
 	{
@@ -1164,19 +1181,31 @@ func (s *server) toolRegisterWorkflowVersion(args json.RawMessage) toolCallResul
 
 func (s *server) toolStartRun(args json.RawMessage) toolCallResult {
 	var params struct {
-		OriginLabel    string          `json:"originLabel,omitempty"`
-		WorkspaceID    string          `json:"workspaceId,omitempty"`
-		Plan           json.RawMessage `json:"plan"`
-		PlanDigest     string          `json:"planDigest,omitempty"`
-		Input          json.RawMessage `json:"input"`
-		IdempotencyKey string          `json:"idempotencyKey,omitempty"`
+		OriginLabel        string          `json:"originLabel,omitempty"`
+		WorkspaceID        string          `json:"workspaceId,omitempty"`
+		EnvironmentProfile string          `json:"environmentProfile,omitempty"`
+		Plan               json.RawMessage `json:"plan"`
+		PlanDigest         string          `json:"planDigest,omitempty"`
+		WorkflowID         string          `json:"workflowId,omitempty"`
+		Input              json.RawMessage `json:"input"`
+		IdempotencyKey     string          `json:"idempotencyKey,omitempty"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
 		return errResult("invalid arguments: " + err.Error())
 	}
 	hasPlan := len(params.Plan) > 0 && string(params.Plan) != "null"
-	if hasPlan == (params.PlanDigest != "") {
-		return errResult("select exactly one of plan or planDigest")
+	selectors := 0
+	if hasPlan {
+		selectors++
+	}
+	if params.PlanDigest != "" {
+		selectors++
+	}
+	if params.WorkflowID != "" {
+		selectors++
+	}
+	if selectors != 1 {
+		return errResult("select exactly one of plan, planDigest, or workflowId")
 	}
 	if len(params.Input) == 0 {
 		params.Input = json.RawMessage(`{}`)
@@ -1204,11 +1233,16 @@ func (s *server) toolStartRun(args json.RawMessage) toolCallResult {
 	}
 	if hasPlan {
 		body["plan"] = params.Plan
-	} else {
+	} else if params.PlanDigest != "" {
 		body["planDigest"], _ = json.Marshal(params.PlanDigest)
+	} else {
+		body["workflowId"], _ = json.Marshal(params.WorkflowID)
 	}
 	if params.WorkspaceID != "" {
 		body["workspaceId"], _ = json.Marshal(params.WorkspaceID)
+	}
+	if params.EnvironmentProfile != "" {
+		body["environmentProfile"], _ = json.Marshal(params.EnvironmentProfile)
 	}
 	var keys []string
 	if params.IdempotencyKey != "" {
@@ -1430,25 +1464,47 @@ func (s *server) toolSendSignal(args json.RawMessage) toolCallResult {
 
 func (s *server) toolPreflightRun(args json.RawMessage) toolCallResult {
 	var params struct {
-		WorkspaceID string          `json:"workspaceId,omitempty"`
-		Plan        json.RawMessage `json:"plan"`
-		Input       json.RawMessage `json:"input,omitempty"`
+		WorkspaceID        string          `json:"workspaceId,omitempty"`
+		EnvironmentProfile string          `json:"environmentProfile,omitempty"`
+		Plan               json.RawMessage `json:"plan"`
+		PlanDigest         string          `json:"planDigest,omitempty"`
+		WorkflowID         string          `json:"workflowId,omitempty"`
+		Input              json.RawMessage `json:"input,omitempty"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
 		return errResult("invalid arguments: " + err.Error())
 	}
-	if len(params.Plan) == 0 {
-		return errResult("plan is required")
+	hasPlan := len(params.Plan) > 0 && string(params.Plan) != "null"
+	selectors := 0
+	if hasPlan {
+		selectors++
+	}
+	if params.PlanDigest != "" {
+		selectors++
+	}
+	if params.WorkflowID != "" {
+		selectors++
+	}
+	if selectors != 1 {
+		return errResult("select exactly one of plan, planDigest, or workflowId")
 	}
 
-	body := map[string]json.RawMessage{
-		"plan": params.Plan,
+	body := map[string]json.RawMessage{}
+	if hasPlan {
+		body["plan"] = params.Plan
+	} else if params.PlanDigest != "" {
+		body["planDigest"], _ = json.Marshal(params.PlanDigest)
+	} else {
+		body["workflowId"], _ = json.Marshal(params.WorkflowID)
 	}
 	if len(params.Input) > 0 {
 		body["input"] = params.Input
 	}
 	if params.WorkspaceID != "" {
 		body["workspaceId"], _ = json.Marshal(params.WorkspaceID)
+	}
+	if params.EnvironmentProfile != "" {
+		body["environmentProfile"], _ = json.Marshal(params.EnvironmentProfile)
 	}
 
 	resp, err := s.api.post("/v1/runs/preflight", body)

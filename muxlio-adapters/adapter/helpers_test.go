@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/muxlio/muxlio-adapters/contract"
 )
 
 func TestParseTokenUsageRejectsMixedValidAndInvalidCounts(t *testing.T) {
@@ -544,3 +546,90 @@ func TestCollectOutputsRejectsProseAsJSONAndPreservesArtifacts(t *testing.T) {
 		t.Fatalf("lost inspectable content: %v", outputs)
 	}
 }
+
+func TestComposePromptCacheFriendlyPrefixAndResumeDelta(t *testing.T) {
+	dir1 := filepath.Join(t.TempDir(), "attempt-1-random-scratch")
+	dir2 := filepath.Join(t.TempDir(), "attempt-2-random-scratch")
+	if err := os.MkdirAll(dir1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	req1 := &Request{
+		Task:    "Implement durable logic carefully.",
+		WorkDir: dir1,
+		NodeID:  "implement_step",
+		Inputs: map[string]any{
+			"spec": "Large specification text that remains constant across turns.",
+			"zeta": map[string]any{"stable": true},
+		},
+		Outputs: map[string]OutputDecl{
+			"summary": {Mime: "application/json"},
+		},
+	}
+	req1Copy := *req1
+	req1Copy.WorkDir = dir2
+	req1Copy.Inputs = map[string]any{
+		"zeta": map[string]any{"stable": true},
+		"spec": "Large specification text that remains constant across turns.",
+	}
+
+	p1, err := ComposePrompt(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := ComposePrompt(&req1Copy)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Everything up to the scratch Workspace rule must be byte-for-byte identical
+	// regardless of input map iteration order or random scratch directory name.
+	cut1 := strings.Index(p1, "\n\nWorkspace rule:")
+	cut2 := strings.Index(p2, "\n\nWorkspace rule:")
+	if cut1 <= 0 || cut1 != cut2 || p1[:cut1] != p2[:cut2] {
+		t.Fatalf("prompt prefix is not deterministic across scratch directories:\np1=%q\np2=%q", p1, p2)
+	}
+	if strings.Index(p1, "Node ID:") < cut1 {
+		t.Fatalf("audit Node ID appeared ahead of stable prefix: %q", p1)
+	}
+
+	priorDigests := ComputeInputDigests(dir1, req1.Inputs)
+	resumeReq := &Request{
+		Task:    "Address review feedback.",
+		WorkDir: dir2,
+		NodeID:  "fix_step",
+		Inputs: map[string]any{
+			"spec":     "Large specification text that remains constant across turns.",
+			"zeta":     map[string]any{"stable": true},
+			"feedback": "Fix edge case in validation.",
+		},
+		Outputs: map[string]OutputDecl{
+			"summary": {Mime: "application/json"},
+		},
+		Session: &contract.SessionRequest{
+			Mode:              "resume",
+			TurnNumber:        2,
+			PriorInputDigests: priorDigests,
+		},
+	}
+	resumedPrompt, err := ComposePrompt(resumeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(resumedPrompt, "Large specification text that remains constant across turns.") {
+		t.Fatalf("unchanged input was re-inlined verbatim on resumed turn: %q", resumedPrompt)
+	}
+	if !contains(resumedPrompt, "Fix edge case in validation.") {
+		t.Fatalf("changed feedback input missing from resumed prompt: %q", resumedPrompt)
+	}
+	if !contains(resumedPrompt, "Unchanged inputs retained in session context: spec, zeta") {
+		t.Fatalf("unchanged input summary missing from resumed prompt: %q", resumedPrompt)
+	}
+	if !contains(resumedPrompt, dir2+"/summary") {
+		t.Fatalf("updated scratch output contract missing from resumed prompt: %q", resumedPrompt)
+	}
+}
+

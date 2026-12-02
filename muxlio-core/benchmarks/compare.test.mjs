@@ -78,3 +78,28 @@ test('reads raw bundles and counts setup failures as missing observations', t =>
   writeFileSync(path, 'broken JSON');
   assert.throws(() => compare([directory]));
 });
+test('summarizes session continuity, turn modes and TTFO percentiles when present', () => {
+  const sessionManifest = { schemaVersion: 1, suite: 'muxlio-reference/v1', cases: ['session-native-reuse'], repetitions: 2, costBasis: 'reported' };
+  const s1 = sample(1, {
+    case: 'session-native-reuse',
+    sessions: {
+      bindingCount: 2, activeBindings: 2, invalidatedGenerations: 0, uncertainBindings: 0, unsupportedBindings: 0,
+      createdTurns: 2, resumedTurns: 2, statelessTurns: 0, ttfoSamplesMs: [120, 80],
+    },
+  });
+  const s2 = sample(2, {
+    case: 'session-native-reuse',
+    sessions: {
+      bindingCount: 2, activeBindings: 2, invalidatedGenerations: 1, uncertainBindings: 0, unsupportedBindings: 0,
+      createdTurns: 3, resumedTurns: 1, statelessTurns: 0, ttfoSamplesMs: [200],
+    },
+  });
+  const row = summarize(sessionManifest, [s1, s2], '/raw').cases[0];
+  assert.equal(row.sessions.createdTurns, 5);
+  assert.equal(row.sessions.resumedTurns, 3);
+  assert.equal(row.sessions.invalidatedGenerations, 1);
+  assert.equal(row.sessions.ttfoSampleCount, 3);
+  assert.equal(row.sessions.ttfoMedianMs, 120);
+  assert.equal(row.sessions.ttfoP95Ms, 200);
+});
+

@@ -87,6 +87,8 @@ type Node struct {
 	RequiredCapabilities map[string]string             `json:"requiredCapabilities,omitempty"`
 	Session              *contract.SessionRequest      `json:"session,omitempty"`
 	SessionID            string                        `json:"sessionId,omitempty"`
+	SessionAffinity      string                        `json:"sessionAffinity,omitempty"`
+	SessionPolicy        string                        `json:"sessionPolicy,omitempty"`
 	RemoteTask           *contract.RemoteTaskReference `json:"remoteTask,omitempty"`
 	ExecutorVersion      string                        `json:"executorVersion,omitempty"`
 	PlacementLabels      map[string]string             `json:"placementLabels,omitempty"`
@@ -266,7 +268,7 @@ func (b *Binding) Resolve(ctx *EvalContext) (any, error) {
 
 // NodeKinds enumerates the supported node kinds.
 const (
-	// CurrentIRVersion is the only Plan IR version interpreted by this build.
+	// CurrentIRVersion is the Plan IR version emitted by SDK compilers.
 	CurrentIRVersion = "1.0"
 
 	KindExecute = "execute"

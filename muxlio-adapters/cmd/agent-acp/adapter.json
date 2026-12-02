@@ -9,10 +9,13 @@
     "usage": false,
     "cancel": true,
     "permission": false,
-    "session": false,
+    "session": true,
     "remoteTask": false,
     "typedResult": false
   },
   "requiresHostExecution": true,
+  "capabilityVersions": {
+    "session": "2"
+  },
   "probeVersion": "1"
 }

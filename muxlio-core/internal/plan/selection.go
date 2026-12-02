@@ -10,6 +10,30 @@ import (
 )
 
 func (e *Engine) prepareExecutionAttempt(req workers.ExecuteRequest, node *Node, scope []string, prior []state.ExecutionAttempt, keyedExecutor string, retryNumber int) (workers.ExecuteRequest, time.Time, error) {
+	if e.EnvironmentGate != nil && !req.ProtectedProfileBound {
+		if gErr := e.EnvironmentGate(req.RunID); gErr != nil {
+			return req, time.Time{}, gErr
+		}
+	}
+	ceiling, authRev, authErr := e.resolveEffectiveAuthority(req.RunID)
+	if authErr != nil {
+		return req, time.Time{}, fmt.Errorf("muxlio: execution authority: %w", authErr)
+	}
+	if req.ProtectedProfileBound && req.AuthorizationRevision != authRev {
+		return req, time.Time{}, fmt.Errorf("muxlio: protected invocation authority changed before dispatch: %w", state.ErrAuthorityDenied)
+	}
+	req.AuthorizationRevision = authRev
+	if ceiling != nil {
+		req.ArtifactInputCeiling = &ceiling.AllowedArtifactDigests
+	}
+	if ceiling != nil && !req.ProtectedProfileBound {
+		var cErr error
+		req, cErr = workers.ConstrainExecuteRequestByAuthority(req, ceiling)
+		if cErr != nil {
+			return req, time.Time{}, fmt.Errorf("muxlio: execution authority: %w", cErr)
+		}
+	}
+
 	admission, deferred := e.executor.(workers.AdmissionSelector)
 	deferred = deferred && admission.SelectAtAdmission()
 	if workers.IsAnyAgent(req.Executor) && !deferred {
@@ -40,6 +64,9 @@ func (e *Engine) prepareExecutionAttempt(req workers.ExecuteRequest, node *Node,
 				return req, time.Time{}, err
 			}
 			preferences, load := selectionPreferences(req.RunID, node, scope, history, dependencies)
+			if req.Session != nil && req.Session.Mode == "create" {
+				preferences.PreferSessionV2 = true
+			}
 			req.AgentSelection = preferences
 			if !deferred {
 				selector, ok := e.executor.(workers.ExecutorSelector)
@@ -59,6 +86,13 @@ func (e *Engine) prepareExecutionAttempt(req workers.ExecuteRequest, node *Node,
 		}
 		req.Executor = resolved
 	}
+	if ceiling != nil {
+		var cErr error
+		req, cErr = workers.ConstrainExecuteRequestByAuthority(req, ceiling)
+		if cErr != nil {
+			return req, time.Time{}, fmt.Errorf("muxlio: execution authority: %w", cErr)
+		}
+	}
 	guarded, err := workers.GuardSelectionRequest(req)
 	if err != nil {
 		return req, time.Time{}, fmt.Errorf("muxlio: execution policy: %w", err)
@@ -69,7 +103,7 @@ func (e *Engine) prepareExecutionAttempt(req workers.ExecuteRequest, node *Node,
 	if _, queued := e.executor.(workers.QueuedExecutor); queued {
 		status = "queued"
 	}
-	err = e.admitAttempt(state.ExecutionAttempt{ID: req.AttemptID, RunID: req.RunID, ActivationID: req.ActivationID, RetryNumber: retryNumber, Executor: req.Executor, State: status, StartedAt: started, Effect: req.Effect, IdempotencyKey: req.IdempotencyKey})
+	err = e.admitAttempt(state.ExecutionAttempt{ID: req.AttemptID, RunID: req.RunID, ActivationID: req.ActivationID, RetryNumber: retryNumber, Executor: req.Executor, State: status, StartedAt: started, Effect: req.Effect, IdempotencyKey: req.IdempotencyKey, AuthRevision: authRev})
 	return guarded, started, err
 }
 

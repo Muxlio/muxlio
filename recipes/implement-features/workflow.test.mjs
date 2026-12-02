@@ -26,12 +26,15 @@ test('implement-features plan structure', () => {
   // implement is the first step in the body.
   const implement = body.nodes.find((n) => n.id === 'implement');
   assert.equal(implement?.executor, 'agent/any');
+  assert.equal(implement?.sessionAffinity, 'implementer');
   assert.equal(implement?.fallbackExecutors, undefined);
   const review = body.nodes.find((n) => n.id === 'review');
   assert.equal(review?.executor, 'agent/any');
+  assert.equal(review?.sessionAffinity, 'reviewer');
   assert.equal(review?.fallbackExecutors, undefined);
   const fixNode = Object.values(plan.subgraphs).flatMap((g) => g.nodes).find((n) => n.id === 'fix');
   assert.equal(fixNode?.executor, 'agent/any');
+  assert.equal(fixNode?.sessionAffinity, 'implementer');
   assert.equal(fixNode?.fallbackExecutors, undefined);
 
   const allNodes = Object.values(plan.subgraphs).flatMap((g) => g.nodes);

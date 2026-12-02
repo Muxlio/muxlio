@@ -21,8 +21,10 @@ import (
 	"github.com/muxlio/muxlio-core/internal/api"
 	"github.com/muxlio/muxlio-core/internal/artifacts"
 	"github.com/muxlio/muxlio-core/internal/coordinatorlog"
+	"github.com/muxlio/muxlio-core/internal/environments"
 	"github.com/muxlio/muxlio-core/internal/mcp"
 	"github.com/muxlio/muxlio-core/internal/plan"
+	"github.com/muxlio/muxlio-core/internal/schedule"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 	"github.com/muxlio/muxlio-core/internal/subscription"
@@ -30,14 +32,99 @@ import (
 )
 
 type serverRunner struct {
-	store     *sqlite.Store
-	exec      workers.Executor
-	artifacts artifacts.Driver
-	mu        sync.Mutex
-	engines   map[string]*plan.Engine
-	workers   map[string]chan struct{}
-	ctx       context.Context
-	wg        sync.WaitGroup
+	store            *sqlite.Store
+	exec             workers.Executor
+	artifacts        artifacts.Driver
+	authorityChecker func(callerID string, pinned *state.ExecutionAuthority) (*state.ExecutionAuthority, string, error)
+	mu               sync.Mutex
+	engines          map[string]*plan.Engine
+	workers          map[string]chan struct{}
+	ctx              context.Context
+	wg               sync.WaitGroup
+}
+
+func liveAuthorityCheckerFromGrants(loadGrants func() ([]api.AccessGrant, error)) func(callerID string, pinned *state.ExecutionAuthority) (*state.ExecutionAuthority, string, error) {
+	return func(callerID string, pinned *state.ExecutionAuthority) (*state.ExecutionAuthority, string, error) {
+		if pinned == nil {
+			return nil, "", nil
+		}
+		if pinned.GrantID == "" && (strings.HasPrefix(callerID, "trigger:") || strings.HasPrefix(callerID, "schedule:")) {
+			return pinned, state.ComputeAuthRevision(callerID, false, pinned), nil
+		}
+		if loadGrants == nil {
+			return pinned, state.ComputeAuthRevision(callerID, false, pinned), nil
+		}
+		grants, err := loadGrants()
+		if err != nil {
+			return nil, "", fmt.Errorf("%w: credential configuration unavailable: %v", state.ErrPrincipalRevoked, err)
+		}
+		if len(grants) == 0 && pinned.GrantID == "" && !strings.HasPrefix(callerID, "credential:") {
+			return pinned, state.ComputeAuthRevision(callerID, false, pinned), nil
+		}
+		for _, g := range grants {
+			credID := fmt.Sprintf("credential:%x", sha256.Sum256([]byte(strings.TrimSpace(g.Token))))
+			matchesGrantID := pinned.GrantID != "" && g.GrantID == pinned.GrantID
+			matchesToken := g.Token != "" && (credID == callerID || credID == pinned.GrantID)
+			if !matchesGrantID && !matchesToken {
+				continue
+			}
+			if g.Revoked {
+				return nil, "", fmt.Errorf("%w: grant %q is revoked", state.ErrPrincipalRevoked, g.GrantID)
+			}
+			if g.ExpiresAt != "" {
+				exp, pErr := time.Parse(time.RFC3339, g.ExpiresAt)
+				if pErr != nil || !time.Now().Before(exp) {
+					return nil, "", fmt.Errorf("%w: grant %q has expired", state.ErrPrincipalRevoked, g.GrantID)
+				}
+			}
+			var liveAuth state.ExecutionAuthority
+			if g.SubmissionAuthority != nil {
+				liveAuth = g.SubmissionAuthority.Normalized()
+			}
+			liveAuth.GrantID = pinned.GrantID
+			liveAuth.AllowedArtifactDigests = g.AuthorizedArtifactInputs()
+			narrowed, err := pinned.Narrow(liveAuth)
+			if err != nil {
+				return nil, "", err
+			}
+			return &narrowed, state.ComputeAuthRevision(callerID, false, &narrowed), nil
+		}
+		if pinned.GrantID != "" || strings.HasPrefix(callerID, "credential:") {
+			return nil, "", fmt.Errorf("%w: submitting grant is no longer active", state.ErrPrincipalRevoked)
+		}
+		return pinned, state.ComputeAuthRevision(callerID, false, pinned), nil
+	}
+}
+
+func (r *serverRunner) Coordinator() *api.Coordinator {
+	c, _ := r.exec.(*api.Coordinator)
+	return c
+}
+
+func (r *serverRunner) LiveAutomationAuthority(principal string, pinned *state.ExecutionAuthority) (*state.ExecutionAuthority, error) {
+	if r.authorityChecker == nil {
+		return pinned, nil
+	}
+	live, _, err := r.authorityChecker(principal, pinned)
+	return live, err
+}
+
+func (r *serverRunner) interruptEngine(runID string) {
+	r.mu.Lock()
+	engine := r.engines[runID]
+	r.mu.Unlock()
+	if engine != nil {
+		engine.Cancel()
+	}
+}
+
+func (r *serverRunner) attachEnginePolicies(engine *plan.Engine, metadata state.SubmissionMetadata) {
+	engine.Context = r.ctx
+	engine.SubmissionMetadata = metadata
+	engine.AuthorityChecker = r.authorityChecker
+	if c := r.Coordinator(); c != nil && len(c.ProtectedProfiles) > 0 {
+		engine.ProtectedProfiles = c.ProtectedProfiles
+	}
 }
 
 // PreflightRun validates against the coordinator used for actual submission.
@@ -97,7 +184,7 @@ func (r *serverRunner) CreatePlanRun(p *plan.Plan, input json.RawMessage) (strin
 		}
 	}
 	engine := plan.NewEngineWithStore(p, r.exec, r.store)
-	engine.Context = r.ctx
+	r.attachEnginePolicies(engine, state.SubmissionMetadata{})
 	runID, err := engine.CreateRun(input)
 	if err != nil {
 		return "", err
@@ -131,7 +218,11 @@ func (r *serverRunner) createIdempotentRun(p *plan.Plan, input json.RawMessage, 
 			if !ok {
 				return "", false, api.WorkspaceAuthorizationError{Message: "submission and plan workspace IDs disagree"}
 			}
-			if err := c.AuthorizePlanWorkspace(&pcopy, input); err != nil {
+			authFn := c.AuthorizePlanWorkspace
+			if metadata.EnvironmentProfile != "" {
+				authFn = c.AuthorizePlanWorkspaceForEnvironment
+			}
+			if err := authFn(&pcopy, input); err != nil {
 				return "", false, err
 			}
 			selected := pcopy
@@ -139,7 +230,7 @@ func (r *serverRunner) createIdempotentRun(p *plan.Plan, input json.RawMessage, 
 			if _, err := selected.ComputeDigest(); err != nil {
 				return "", false, err
 			}
-			if err := c.AuthorizePlanWorkspace(&selected, input); err != nil {
+			if err := authFn(&selected, input); err != nil {
 				return "", false, err
 			}
 			if pcopy.WorkspaceID != selected.WorkspaceID {
@@ -153,7 +244,11 @@ func (r *serverRunner) createIdempotentRun(p *plan.Plan, input json.RawMessage, 
 		return "", false, err
 	}
 	if c, ok := r.exec.(*api.Coordinator); ok {
-		if err := c.AuthorizePlanWorkspace(&pcopy, input); err != nil {
+		authFn := c.AuthorizePlanWorkspace
+		if metadata.EnvironmentProfile != "" {
+			authFn = c.AuthorizePlanWorkspaceForEnvironment
+		}
+		if err := authFn(&pcopy, input); err != nil {
 			return "", false, err
 		}
 	}
@@ -171,8 +266,7 @@ func (r *serverRunner) createIdempotentRun(p *plan.Plan, input json.RawMessage, 
 	// Delegate actual run creation to the Engine so plan validation, input
 	// validation, and plan pinning happen exactly as in CreatePlanRun.
 	engine := plan.NewEngineWithStore(&pcopy, r.exec, r.store)
-	engine.Context = r.ctx
-	engine.SubmissionMetadata = metadata
+	r.attachEnginePolicies(engine, metadata)
 	runID, isDuplicate, err := engine.CreateRunIdempotent(rawInput, idempotencyKey, inputDigest)
 	if err != nil {
 		return "", false, err
@@ -212,12 +306,16 @@ func (r *serverRunner) createRegisteredRun(raw []byte, input json.RawMessage, wo
 		}
 	}
 	if c, ok := r.exec.(*api.Coordinator); ok {
-		if err := c.AuthorizePlanWorkspace(&selected, input); err != nil {
+		authFn := c.AuthorizePlanWorkspace
+		if metadata.EnvironmentProfile != "" {
+			authFn = c.AuthorizePlanWorkspaceForEnvironment
+		}
+		if err := authFn(&selected, input); err != nil {
 			return "", false, err
 		}
 		if p.WorkspaceID != "" {
 			original := p
-			if err := c.AuthorizePlanWorkspace(&original, input); err != nil {
+			if err := authFn(&original, input); err != nil {
 				return "", false, err
 			}
 			if original.WorkspaceID != selected.WorkspaceID {
@@ -232,8 +330,7 @@ func (r *serverRunner) createRegisteredRun(raw []byte, input json.RawMessage, wo
 	}
 	h := sha256.Sum256(input)
 	engine := plan.NewEngineWithStore(&p, r.exec, r.store)
-	engine.Context = r.ctx
-	engine.SubmissionMetadata = metadata
+	r.attachEnginePolicies(engine, metadata)
 	id, duplicate, err := engine.CreateRegisteredRun(raw, input, selected.WorkspaceID, key, hex.EncodeToString(h[:]))
 	if err != nil || duplicate {
 		return id, duplicate, err
@@ -269,7 +366,7 @@ func (r *serverRunner) StartPersistedRun(id string) error {
 		return err
 	}
 	engine := plan.NewEngineWithStore(&p, r.exec, r.store)
-	engine.Context = r.ctx
+	r.attachEnginePolicies(engine, run.SubmissionMetadata)
 	r.engines[id] = engine
 	r.workers[id] = make(chan struct{})
 	r.wg.Add(1)
@@ -285,7 +382,7 @@ func (r *serverRunner) runSchedules() {
 		if r.ctx.Err() != nil {
 			return
 		}
-		ids, err := r.store.TickSchedules(time.Now().UTC())
+		ids, err := r.store.TickSchedulesWithAuthority(time.Now().UTC(), r.scheduleLaunchAuthority)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "schedule tick:", err)
 		}
@@ -300,6 +397,38 @@ func (r *serverRunner) runSchedules() {
 		case <-ticker.C:
 		}
 	}
+}
+
+func (r *serverRunner) scheduleLaunchAuthority(d schedule.Definition, rawPlan []byte) (*state.ExecutionAuthority, error) {
+	live, err := r.LiveAutomationAuthority("schedule:"+d.ID, d.Authority)
+	if err != nil {
+		return nil, err
+	}
+	if live != nil && live.GrantID != "" &&
+		!live.PermitsWorkflowID(d.WorkflowID) && !live.PermitsWorkflowDigest(d.WorkflowDigest) {
+		return nil, state.ErrAuthorityDenied
+	}
+	if d.EnvironmentProfile != "" {
+		coord := r.Coordinator()
+		if coord == nil {
+			return nil, errors.New("managed environment provisioner is unavailable")
+		}
+		profile, exists := coord.EnvironmentProfiles[d.EnvironmentProfile]
+		if !exists {
+			return nil, fmt.Errorf("environment profile %q is no longer configured", d.EnvironmentProfile)
+		}
+		if err := profile.Validate(d.EnvironmentProfile); err != nil {
+			return nil, err
+		}
+	}
+	var selected plan.Plan
+	if err := json.Unmarshal(rawPlan, &selected); err != nil {
+		return nil, err
+	}
+	if err := selected.VerifyDigest(); err != nil {
+		return nil, err
+	}
+	return live, plan.ValidatePlanAgainstAuthority(&selected, d.WorkspaceID, d.EnvironmentProfile, live)
 }
 
 func (r *serverRunner) Run(runID string) error {
@@ -329,7 +458,38 @@ func (r *serverRunner) Run(runID string) error {
 		}
 		r.mu.Unlock()
 	}()
-	return engine.Run(runID)
+	if run, err := r.store.GetRun(runID); err == nil && run != nil && run.SubmissionMetadata.EnvironmentProfile != "" {
+		if c := r.Coordinator(); c != nil && c.EnvironmentManager != nil {
+			var env *state.ManagedEnvironment
+			provErr := engine.AuthorizeRunStartup(run)
+			if provErr == nil {
+				env, provErr = c.EnvironmentManager.EnsureRunEnvironment(engine.RunContext(run.CreatedAt), run, 1)
+			}
+			if provErr != nil {
+				if r.ctx.Err() != nil {
+					return provErr
+				}
+				_ = r.store.SetRunError(runID, provErr)
+				_, _ = r.store.TransitionRunState(runID, []string{plan.RunCreated, plan.RunRunning, plan.RunWaiting, plan.RunPaused}, plan.RunFailed)
+				if failedRun, gErr := r.store.GetRun(runID); gErr == nil && failedRun != nil {
+					_ = c.EnvironmentManager.OnRunTerminal(context.Background(), failedRun, 1)
+				}
+				return provErr
+			}
+			engine.ManagedEnvironmentID = env.ID
+			engine.ManagedWorkspaceID = env.BoundWorkspaceID
+			engine.EnvironmentGate = c.EnvironmentManager.CheckEnvironmentLiveForDispatch
+		}
+	}
+	runErr := engine.Run(runID)
+	if run, err := r.store.GetRun(runID); err == nil && run != nil && run.SubmissionMetadata.EnvironmentProfile != "" {
+		if run.State == plan.RunSucceeded || run.State == plan.RunFailed || run.State == plan.RunCancelled {
+			if c := r.Coordinator(); c != nil && c.EnvironmentManager != nil {
+				_ = c.EnvironmentManager.OnRunTerminal(context.Background(), run, 1)
+			}
+		}
+	}
+	return runErr
 }
 
 func (r *serverRunner) ControlRun(runID, action string) error {
@@ -408,6 +568,14 @@ func (r *serverRunner) ControlRun(runID, action string) error {
 		}
 		if engine != nil {
 			engine.Cancel()
+		} else if run.SubmissionMetadata.EnvironmentProfile != "" {
+			if c := r.Coordinator(); c != nil && c.EnvironmentManager != nil {
+				cancelledRun := *run
+				cancelledRun.State = plan.RunCancelled
+				go func(cp state.Run) {
+					_ = c.EnvironmentManager.OnRunTerminal(context.Background(), &cp, 1)
+				}(cancelledRun)
+			}
 		}
 	case "retry":
 		if run.State != plan.RunFailed && run.State != plan.RunCancelled {
@@ -423,7 +591,7 @@ func (r *serverRunner) ControlRun(runID, action string) error {
 		// from the store, so the new engine is never tainted by the old one's
 		// cancelled context.
 		newEngine := plan.NewEngineWithStore(nil, r.exec, r.store)
-		newEngine.Context = r.ctx
+		r.attachEnginePolicies(newEngine, run.SubmissionMetadata)
 		if err := newEngine.Retry(runID); err != nil {
 			r.mu.Unlock()
 			return err
@@ -530,9 +698,21 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 	}
 	if config != nil {
 		config.Workspaces, config.Workspace = pinnedBindings, coordinator.Workspace
+		coordinator.EnvironmentProfiles = config.EnvironmentProfiles
+		coordinator.ProtectedProfiles = config.ProtectedProfiles
 	}
 	coordinator.Artifacts = artifactDriver
 	runner := &serverRunner{store: store, exec: coordinator, artifacts: artifactDriver, engines: make(map[string]*plan.Engine), workers: make(map[string]chan struct{}), ctx: ctx}
+	coordinator.EnvironmentManager = &environments.Manager{
+		Store:             store,
+		Provider:          &environments.SBXProvider{},
+		Profiles:          coordinator.EnvironmentProfiles,
+		ResolveHostSource: coordinator.ResolveHostWorkspaceSource,
+		BindWorkspace:     coordinator.BindDynamicWorkspace,
+		UnbindWorkspace:   coordinator.UnbindDynamicWorkspace,
+		CancelEngine:      runner.interruptEngine,
+	}
+	_ = coordinator.EnvironmentManager.ReconcileAll(ctx)
 	recovered, err := plan.RecoverRuns(store, coordinator)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error: recover:", err)
@@ -576,6 +756,10 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		fmt.Fprintln(os.Stderr, "error: configuring scoped credentials:", grantErr)
 		return 1
 	}
+	runner.authorityChecker = liveAuthorityCheckerFromGrants(func() ([]api.AccessGrant, error) {
+		return readAccessGrants(credentialConfigPath)
+	})
+	coordinator.LiveAuthorityChecker = runner.authorityChecker
 	handler = api.WithReloadingAuth(handler, authToken, func() (string, []api.AccessGrant, error) {
 		grants, err := readAccessGrants(credentialConfigPath)
 		currentWorkerToken := strings.TrimSpace(os.Getenv("MUXLIO_WORKER_TOKEN"))
@@ -637,7 +821,11 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 	// listener accepts them; otherwise retry could start a second engine.
 	runner.mu.Lock()
 	for id, engine := range recovered {
-		engine.Context = ctx
+		var meta state.SubmissionMetadata
+		if run, rErr := store.GetRun(id); rErr == nil && run != nil {
+			meta = run.SubmissionMetadata
+		}
+		runner.attachEnginePolicies(engine, meta)
 		runner.workers[id] = make(chan struct{})
 		runner.wg.Add(1)
 	}
@@ -668,6 +856,21 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 	go func() {
 		defer close(retentionDone)
 		runRetentionMaintenance(ctx, store, artifactDriver, dataDir, &maintenanceGate)
+	}()
+	envReconcileDone := make(chan struct{})
+	go func() {
+		defer close(envReconcileDone)
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_ = coordinator.EnvironmentManager.ReconcileAll(ctx)
+				_ = api.ReconcileArtifactTransfers(ctx, store, artifactDriver)
+			}
+		}
 	}()
 	workerDone := make(chan struct{})
 	if config != nil {
@@ -764,6 +967,7 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		}
 	}
 	stop()
+	<-envReconcileDone
 	<-retentionDone
 	<-schedulesDone
 	<-subscriptionsDone

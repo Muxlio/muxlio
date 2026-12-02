@@ -30,6 +30,7 @@ type WorkerProtocolBackend interface {
 
 // WorkerRegistration describes the runtime and capabilities of a worker.
 type WorkerRegistration struct {
+	authority                 *state.WorkerAuthority
 	SupportedProtocolVersions []string           `json:"supportedProtocolVersions,omitempty"`
 	ProtocolVersion           string             `json:"protocolVersion"`
 	WorkerID                  string             `json:"workerId"`
@@ -50,6 +51,7 @@ type WorkerRegistrationResult struct {
 }
 
 type WorkerHeartbeat struct {
+	authority       *state.WorkerAuthority
 	InputReceipts   []liveInputReceipt      `json:"inputReceipts,omitempty"`
 	Leases          []state.AssignmentLease `json:"leases,omitempty"`
 	Draining        bool                    `json:"draining,omitempty"`
@@ -79,6 +81,8 @@ type WorkerAssignment struct {
 }
 
 type WorkerCompletion struct {
+	scopedWorker        bool
+	EvidenceOnly        bool                             `json:"evidenceOnly,omitempty"`
 	RemoteAccounting    *contract.RemoteAccountingUpdate `json:"remoteAccounting,omitempty"`
 	OutputErrors        map[string]string                `json:"outputErrors,omitempty"`
 	AcknowledgedInputs  []string                         `json:"acknowledgedInputs,omitempty"`
@@ -95,6 +99,9 @@ type WorkerCompletion struct {
 	Logs                string                           `json:"logs,omitempty"`
 	Accounting          *contract.Accounting             `json:"accounting,omitempty"`
 	Session             *contract.SessionHandle          `json:"session,omitempty"`
+	SessionUnavailable  bool                             `json:"sessionUnavailable,omitempty"`
+	TurnCompleted       bool                             `json:"turnCompleted,omitempty"`
+	FirstOutputAt       *time.Time                       `json:"firstOutputAt,omitempty"`
 	SessionID           string                           `json:"sessionId,omitempty"`
 	Reconciliation      *contract.Reconciliation         `json:"reconciliation,omitempty"`
 	RemoteTask          *contract.RemoteTaskReference    `json:"remoteTask,omitempty"`
@@ -105,6 +112,7 @@ type WorkerCompletion struct {
 
 // WorkerLogAppend carries one incremental log chunk for an active assignment.
 type WorkerLogAppend struct {
+	scopedWorker     bool
 	Snapshot         *state.ArtifactSnapshot `json:"snapshot,omitempty"`
 	AssignmentID     string                  `json:"assignmentId"`
 	RunID            string                  `json:"runId"`
@@ -140,8 +148,18 @@ type WorkerProtocolHandler struct {
 }
 
 func NewWorkerProtocolHandler(backend WorkerProtocolBackend) http.Handler {
-	h := &WorkerProtocolHandler{backend: backend}
-	return http.HandlerFunc(h.serveHTTP)
+	return &WorkerProtocolHandler{backend: backend}
+}
+
+func (h *WorkerProtocolHandler) enrollmentStore() state.WorkerEnrollmentStore {
+	if p, ok := h.backend.(enrollmentStoreProvider); ok {
+		return p.enrollmentStore()
+	}
+	return nil
+}
+
+func (h *WorkerProtocolHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.serveHTTP(w, r)
 }
 
 func (h *WorkerProtocolHandler) serveHTTP(w http.ResponseWriter, r *http.Request) {
@@ -188,6 +206,12 @@ func (h *WorkerProtocolHandler) serveHTTP(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusBadRequest, CodeInvalidRegistration, err.Error())
 			return
 		}
+		caller := CallerFromRequest(r)
+		if caller.WorkerID != "" && caller.WorkerID != req.WorkerID {
+			writeError(w, http.StatusForbidden, CodeUnauthorized, "worker credential cannot register another workerId")
+			return
+		}
+		req.authority = caller.WorkerAuthority
 		result, err := h.backend.Register(req)
 		if err != nil {
 			writeWorkerBackendError(w, err)
@@ -202,6 +226,11 @@ func (h *WorkerProtocolHandler) serveHTTP(w http.ResponseWriter, r *http.Request
 		workerID := ""
 		if len(parts) > 0 {
 			workerID = parts[0]
+		}
+		caller := CallerFromRequest(r)
+		if caller.WorkerID != "" && caller.WorkerID != workerID {
+			writeError(w, http.StatusForbidden, CodeUnauthorized, "worker credential cannot act as another workerId")
+			return
 		}
 		if len(parts) == 2 && parts[1] == "heartbeat" {
 			if r.Method != http.MethodPost {
@@ -221,6 +250,7 @@ func (h *WorkerProtocolHandler) serveHTTP(w http.ResponseWriter, r *http.Request
 				writeError(w, http.StatusBadRequest, CodeBadRequest, fmt.Sprintf("capacity must be between 0 and %d", MaxWorkerCapacity))
 				return
 			}
+			req.authority = caller.WorkerAuthority
 			result, err := h.backend.Heartbeat(workerID, req)
 			if err != nil {
 				writeWorkerBackendError(w, err)
@@ -277,6 +307,8 @@ func (h *WorkerProtocolHandler) serveHTTP(w http.ResponseWriter, r *http.Request
 				writeError(w, http.StatusBadRequest, CodeBadRequest, "log chunk exceeds 64 KiB")
 				return
 			}
+			caller := CallerFromRequest(r)
+			req.scopedWorker = caller.WorkerID != "" && !caller.IsAdmin && !caller.TrustedWorker
 			if err := h.backend.AppendWorkerLog(workerID, req); err != nil {
 				writeWorkerBackendError(w, err)
 				return
@@ -332,6 +364,8 @@ func (h *WorkerProtocolHandler) serveHTTP(w http.ResponseWriter, r *http.Request
 				writeError(w, http.StatusBadRequest, CodeInvalidCompletion, "assignment identity, positive coordinator epoch and generation, and terminal state are required")
 				return
 			}
+			caller := CallerFromRequest(r)
+			req.scopedWorker = caller.WorkerID != "" && !caller.IsAdmin && !caller.TrustedWorker
 			if err := h.backend.Complete(workerID, req); err != nil {
 				writeWorkerBackendError(w, err)
 				return

@@ -26,8 +26,14 @@ type SessionHandle struct {
 const SessionVersion = "2"
 
 type SessionRequest struct {
-	Mode   string         `json:"mode"` // create or resume; omission means one-shot
-	Handle *SessionHandle `json:"handle,omitempty"`
+	// AllowStateless lets an optional create execute a fresh turn if the
+	// provider cannot offer persistence.
+	AllowStateless    bool              `json:"allowStateless,omitempty"`
+	Mode              string            `json:"mode"` // create or resume; omission means one-shot
+	Handle            *SessionHandle    `json:"handle,omitempty"`
+	Generation        int               `json:"generation,omitempty"`
+	TurnNumber        int               `json:"turnNumber,omitempty"`
+	PriorInputDigests map[string]string `json:"priorInputDigests,omitempty"`
 }
 
 // Equal compares handle identity across JSON round trips. Time zone and
@@ -60,6 +66,12 @@ func (r *Request) CheckSession() error {
 		return fmt.Errorf("session cannot be combined with legacy sessionId")
 	}
 	s := r.Session
+	if _, required := r.RequiredCapabilities[CapabilitySession]; s.AllowStateless && (s.Mode != "create" || required) {
+		return fmt.Errorf("stateless fallback requires an optional session create")
+	}
+	if s.Generation < 0 || s.TurnNumber < 0 {
+		return fmt.Errorf("session generation and turnNumber must be non-negative")
+	}
 	switch s.Mode {
 	case "create":
 		if s.Handle != nil {

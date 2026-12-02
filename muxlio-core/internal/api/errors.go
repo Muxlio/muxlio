@@ -28,8 +28,11 @@ const (
 	CodeInvalidArtifactDigest = "MUXLIO_INVALID_ARTIFACT_DIGEST"
 	CodeBadEventCursor        = "MUXLIO_BAD_EVENT_CURSOR"
 
-	// 401
-	CodeUnauthorized = "MUXLIO_UNAUTHORIZED"
+	// 401 / 403
+	CodeUnauthorized           = "MUXLIO_UNAUTHORIZED"
+	CodeWorkerRevoked          = "MUXLIO_WORKER_REVOKED"
+	CodeAuthorityRevoked       = "MUXLIO_AUTHORITY_REVOKED"
+	CodeSubmissionUnauthorized = "MUXLIO_SUBMISSION_UNAUTHORIZED"
 
 	// 404
 	CodeNotFound = "MUXLIO_NOT_FOUND"
@@ -39,12 +42,18 @@ const (
 
 	// 409
 	CodeWorkerNotRegistered    = "MUXLIO_WORKER_NOT_REGISTERED"
+	CodeEnrollmentConflict     = "MUXLIO_WORKER_ENROLLMENT_CONFLICT"
 	CodeStaleAssignment        = "MUXLIO_STALE_ASSIGNMENT"
 	CodeRunControlRejected     = "MUXLIO_RUN_CONTROL_REJECTED"
 	CodeInputRequestClosed     = "MUXLIO_INPUT_REQUEST_CLOSED"
 	CodeNamedWorkflowConflict  = "MUXLIO_WORKFLOW_CONFLICT"
 	CodeWorkflowVersionCurrent = "MUXLIO_WORKFLOW_VERSION_CURRENT"
 	CodeIdempotencyKeyConflict = "MUXLIO_IDEMPOTENCY_KEY_CONFLICT"
+	CodeAutomationRevisionConflict = "MUXLIO_AUTOMATION_REVISION_CONFLICT"
+	CodeAutomationArchived         = "MUXLIO_AUTOMATION_ARCHIVED"
+	CodeWebhookTargetMissing       = "MUXLIO_WEBHOOK_TARGET_MISSING"
+	CodeWebhookTargetClosed        = "MUXLIO_WEBHOOK_TARGET_CLOSED"
+	CodeDeploymentOwnership        = "MUXLIO_DEPLOYMENT_OWNERSHIP_CONFLICT"
 
 	// 410 – intentionally removed by retention
 	CodeWorkflowVersionRetired = "MUXLIO_WORKFLOW_VERSION_RETIRED"
@@ -54,6 +63,11 @@ const (
 	CodeValidationError   = "MUXLIO_VALIDATION_ERROR"
 	CodeDigestMismatch    = "MUXLIO_DIGEST_MISMATCH"
 	CodeArtifactIntegrity = "MUXLIO_ARTIFACT_INTEGRITY"
+
+	// 429 / 413 – quota & limits
+	CodeArtifactQuotaExceeded  = "MUXLIO_ARTIFACT_QUOTA_EXCEEDED"
+	CodeAutomationBackpressure = "MUXLIO_AUTOMATION_BACKPRESSURE"
+	CodeCorrelationCapacity    = "MUXLIO_CORRELATION_CAPACITY"
 
 	// 500 / 503 – server-side
 	CodeStoreError             = "MUXLIO_STORE_ERROR"
@@ -81,13 +95,25 @@ var codeFix = map[string]string{
 	CodeInvalidArtifactDigest:                 "Use a well-formed digest in the URL, e.g. sha256:<64 hex chars>.",
 	CodeBadEventCursor:                        "Set the after query parameter to a non-negative integer sequence number.",
 	CodeUnauthorized:                          "Provide a valid Bearer token in the Authorization header.",
+	CodeWorkerRevoked:                         "Issue a new worker bootstrap credential to re-enroll this worker identity.",
+	CodeAuthorityRevoked:                      "This submitting principal or grant has been revoked; request a replacement grant from an operator.",
+	CodeSubmissionUnauthorized:                "Submit an operator-approved workflowId or planDigest within your granted workspace, capability, secret, and policy ceiling.",
 	CodeNotFound:                              "Verify the ID exists; use GET /v1/runs to list known runs.",
 	CodeMethodNotAllowed:                      "Consult the Allow response header for the supported HTTP methods on this endpoint.",
 	CodeWorkerNotRegistered:                   "Call POST /v1/workers/register before polling for assignments or sending heartbeats.",
+	CodeEnrollmentConflict:                    "Bootstrap token was already redeemed or workerId is already enrolled; issue a replacement enrollment if needed.",
 	CodeStaleAssignment:                       "Fetch a fresh assignment via GET /v1/workers/<workerId>/assignments.",
 	CodeRunControlRejected:                    "The run may already be terminal or in an incompatible state; check GET /v1/runs/<runId>.",
 	CodeInputRequestClosed:                    "List input requests to inspect their state; retry accepted delivery with its original Idempotency-Key.",
 	CodeIdempotencyKeyConflict:                "The Idempotency-Key was already used with a different plan, input, or workspace; use a new key for a different submission.",
+	CodeAutomationRevisionConflict:            "Fetch the latest automation resource and resubmit with its current expectedRevision.",
+	CodeAutomationArchived:                    "Archived automations are read-only for history inspection; create a new automation resource ID if needed.",
+	CodeWebhookTargetMissing:                  "Verify the target run or correlated active run exists before routing signals or collection items.",
+	CodeWebhookTargetClosed:                   "Target run is terminal or collection is closed; configure onClosedTarget=\"new-generation\" on start-or-route triggers if appropriate.",
+	CodeDeploymentOwnership:                   "Inspect manual drift or conflicting ownership with muxlio diff before applying with --force and matching revision.",
+	CodeArtifactQuotaExceeded:                 "Reduce the number or total byte size of artifacts uploaded by this assignment, or raise the assignment upload quota.",
+	CodeAutomationBackpressure:                "Wait for outstanding runs, active environments, or ingress rate window to drain before retrying.",
+	CodeCorrelationCapacity:                   "Wait for active correlated runs in this namespace to finish or raise maxActiveKeys.",
 	"MUXLIO_INPUT_RESPONSE_VALIDATION_FAILED": "Submit a JSON value matching the input request's schema.",
 	CodeValidationError:                       "Correct the plan validation errors listed in details[] and resubmit.",
 	CodeDigestMismatch:                        "Recompile the workflow to regenerate a consistent plan digest before submitting.",

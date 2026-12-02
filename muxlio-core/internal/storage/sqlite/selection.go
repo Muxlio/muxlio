@@ -87,7 +87,7 @@ func selectAnyDispatch(tx *sql.Tx, cfg state.AdmissionConfig, d state.Dispatch, 
 	if preferences.HeartbeatSeconds > 0 {
 		window = time.Duration(preferences.HeartbeatSeconds * float64(time.Second))
 	}
-	registered, err := tx.Query(`SELECT id,capacity,capabilities_json,labels_json FROM workers WHERE draining=0 AND capacity>0 AND `+runTimestamp("last_seen")+`>=? ORDER BY id`, leaseTimestamp(now.Add(-window)))
+	registered, err := tx.Query(`SELECT id,capacity,capabilities_json,labels_json,authority_json FROM workers WHERE draining=0 AND capacity>0 AND `+runTimestamp("last_seen")+`>=? ORDER BY id`, leaseTimestamp(now.Add(-window)))
 	if err != nil {
 		return d, false, err
 	}
@@ -95,8 +95,8 @@ func selectAnyDispatch(tx *sql.Tx, cfg state.AdmissionConfig, d state.Dispatch, 
 	requests := map[string][]byte{}
 	for registered.Next() {
 		var worker state.Worker
-		var capsRaw, labelsRaw string
-		if err := registered.Scan(&worker.ID, &worker.Capacity, &capsRaw, &labelsRaw); err != nil {
+		var capsRaw, labelsRaw, authRaw string
+		if err := registered.Scan(&worker.ID, &worker.Capacity, &capsRaw, &labelsRaw, &authRaw); err != nil {
 			registered.Close()
 			return d, false, err
 		}
@@ -108,6 +108,17 @@ func selectAnyDispatch(tx *sql.Tx, cfg state.AdmissionConfig, d state.Dispatch, 
 		if err := json.Unmarshal([]byte(labelsRaw), &worker.Labels); err != nil {
 			registered.Close()
 			return d, false, err
+		}
+		if authRaw != "" {
+			var auth state.WorkerAuthority
+			if err := json.Unmarshal([]byte(authRaw), &auth); err != nil {
+				registered.Close()
+				return d, false, err
+			}
+			worker.Authority = &auth
+		}
+		if !workers.AuthorityPermitsDispatch(worker.Authority, d.RunID, req) {
+			continue
 		}
 		for _, name := range workers.CompatibleAgents(req, worker) {
 			if pinned != "" && name != pinned {
@@ -143,7 +154,14 @@ func selectAnyDispatch(tx *sql.Tx, cfg state.AdmissionConfig, d state.Dispatch, 
 				registered.Close()
 				return d, false, err
 			}
-			candidates = append(candidates, workers.AgentCandidate{Executor: name, WorkerID: worker.ID, Available: reason == "", Load: loads[name], WorkerLoad: workerLoads[worker.ID], Capacity: worker.Capacity, LastTurn: turns[name]})
+			sessionCapable := false
+			for _, cap := range worker.Capabilities {
+				if cap.Name == name && workers.ManifestSupportsSessionV2(cap.Contract) {
+					sessionCapable = true
+					break
+				}
+			}
+			candidates = append(candidates, workers.AgentCandidate{Executor: name, WorkerID: worker.ID, Available: reason == "", SessionCapable: sessionCapable, Load: loads[name], WorkerLoad: workerLoads[worker.ID], Capacity: worker.Capacity, LastTurn: turns[name]})
 			requests[name] = raw
 		}
 	}

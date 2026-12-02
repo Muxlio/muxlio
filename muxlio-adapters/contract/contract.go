@@ -43,9 +43,17 @@ type Reconciliation struct {
 type Result struct {
 	RemoteAccounting   *RemoteAccountingUpdate `json:"remoteAccounting,omitempty"`
 	AcknowledgedInputs []string                `json:"acknowledgedInputs,omitempty"`
-	Session            *SessionHandle          `json:"session,omitempty"`
-	Accounting         *Accounting             `json:"accounting,omitempty"`
-	Reconciliation     *Reconciliation         `json:"reconciliation,omitempty"`
+	// SessionUnavailable reports that an optional create ran without persistent state.
+	SessionUnavailable bool           `json:"sessionUnavailable,omitempty"`
+	Session            *SessionHandle `json:"session,omitempty"`
+	// TurnCompleted marks a confirmed provider turn completion even when
+	// downstream declared output collection or schema validation fails.
+	TurnCompleted bool `json:"turnCompleted,omitempty"`
+	// FirstOutputAt records when the first model/tool output event was observed
+	// for time-to-first-output (TTFO) observability when reported.
+	FirstOutputAt  *time.Time      `json:"firstOutputAt,omitempty"`
+	Accounting     *Accounting     `json:"accounting,omitempty"`
+	Reconciliation *Reconciliation `json:"reconciliation,omitempty"`
 	// Availability reports confirmed quota exhaustion or authentication failure
 	// for future admission. It is independent of Error, accounting, and effect
 	// safety. Temporary rate limits must not set this field.

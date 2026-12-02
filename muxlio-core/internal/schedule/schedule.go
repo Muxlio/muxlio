@@ -6,20 +6,32 @@ import (
 	"fmt"
 	"time"
 	_ "time/tzdata"
+
+	"github.com/muxlio/muxlio-core/internal/state"
 )
 
 // Definition is immutable after creation. StartAt is inclusive, in absolute time.
 type Definition struct {
-	ID              string          `json:"id"`
-	WorkflowDigest  string          `json:"workflowDigest"`
-	Input           json.RawMessage `json:"input"`
-	Kind            string          `json:"kind"`
-	StartAt         time.Time       `json:"startAt"`
-	IntervalSeconds int64           `json:"intervalSeconds,omitempty"`
-	Cron            string          `json:"cron,omitempty"`
-	Timezone        string          `json:"timezone,omitempty"`
-	Overlap         string          `json:"overlap"`
-	MaxCatchUp      int             `json:"maxCatchUp"`
+	ID                  string                        `json:"id"`
+	Revision            int64                         `json:"revision,omitempty"`
+	Archived            bool                          `json:"archived,omitempty"`
+	ArchivedAt          *time.Time                    `json:"archivedAt,omitempty"`
+	ManagedBy           string                        `json:"managedBy,omitempty"`
+	WorkflowID          string                        `json:"workflowId,omitempty"`
+	WorkflowDigest      string                        `json:"workflowDigest"`
+	EffectivePlanDigest string                        `json:"effectivePlanDigest,omitempty"`
+	WorkspaceID         string                        `json:"workspaceId,omitempty"`
+	EnvironmentProfile  string                        `json:"environmentProfile,omitempty"`
+	Backpressure        *state.AutomationBackpressure `json:"backpressure,omitempty"`
+	Input               json.RawMessage               `json:"input"`
+	Kind                string                        `json:"kind"`
+	StartAt             time.Time                     `json:"startAt"`
+	IntervalSeconds     int64                         `json:"intervalSeconds,omitempty"`
+	Cron                string                        `json:"cron,omitempty"`
+	Timezone            string                        `json:"timezone,omitempty"`
+	Overlap             string                        `json:"overlap"`
+	MaxCatchUp          int                           `json:"maxCatchUp"`
+	Authority           *state.ExecutionAuthority     `json:"authority,omitempty"`
 }
 
 type Schedule struct {
@@ -30,11 +42,33 @@ type Schedule struct {
 
 // Fire records a decision. catch_up_limit covers [DueAt, Through], inclusively.
 type Fire struct {
-	ScheduleID string     `json:"scheduleId"`
-	DueAt      time.Time  `json:"dueAt"`
-	Through    *time.Time `json:"through,omitempty"`
-	State      string     `json:"state"`
-	RunID      string     `json:"runId,omitempty"`
+	ScheduleID  string     `json:"scheduleId"`
+	Revision    int64      `json:"revision,omitempty"`
+	TriggerKind string     `json:"triggerKind,omitempty"`
+	DueAt       time.Time  `json:"dueAt"`
+	Through     *time.Time `json:"through,omitempty"`
+	State       string     `json:"state"`
+	Reason      string     `json:"reason,omitempty"`
+	RunID       string     `json:"runId,omitempty"`
+}
+
+// ManualRunOptions controls an explicit operator RunNow request on a schedule.
+type ManualRunOptions struct {
+	Input             json.RawMessage
+	EffectivePlanJSON []byte
+	ExpectedRevision  int64
+	Authority         *state.ExecutionAuthority
+	BypassOverlap     bool
+	Now               time.Time
+}
+
+type AdminStore interface {
+	Store
+	GetSchedule(id string) (Schedule, error)
+	UpdateSchedule(d Definition, expectedRevision int64, missedFirePolicy string, effectivePlanJSON []byte, now time.Time) (Schedule, error)
+	SetSchedulePaused(id string, paused bool, expectedRevision int64, missedFirePolicy string, now time.Time) (Schedule, error)
+	ArchiveSchedule(id string, expectedRevision int64, now time.Time) (Schedule, error)
+	RunScheduleNow(id string, opts ManualRunOptions) (Fire, error)
 }
 
 type Store interface {
@@ -139,4 +173,38 @@ func (d Definition) Next(t time.Time) (*time.Time, error) {
 		return nil, fmt.Errorf("cron has no occurrence within eight years")
 	}
 	return nil, fmt.Errorf("invalid schedule kind")
+}
+
+// NextOccurrences returns up to count upcoming fire timestamps at or after from,
+// without mutating state or creating runs (used by F13 dry-run/test).
+func (d Definition) NextOccurrences(from time.Time, count int) ([]time.Time, error) {
+	if count <= 0 {
+		count = 5
+	}
+	if count > 50 {
+		count = 50
+	}
+	first, err := d.First()
+	if err != nil || first == nil {
+		return nil, err
+	}
+	cur := first
+	if cur.Before(from) {
+		cur, err = d.Next(from.Add(-time.Nanosecond))
+		if err != nil || cur == nil {
+			return nil, err
+		}
+	}
+	out := make([]time.Time, 0, count)
+	for cur != nil && len(out) < count {
+		out = append(out, cur.UTC())
+		if d.Kind == "once" {
+			break
+		}
+		cur, err = d.Next(*cur)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }

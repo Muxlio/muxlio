@@ -4,6 +4,97 @@ const SNAPSHOT_POLL_MS=5000;
 const activationTranscripts=new Map();
 let transcriptPollTimer=null,transcriptPollToken=0;
 let selectedActivationDetail=null,attemptOffset=0,attemptPageMore=false;
+let inspectorRunSessions: RunSessionsPayload | null = null;
+let inspectorSessionsRunId = '';
+
+function sessionContinuityTone(state){
+  return {active:'succeeded',pending:'queued',unsupported:'waiting',invalidated:'paused',uncertain:'failed'}[state]||'';
+}
+
+function formatSessionCacheCoverage(cov: SessionCacheCoverageView | undefined){
+  if(!cov||!cov.totalTurns)return 'No turns recorded';
+  if(!cov.compatibleTurns||cov.hitRate==null)return `Unavailable (${cov.unavailableTurns||cov.totalTurns} of ${cov.totalTurns} turns unverified)`;
+  const pct=(Number(cov.hitRate)*100).toFixed(1).replace(/\.0$/,'');
+  return `${pct}% hit rate · ${cov.compatibleTurns}/${cov.totalTurns} compatible turns`;
+}
+
+function buildInspectorSessionMarkup(act){
+  const payload=inspectorRunSessions&&inspectorRunSessions.runId===current?inspectorRunSessions:null;
+  if(!payload?.attributions?.length)return '';
+  const attempts=typeof runAttempts!=='undefined'?runAttempts:[];
+  const actAttemptIds=new Set(attempts.filter(a=>a.activationId===act.id).map(a=>a.id));
+  const matched=payload.attributions.filter(attr=>(attr.turns||[]).some(t=>t.activationId===act.id||actAttemptIds.has(t.attemptId)));
+  if(!matched.length)return '';
+  const cards=matched.map(attr=>{
+    const actTurns=(attr.turns||[]).filter(t=>t.activationId===act.id||actAttemptIds.has(t.attemptId));
+    const latestTurn=actTurns[actTurns.length-1]||(attr.turns||[])[(attr.turns||[]).length-1]||null;
+    const decision=attr.state==='unsupported'?'unsupported':(latestTurn?.mode||attr.policy||'reuse');
+    const affinityLabel=(attr.affinityId||attr.logicalKey||'session').replace(/^explicit:/,'');
+    const stateLabel=attr.state||'stateless';
+    const badge=renderStatusBadge(sessionContinuityTone(stateLabel),stateLabel);
+    const metaRows=[
+      ['Decision',decision],
+      ['Policy',attr.policy||'default'],
+      ['Executor',attr.selectedExecutor||latestTurn?.executor||'—'],
+      ['Owner worker',attr.ownerWorker||latestTurn?.workerId||'—'],
+      ['Session ref',attr.providerSessionRef||'—'],
+      ['Models',attr.modelsObserved?.length?attr.modelsObserved.join(', '):'Unavailable'],
+      ['Cache read',attr.cacheCoverage?.compatibleCacheReadTokens!=null?fmtTokens(attr.cacheCoverage.compatibleCacheReadTokens):'Unavailable'],
+      ['Uncached input',attr.cacheCoverage?.uncachedInputSubtotal!=null?fmtTokens(attr.cacheCoverage.uncachedInputSubtotal):'Unavailable'],
+      ['Cache coverage',formatSessionCacheCoverage(attr.cacheCoverage)],
+    ];
+    if(attr.replayedReceipts)metaRows.push(['Deduplicated replays',String(attr.replayedReceipts)]);
+    const metaMarkup=metaRows.map(([k,v])=>renderDefinitionRow(k,v)).join('');
+    const reasonMarkup=attr.reason?renderViewTemplate("inspector/session-continuity-reason",[viewValue(esc(attr.reason))]):'';
+    const turnMarkup=(attr.turns||[]).length?renderViewTemplate("inspector/session-turn-receipts",[
+      viewValue(attr.turns.length),
+      viewValue(attr.turns.map(t=>{
+        const status=t.notStarted?'not started':t.providerCompleted?(t.outputValidated?'completed · output valid':'completed · output invalid'):'unconfirmed';
+        const extras=[
+          t.servedModel?`model ${t.servedModel}`:'',
+          t.cacheReadTokens!=null?`cacheRead ${fmtTokens(t.cacheReadTokens)}`:'',
+          t.cacheWriteTokens!=null?`cacheWrite ${fmtTokens(t.cacheWriteTokens)}`:'',
+          t.timeToFirstOutputMs!=null?`TTFO ${fmtDuration(t.timeToFirstOutputMs)}`:'',
+        ].filter(Boolean);
+        return renderViewTemplate("inspector/session-turn-receipt-row",[
+          viewValue(esc(t.turnNumber)),
+          viewValue(esc(t.mode)),
+          viewValue(esc(status)),
+          viewValue(extras.length?` · ${esc(extras.join(' · '))}`:''),
+        ]);
+      }).join(''))
+    ]):'';
+    const canReset=Boolean(attr.affinityId&&(attr.state==='uncertain'||attr.state==='active'));
+    const resetMarkup=canReset?renderViewTemplate("inspector/session-reset-controls",[viewValue(esc(attr.logicalKey))]):'';
+    return renderViewTemplate("inspector/session-continuity-card",[
+      viewValue(esc(affinityLabel)),
+      viewValue(esc(attr.generation)),
+      viewValue(esc(decision)),
+      viewValue(badge),
+      viewValue(metaMarkup),
+      viewValue(reasonMarkup),
+      viewValue(turnMarkup),
+      viewValue(resetMarkup),
+    ]);
+  }).join('');
+  return renderViewTemplate("inspector/session-continuity-section",[viewValue(cards)]);
+}
+
+async function ensureInspectorSessions(runId){
+  if(!runId||typeof api!=='function')return;
+  try{
+    const data=await api(`/v1/runs/${encodeURIComponent(runId)}/sessions`);
+    if(current!==runId)return;
+    const prev=JSON.stringify(inspectorRunSessions);
+    inspectorRunSessions=data;
+    inspectorSessionsRunId=runId;
+    if(JSON.stringify(data)!==prev&&selectedActivation){
+      const act=activationData.find(a=>a.id===selectedActivation);
+      if(act)renderInspectorWb(act);
+    }
+  }catch{}
+}
+
 
 function decodeLogData(data){
   if(typeof data!=='string')return '';
@@ -160,7 +251,8 @@ function renderInspectorWb(act){
   const transcriptUrl=`/transcripts/${encodeURIComponent(current||'')}/${encodeURIComponent(act.id)}`;
   const hasTranscript=activationHasTranscript(act);
   replaceHTMLPreservingDetails(body,renderViewTemplate("inspector/render-inspector-wb-insp-section", [viewValue(stateClass(act.state)||''), viewValue(esc(act.state)), viewValue(act.occurrence?`· iteration ${act.occurrence}`:'')]).trimEnd()+renderViewTemplate("inspector/render-inspector-wb-dd")+
-        renderViewTemplate("inspector/render-inspector-wb-insp-value-id", [viewValue(act.queueReason?renderViewTemplate("inspector/render-inspector-wb-dt", [viewValue(esc(act.queueReason))]):""), viewValue(esc(agent)), viewValue(act.skill?renderViewTemplate("inspector/render-inspector-wb-dt-2", [viewValue(esc(skill))]):""), viewValue(esc(inRef)), viewValue(esc(inRef)), viewValue(esc(outRef)), viewValue(esc(outRef)), viewValue(hasTranscript?renderViewTemplate("inspector/render-inspector-wb-insp-detail-actions", [viewValue(transcriptUrl)]):''), viewValue(evidences.length?renderViewTemplate("inspector/render-inspector-wb-insp-section-2", [viewValue(evidences.map(ev=>renderViewTemplate("inspector/render-inspector-wb-evidence-item", [viewValue(esc(ev))])).join('')), viewValue(route?renderViewTemplate("inspector/render-inspector-wb-evidence-route", [viewValue(esc(route)), viewValue(esc(route))]):'')]):''), viewValue(act.outputs?renderViewTemplate("inspector/render-inspector-wb-insp-section-3", [viewValue(outputMarkup(act.outputs,{runId:current,activationId:act.id}))]):''), viewValue(act.error?renderViewTemplate("inspector/render-inspector-wb-insp-section-4", [viewValue(esc(act.error))]):''), viewValue(buildAttemptUsageMarkup(act)), viewValue(buildInspectorAttemptsMarkup(inspectorAttempts.filter(a=>a.activationId===act.id))), viewValue(session?renderViewTemplate("inspector/render-inspector-wb-insp-section-5"):''), viewValue(transcriptSectionMarkup(act,current))]));
+        renderViewTemplate("inspector/render-inspector-wb-insp-value-id", [viewValue(act.queueReason?renderViewTemplate("inspector/render-inspector-wb-dt", [viewValue(esc(act.queueReason))]):""), viewValue(esc(agent)), viewValue(act.skill?renderViewTemplate("inspector/render-inspector-wb-dt-2", [viewValue(esc(skill))]):""), viewValue(esc(inRef)), viewValue(esc(inRef)), viewValue(esc(outRef)), viewValue(esc(outRef)), viewValue(hasTranscript?renderViewTemplate("inspector/render-inspector-wb-insp-detail-actions", [viewValue(transcriptUrl)]):''), viewValue(evidences.length?renderViewTemplate("inspector/render-inspector-wb-insp-section-2", [viewValue(evidences.map(ev=>renderViewTemplate("inspector/render-inspector-wb-evidence-item", [viewValue(esc(ev))])).join('')), viewValue(route?renderViewTemplate("inspector/render-inspector-wb-evidence-route", [viewValue(esc(route)), viewValue(esc(route))]):'')]):''), viewValue(act.outputs?renderViewTemplate("inspector/render-inspector-wb-insp-section-3", [viewValue(outputMarkup(act.outputs,{runId:current,activationId:act.id}))]):''), viewValue(act.error?renderViewTemplate("inspector/render-inspector-wb-insp-section-4", [viewValue(esc(act.error))]):''), viewValue(buildInspectorSessionMarkup(act)+buildAttemptUsageMarkup(act)), viewValue(buildInspectorAttemptsMarkup(inspectorAttempts.filter(a=>a.activationId===act.id))), viewValue(session?renderViewTemplate("inspector/render-inspector-wb-insp-section-5"):''), viewValue(transcriptSectionMarkup(act,current))]));
+  if(inspectorSessionsRunId!==current)ensureInspectorSessions(current);
   if(activationHasTranscript(act)&&(act.state==='running'||activationTranscripts.get(act.id)?.agent))scheduleTranscriptPoll(act,current);
   loadInspectorSnapshots(act,current);
   if(session&&typeof loadSessionControls==='function'){
@@ -316,11 +408,13 @@ async function loadActivation(id,offset=0){
  selectedActivation=id;
  if(selectedActivationDetail?.id!==id){selectedActivationDetail=null;activationTranscripts.clear();}
  try{
-  const [act,page]=await Promise.all([
+  const [act,page,sessions]=await Promise.all([
    api(`/v1/runs/${encodeURIComponent(run)}/activations/${encodeURIComponent(id)}`),
-   api(`/v1/runs/${encodeURIComponent(run)}/attempts?activationId=${encodeURIComponent(id)}&offset=${offset}&limit=50&details=false`)
+   api(`/v1/runs/${encodeURIComponent(run)}/attempts?activationId=${encodeURIComponent(id)}&offset=${offset}&limit=50&details=false`),
+   api(`/v1/runs/${encodeURIComponent(run)}/sessions`).catch(()=>null)
   ]);
   if(current!==run||selectedActivation!==id||request!==inspectorRequest)return null;
+  if(sessions){inspectorRunSessions=sessions;inspectorSessionsRunId=run;}
   attemptOffset=offset;
   selectedActivationDetail=act;runAttempts=page.attempts||[];attemptPageMore=!!page.hasMore;
   const index=activationData.findIndex(a=>a.id===id);
@@ -329,7 +423,26 @@ async function loadActivation(id,offset=0){
   renderInspector();return act;
  }catch(err){if(current===run&&selectedActivation===id)message(err.message,true);return null;}
 }
-document.addEventListener('click',event=>{const button=(event.target as UIElement).closest<UIElement>('[data-attempt-page]');if(button&&!button.disabled&&selectedActivation)loadActivation(selectedActivation,Math.max(0,attemptOffset+Number(button.dataset.attemptPage)*50));});
+document.addEventListener('click',async event=>{
+  const resetBtn=(event.target as UIElement).closest<UIElement>('[data-session-reset]');
+  if(resetBtn&&current){
+    const logicalKey=resetBtn.dataset.sessionReset;
+    if(!logicalKey)return;
+    resetBtn.disabled=true;
+    try{
+      await api(`/v1/runs/${encodeURIComponent(current)}/sessions/reset`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({logicalKey,reason:'operator reset from workbench'})});
+      message('Session generation reset.');
+      await ensureInspectorSessions(current);
+    }catch(err){
+      message('Session reset failed: '+err.message,true);
+    }finally{
+      resetBtn.disabled=false;
+    }
+    return;
+  }
+  const button=(event.target as UIElement).closest<UIElement>('[data-attempt-page]');
+  if(button&&!button.disabled&&selectedActivation)loadActivation(selectedActivation,Math.max(0,attemptOffset+Number(button.dataset.attemptPage)*50));
+});
 async function loadOlder(){const id=current;try{const d=await api(`/v1/runs/${encodeURIComponent(current)}/events?after=${after}&limit=50`);if(id!==current)return;after=d.nextAfter||after;hasMore=!!d.hasMore;const list=$('#timeline');if(d.events?.length)list.insertAdjacentHTML('beforeend',d.events.map(eventHtml).join(''));if($('#moreEvents'))$('#moreEvents').disabled=!hasMore}catch(e){message(e.message,true)}}
 async function sendSignal(){const name=$('#signalName')?.value.trim(),status=$('#signalStatus');if(!name){if(status){status.className='inline-status error';status.textContent='Enter a signal name.'}return}let payload;try{payload=JSON.parse($('#signalPayload')?.value||'{}');if(!payload||typeof payload!=='object'||Array.isArray(payload))throw Error()}catch{if(status){status.className='inline-status error';status.textContent='Payload must be a JSON object.'}return}try{await api(`/v1/runs/${encodeURIComponent(current)}/signals/${encodeURIComponent(name)}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(status){status.textContent=`Signal "${name}" sent.`;status.className='inline-status ok'}}catch(e){if(status){status.className='inline-status error';status.textContent=e.message}}}
 

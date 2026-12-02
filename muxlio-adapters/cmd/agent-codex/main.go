@@ -1,10 +1,10 @@
 // agent-codex adapter for muxlio.
 //
 // Reads an adapter.Request from stdin, builds a prompt from the task and
-// any "feature" input, runs `codex exec --json --ephemeral` with operator authorization,
-// parses the JSONL event stream to collect assistant text and provider-reported
-// token usage, collects declared output files from workDir, and writes an
-// adapter.Response to stdout.
+// inputs, runs `codex exec --json` (ephemeral for one-shot requests or native
+// persistent thread create/resume for session v2 requests) with operator
+// authorization, parses the JSONL event stream, collects declared output files
+// from workDir, and writes an adapter.Response to stdout.
 package main
 
 import (
@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/muxlio/muxlio-adapters/accounting"
 	"github.com/muxlio/muxlio-adapters/adapter"
@@ -56,17 +57,23 @@ func main() {
 		adapter.Fail("agent-codex: finding working directory: %v", err)
 	}
 
-	// --json switches stdout to a JSON Lines event stream so the adapter can
-	// capture assistant text and provider-reported token usage. --ephemeral
-	// keeps each run on a fresh thread, so the turn.completed usage total is
-	// this run's usage rather than a resumed thread's running total.
+	var observedVersion string
 	args, err := adapter.AuthorizeRunner(req, "codex", func(p *contract.AuthorizationPolicy, version string) ([]string, error) {
-		return invocationArgs(p, version, params.Model, req.WorkDir, prompt)
+		observedVersion = version
+		return sessionInvocationArgs(p, version, params.Model, req.WorkDir, prompt, req.Session)
 	})
 	if err != nil {
 		adapter.Fail("agent-codex: %v", err)
 	}
-	runnerVersion := adapter.CommandCheck(contract.ProbeVersion, "codex", "--version").Version
+	runnerVersion := observedVersion
+	if runnerVersion == "" {
+		runnerVersion = adapter.CommandCheck(contract.ProbeVersion, "codex", "--version").Version
+	}
+	sessionCtx, err := prepareCodexSession(req, workDir, runnerVersion)
+	if err != nil {
+		adapter.Fail("agent-codex: %v", err)
+	}
+
 	cmd := exec.Command("codex", args...)
 	cmd.Dir = workDir
 	cmd.Env = adapter.CleanEnvForChild()
@@ -83,13 +90,21 @@ func main() {
 		adapter.Fail("agent-codex: starting codex: %v", err)
 	}
 
-	// Parse the newline-delimited JSONL event stream emitted by `codex exec
-	// --json`. Each line is a top-level thread event keyed by "type":
-	//   thread.started, turn.started, turn.completed, turn.failed, error,
-	//   item.started, item.updated, item.completed.
+	// Parse the newline-delimited JSONL event stream emitted by `codex exec --json`.
 	var assistant codexAgentText
 	var runErr string
 	var completed bool
+	var observedThreadID string
+	var firstOutputAt *time.Time
+	var lastRawUsage json.RawMessage
+	var lastCumulative bool
+	markFirstOutput := func() {
+		if firstOutputAt == nil {
+			now := time.Now().UTC()
+			firstOutputAt = &now
+		}
+	}
+
 	recorder := accounting.NewRecorder()
 	if params.Model != "" {
 		_ = recorder.ReportModel(contract.AccountingModel{ID: params.Model, Role: "requested", Source: "adapter-params"})
@@ -98,6 +113,11 @@ func main() {
 	_ = recorder.SetCoverage(contract.AccountingKey{Kind: "tokens"}, "unknown", "no-confirmed-report")
 	_ = recorder.SetCoverage(contract.AccountingKey{Kind: "cost", Currency: "USD", Basis: "api-equivalent"}, "unknown", "served-model-and-tariff-unverified")
 	stdoutTail := &tailBuffer{limit: 32 * 1024}
+
+	accountingScope := "ephemeral-thread"
+	if req.Session != nil {
+		accountingScope = "session-turn"
+	}
 
 	stdout := bufio.NewReaderSize(stdoutPipe, 64*1024)
 	for {
@@ -112,7 +132,6 @@ func main() {
 			}
 			if readErr != nil {
 				runErr = appendFailure(runErr, fmt.Sprintf("reading codex stdout: %v", readErr))
-				// An undrained stdout pipe would block codex and therefore Wait.
 				_ = cmd.Process.Kill()
 				break
 			}
@@ -136,15 +155,30 @@ func main() {
 
 		switch evType {
 		case "thread.started":
+			rawThread, hasField := ev["thread_id"]
 			var threadID string
-			_ = json.Unmarshal(ev["thread_id"], &threadID)
-			if threadID != "" {
-				_ = recorder.ReportSession(contract.AccountingSession{ID: threadID, Provider: "openai", Source: "codex-exec-thread", Version: runnerVersion, Isolated: true})
+			if !hasField || json.Unmarshal(rawThread, &threadID) != nil || strings.TrimSpace(threadID) == "" {
+				if req.Session != nil {
+					runErr = appendFailure(runErr, "malformed codex thread.started event: missing thread_id")
+				}
+				break
 			}
+			if observedThreadID != "" && observedThreadID != threadID {
+				runErr = appendFailure(runErr, fmt.Sprintf("conflicting codex thread.started IDs (%q vs %q)", observedThreadID, threadID))
+				break
+			}
+			observedThreadID = threadID
+			_ = recorder.ReportSession(contract.AccountingSession{
+				ID:       threadID,
+				Provider: "openai",
+				Source:   "codex-exec-thread",
+				Version:  runnerVersion,
+				Isolated: req.Session == nil,
+			})
+		case "item.started", "item.updated":
+			markFirstOutput()
 		case "item.completed":
-			// A turn may emit several agent_message items (commentary,
-			// final_answer, or phase-less). Concatenating them misstates the
-			// answer; match Codex SDK final-answer selection instead.
+			markFirstOutput()
 			var item struct {
 				Type  string `json:"type"`
 				Text  string `json:"text"`
@@ -158,14 +192,14 @@ func main() {
 			}
 		case "turn.completed":
 			completed = true
-			// turn.completed carries the thread's running token total. With
-			// --ephemeral the thread is fresh, so this is the run's usage.
-			// When multiple turns complete, the last holds the final total,
-			// so overwrite each time.
-			if reported, decodeErr := codexTokenMeasures(ev["usage"]); decodeErr != nil {
+			cumulative := isUsageMarkedCumulative(ev)
+			lastRawUsage = ev["usage"]
+			lastCumulative = cumulative
+			reported, decodeErr := resolveCodexTurnTokens(sessionCtx, req, ev["usage"], cumulative)
+			if decodeErr != nil {
 				adapter.AppendLogChunk("stderr", "accounting-observation-rejected")
 			} else if reported != nil {
-				part := accounting.Part{Scope: "ephemeral-thread", Entry: contract.AccountingEntry{ID: "thread", Tokens: reported}}
+				part := accounting.Part{Scope: accountingScope, Entry: contract.AccountingEntry{ID: "thread", Tokens: reported}}
 				if err := recorder.ObserveCumulative(part); err != nil {
 					adapter.AppendLogChunk("stderr", "accounting-observation-rejected: confirmed progress remains partial")
 				} else {
@@ -176,7 +210,6 @@ func main() {
 				}
 			}
 		case "turn.failed":
-			// An earlier confirmed report remains a subtotal on failure.
 			var errObj struct {
 				Message string `json:"message"`
 			}
@@ -189,8 +222,6 @@ func main() {
 				runErr = appendFailure(runErr, "codex turn failed")
 			}
 		case "error":
-			// Top-level error events may be transient reconnect notices; treat
-			// "Reconnecting..." as non-fatal progress, everything else as fatal.
 			var msg string
 			_ = json.Unmarshal(ev["message"], &msg)
 			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(msg)), "reconnecting") {
@@ -219,6 +250,12 @@ func main() {
 	if !completed {
 		runErr = appendFailure(runErr, "stream ended without a completion event")
 	}
+
+	sessionHandle, sessionErr := finalizeCodexSession(sessionCtx, req, observedThreadID, completed, runErr, lastRawUsage, lastCumulative)
+	if sessionErr != "" {
+		runErr = appendFailure(runErr, sessionErr)
+	}
+
 	finalAccounting, accountingErr := adapter.FinalizeAccounting(recorder, publisher)
 	if accountingErr != nil {
 		adapter.AppendLogChunk("stderr", "accounting-finalization-failed: confirmed progress remains partial")
@@ -227,18 +264,15 @@ func main() {
 		diagnostics := stderr.String() + "\n" + stdoutTail.String()
 		runErr = adapter.RunnerFailure(runErr, diagnostics, "codex login")
 		runErr = appendFailure(runErr, "stdout tail: "+stdoutTail.String())
-		// Preserve provider-reported usage from turn.completed so failed
-		// attempts that still returned usage are recorded, not estimated
-		// as zero/unavailable. Accounting is empty when no turn.completed was
-		// parsed, which omitempty reports as absent (matching Fail).
 		if availability := adapter.ClassifyAuthenticationFailure(runErr, diagnostics); availability != nil {
 			adapter.FailWithAvailability(finalAccounting, availability, "agent-codex: %s", withStderr(runErr, stderr.String()))
 		}
 		adapter.FailWithAccounting(finalAccounting, "agent-codex: %s", withStderr(runErr, stderr.String()))
 	}
 
-	// Collect declared outputs. Scalar ports (no file path) are returned as
-	// parsed JSON values; file-artifact ports as {mime, path, data} maps.
+	// Provider turn is confirmed completed. Even if declared output files are
+	// missing or invalid, preserve TurnCompleted + Session so F04 commits the
+	// advanced native conversation handle while failing output validation.
 	outputs, missing, outputErrors := adapter.CollectOutputs(req)
 	outputs["_text"] = map[string]any{"mime": "text/plain", "data": assistant.result()}
 
@@ -247,7 +281,15 @@ func main() {
 		errMsg = fmt.Sprintf("codex did not write expected output files: %s", strings.Join(missing, ", "))
 	}
 
-	_ = adapter.WriteResponse(adapter.Response{Outputs: outputs, OutputErrors: outputErrors, Error: errMsg, Accounting: finalAccounting})
+	_ = adapter.WriteResponse(adapter.Response{
+		Outputs:       outputs,
+		OutputErrors:  outputErrors,
+		Error:         errMsg,
+		Accounting:    finalAccounting,
+		Session:       sessionHandle,
+		TurnCompleted: true,
+		FirstOutputAt: firstOutputAt,
+	})
 }
 
 // codexAgentText tracks assistant messages from the Codex JSONL stream.

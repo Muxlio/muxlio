@@ -45,6 +45,21 @@ export function summarize(manifest, observations, rawDirectory) {
       const samples = observations.filter(o => o.case === name);
       const correct = samples.filter(o => o.correct);
       const queue = samples.flatMap(o => o.queue.filter(q => !q.cancelled).map(q => q.delayMs));
+      const ttfo = samples.flatMap(o => Array.isArray(o.sessions?.ttfoSamplesMs) ? o.sessions.ttfoSamplesMs.filter(v => Number.isFinite(v) && v >= 0) : []);
+      const sessionSamples = samples.filter(o => o.sessions);
+      const sessions = sessionSamples.length ? {
+        bindingCount: sessionSamples.reduce((n, o) => n + (o.sessions.bindingCount || 0), 0),
+        activeBindings: sessionSamples.reduce((n, o) => n + (o.sessions.activeBindings || 0), 0),
+        invalidatedGenerations: sessionSamples.reduce((n, o) => n + (o.sessions.invalidatedGenerations || 0), 0),
+        uncertainBindings: sessionSamples.reduce((n, o) => n + (o.sessions.uncertainBindings || 0), 0),
+        unsupportedBindings: sessionSamples.reduce((n, o) => n + (o.sessions.unsupportedBindings || 0), 0),
+        createdTurns: sessionSamples.reduce((n, o) => n + (o.sessions.createdTurns || 0), 0),
+        resumedTurns: sessionSamples.reduce((n, o) => n + (o.sessions.resumedTurns || 0), 0),
+        statelessTurns: sessionSamples.reduce((n, o) => n + (o.sessions.statelessTurns || 0), 0),
+        ttfoSampleCount: ttfo.length,
+        ttfoMedianMs: percentile(ttfo, 0.5),
+        ttfoP95Ms: percentile(ttfo, 0.95),
+      } : null;
       return {
         case: name, planned: manifest.repetitions, collected: samples.length,
         missing: manifest.repetitions - samples.length,
@@ -66,6 +81,7 @@ export function summarize(manifest, observations, rawDirectory) {
           // Subtotals never represent the total cost when any measurements are missing.
           basis: manifest.costBasis,
         },
+        ...(sessions ? { sessions } : {}),
         samples: samples.map(o => ({ repetition: o.repetition, runId: o.run?.id ?? null, error: o.error ?? null })),
       };
     }),

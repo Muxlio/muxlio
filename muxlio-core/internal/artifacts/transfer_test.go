@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func digestOf(data string) string {
@@ -208,5 +209,49 @@ func TestPlannerFromTieredDriver(t *testing.T) {
 	p := PlannerFromDriver(driver)
 	if p.Threshold != 99 || p.S3 == nil {
 		t.Fatalf("planner=%+v", p)
+	}
+}
+
+func TestScopedTransferCanFinishAfterAssignmentCancellation(t *testing.T) {
+	const payload = "granted artifact bytes"
+	digest := digestOf(payload)
+	assignmentCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/artifacts/" + digest + "/transfer":
+			if assignmentCtx.Err() != nil {
+				t.Error("issued a new plan for the cancelled assignment")
+			}
+			_ = json.NewEncoder(w).Encode(TransferPlan{
+				Digest: digest, Method: http.MethodPut, Mode: "proxy", URL: "/upload",
+				FinalizeURL: "/finalize", UploadGrant: "granted",
+				ExpiresAt: time.Now().Add(time.Minute).Format(time.RFC3339),
+			})
+		case "/upload":
+			cancel()
+			raw, err := io.ReadAll(r.Body)
+			if err != nil || string(raw) != payload || r.Header.Get(HeaderUploadGrant) != "granted" {
+				t.Errorf("upload received invalid bytes or grant: %v", err)
+			}
+			w.WriteHeader(http.StatusCreated)
+		case "/finalize":
+			if assignmentCtx.Err() == nil || r.Header.Get(HeaderUploadGrant) != "granted" {
+				t.Error("finalization did not use the already-issued grant")
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	client := Client{BaseURL: srv.URL, GrantedUploadContext: context.Background()}
+	ref, err := client.Upload(assignmentCtx, digest, "text/plain", int64(len(payload)), strings.NewReader(payload))
+	if err != nil || ref.Digest != digest {
+		t.Fatalf("issued upload failed after cancellation: %v", err)
+	}
+	if _, err := client.Upload(assignmentCtx, digest, "text/plain", int64(len(payload)), strings.NewReader(payload)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("new upload after cancellation: %v", err)
 	}
 }

@@ -61,3 +61,12 @@
 <template data-view="panel-inner-html-insp-kv">
 <h3>Persistent session</h3><dl class="insp-kv"><dt>Session</dt><dd class="insp-value-id" title="{{value0}}">{{value1}}</dd><dt>Owner worker</dt><dd class="insp-value-id" title="{{value2}}">{{value3}}</dd><dt>Expires</dt><dd title="{{value4}}">{{value5}}</dd></dl><p class="subtle">Accepted input remains queued until the executor acknowledges delivery.</p>{{value6}}<details><summary>Recent input receipts ({{value7}})</summary>{{value8}}</details>
 </template>
+
+<template data-view="operations-sessions-section">
+<details class="execution-contract operations-sessions-summary" data-preserve-key="operations-sessions"><summary>Session attributions <span>{{value0}}</span></summary><div class="attempt-list">{{value1}}</div></details>
+</template>
+
+<template data-view="operations-session-card">
+<article class="attempt-card session-generation-card"><div class="attempt-identity"><strong>{{value0}}</strong><span class="subtle">generation {{value1}} · {{value2}}</span><span class="subtle">{{value3}}</span></div><div class="attempt-status">{{value4}}<span class="subtle">{{value5}}</span></div><dl class="attempt-metrics">{{value6}}</dl>{{value7}}</article>
+</template>
+

@@ -163,6 +163,23 @@ func TestAuthenticatedPinnedWebhooks(t *testing.T) {
 	if len(runs) != 2 {
 		t.Fatal("different body did not create a run")
 	}
+	request("PATCH", "/v1/triggers/deploy", []byte(`{"expectedRevision":1,"filter":{"all":[{"pointer":"/event/count","op":"eq","value":10}]},"inputMapping":{"count":"{{/missing}}"}}`), "admin", "", "", 200)
+	replayed := request("POST", "/webhooks/deploy", valid, "", sign(valid, secret), "event-1", 200)
+	var original struct {
+		RunID     string `json:"runId"`
+		Revision  int64  `json:"revision"`
+		Duplicate bool   `json:"duplicate"`
+	}
+	if err := json.Unmarshal(replayed, &original); err != nil || !original.Duplicate || original.RunID != run.ID || original.Revision != 1 {
+		t.Fatalf("replay did not preserve the accepted delivery: %s (%v)", replayed, err)
+	}
+	fresh := []byte(`{"event":{"count":11}}`)
+	request("POST", "/webhooks/deploy", fresh, "", sign(fresh, secret), "event-3", 202)
+	runs, _ = s.ListRuns()
+	if len(runs) != 2 {
+		t.Fatalf("replayed or filtered delivery created a run: %d", len(runs))
+	}
+
 }
 
 func TestUnauthenticatedWebhooksRecordNothingAndHideTriggerState(t *testing.T) {

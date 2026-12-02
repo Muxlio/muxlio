@@ -52,7 +52,19 @@ func discoverCapabilities(dir string) ([]workers.RemoteCapability, error) {
 	return caps, nil
 }
 
-func cmdWorkerStart(coordinator, workerID, capabilities, capacityArg, adaptersDir, dataDir, workspace, _ string, workerTokenFlagVal, workerTokenFileFlagVal string) int {
+func loadBootstrapToken(flagVal, fileFlagVal string) string {
+	if t := strings.TrimSpace(flagVal); t != "" {
+		return t
+	}
+	if fileFlagVal != "" {
+		if raw, err := os.ReadFile(fileFlagVal); err == nil {
+			return strings.TrimSpace(string(raw))
+		}
+	}
+	return strings.TrimSpace(os.Getenv("MUXLIO_WORKER_BOOTSTRAP_TOKEN"))
+}
+
+func cmdWorkerStart(coordinator, workerID, capabilities, capacityArg, adaptersDir, dataDir, workspace, _ string, workerTokenFlagVal, workerTokenFileFlagVal string, bootstrapArgs ...string) int {
 	shutdownTelemetry, telemetryErr := setupTelemetry()
 	if telemetryErr != nil {
 		fmt.Fprintln(os.Stderr, telemetryErr)
@@ -98,10 +110,23 @@ func cmdWorkerStart(coordinator, workerID, capabilities, capacityArg, adaptersDi
 		return 2
 	}
 
-	// Resolve worker token: flag > file > env > config.
+	// Resolve worker token or bootstrap token / persisted redeemed credential.
 	token := loadWorkerToken(workerTokenFlagVal, workerTokenFileFlagVal, dataDir)
-	if token == "" {
-		fmt.Fprintln(os.Stderr, "error: worker start requires a worker token (--worker-token, --worker-token-file, MUXLIO_WORKER_TOKEN, or workerToken in config.json)")
+	var bootFlag, bootFileFlag string
+	if len(bootstrapArgs) > 0 {
+		bootFlag = bootstrapArgs[0]
+	}
+	if len(bootstrapArgs) > 1 {
+		bootFileFlag = bootstrapArgs[1]
+	}
+	bootstrapToken := loadBootstrapToken(bootFlag, bootFileFlag)
+	credStateFile := filepath.Join(dataDir, "credentials", workerID+".json")
+	hasSavedCred := false
+	if _, statErr := os.Stat(credStateFile); statErr == nil {
+		hasSavedCred = true
+	}
+	if token == "" && bootstrapToken == "" && !hasSavedCred {
+		fmt.Fprintln(os.Stderr, "error: worker start requires a worker token or bootstrap token (--worker-token, --worker-token-file, --bootstrap-token, --bootstrap-token-file, MUXLIO_WORKER_TOKEN, MUXLIO_WORKER_BOOTSTRAP_TOKEN, or workerToken in config.json)")
 		return 2
 	}
 	var caps []workers.RemoteCapability
@@ -183,7 +208,20 @@ func cmdWorkerStart(coordinator, workerID, capabilities, capacityArg, adaptersDi
 	executor.Context = context.Background()
 	executor.Workspace = workspace
 	executor.Workspaces = bindings
-	err = workers.RunRemoteWorker(ctx, workers.RemoteWorkerConfig{CoordinatorURL: coordinator, WorkerID: workerID, Labels: isolationLabels, Capacity: capacity, Capabilities: caps, Token: token, WorkBase: filepath.Join(dataDir, "work"), Workspace: workspace, Workspaces: bindings, ShutdownGracePeriod: 30 * time.Second}, executor)
+	protectedPaths := []string{credStateFile, filepath.Join(dataDir, "config.json")}
+	if workerTokenFileFlagVal != "" {
+		protectedPaths = append(protectedPaths, workerTokenFileFlagVal)
+	}
+	if bootFileFlag != "" {
+		protectedPaths = append(protectedPaths, bootFileFlag)
+	}
+	executor.ProtectedStatePaths = protectedPaths
+	if isolationLabels["muxlio.dev/isolation-available"] == "true" {
+		executor.SupervisorIsolation = "enforced"
+	} else {
+		executor.SupervisorIsolation = "trusted-sandbox-only"
+	}
+	err = workers.RunRemoteWorker(ctx, workers.RemoteWorkerConfig{CoordinatorURL: coordinator, WorkerID: workerID, Labels: isolationLabels, Capacity: capacity, Capabilities: caps, Token: token, BootstrapToken: bootstrapToken, CredentialStateFile: credStateFile, WorkBase: filepath.Join(dataDir, "work"), Workspace: workspace, Workspaces: bindings, ShutdownGracePeriod: 30 * time.Second}, executor)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "worker stopped:", err)
 		return 1

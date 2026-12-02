@@ -38,6 +38,171 @@ var schemaStmts = []string{
 	`CREATE TABLE IF NOT EXISTS schedule_fires (schedule_id TEXT NOT NULL, due_at TEXT NOT NULL, through_at TEXT, state TEXT NOT NULL, run_id TEXT, PRIMARY KEY(schedule_id, due_at), FOREIGN KEY(schedule_id) REFERENCES schedules(id), FOREIGN KEY(run_id) REFERENCES runs(id))`,
 	`CREATE TABLE IF NOT EXISTS run_collections (run_id TEXT NOT NULL REFERENCES runs(id), name TEXT NOT NULL, collection_json BLOB NOT NULL, PRIMARY KEY(run_id, name))`,
 	`CREATE TABLE IF NOT EXISTS session_input_queues (run_id TEXT NOT NULL, session_id TEXT NOT NULL, revision INTEGER NOT NULL, queue_json BLOB NOT NULL, PRIMARY KEY(run_id, session_id), FOREIGN KEY(run_id) REFERENCES runs(id))`,
+	`CREATE TABLE IF NOT EXISTS session_bindings (
+		run_id TEXT NOT NULL REFERENCES runs(id),
+		logical_key TEXT NOT NULL,
+		affinity_id TEXT NOT NULL DEFAULT '',
+		policy TEXT NOT NULL DEFAULT 'reuse',
+		generation INTEGER NOT NULL DEFAULT 1,
+		state TEXT NOT NULL DEFAULT 'pending',
+		reason TEXT NOT NULL DEFAULT '',
+		selected_executor TEXT NOT NULL DEFAULT '',
+		owner_worker TEXT NOT NULL DEFAULT '',
+		owner_environment TEXT NOT NULL DEFAULT '',
+		runner_version TEXT NOT NULL DEFAULT '',
+		effective_model TEXT NOT NULL DEFAULT '',
+		compatibility_fingerprint TEXT NOT NULL DEFAULT '',
+		handle_json BLOB,
+		last_committed_turn INTEGER NOT NULL DEFAULT 0,
+		last_attempt_id TEXT NOT NULL DEFAULT '',
+		in_flight_attempt_id TEXT NOT NULL DEFAULT '',
+		in_flight_assignment_id TEXT NOT NULL DEFAULT '',
+		in_flight_generation INTEGER NOT NULL DEFAULT 0,
+		prior_inputs_json BLOB,
+		history_json BLOB,
+		updated_at TEXT NOT NULL,
+		PRIMARY KEY(run_id, logical_key)
+	)`,
+	`CREATE TABLE IF NOT EXISTS session_turn_receipts (
+		attempt_id TEXT PRIMARY KEY,
+		run_id TEXT NOT NULL REFERENCES runs(id),
+		activation_id TEXT NOT NULL DEFAULT '',
+		logical_key TEXT NOT NULL DEFAULT '',
+		session_generation INTEGER NOT NULL DEFAULT 0,
+		turn_number INTEGER NOT NULL DEFAULT 0,
+		mode TEXT NOT NULL DEFAULT '',
+		assignment_id TEXT NOT NULL DEFAULT '',
+		assignment_generation INTEGER NOT NULL DEFAULT 0,
+		coordinator_epoch INTEGER NOT NULL DEFAULT 0,
+		worker_id TEXT NOT NULL DEFAULT '',
+		executor TEXT NOT NULL DEFAULT '',
+		handle_json BLOB,
+		provider_completed INTEGER NOT NULL DEFAULT 0,
+		not_started INTEGER NOT NULL DEFAULT 0,
+		output_validated INTEGER NOT NULL DEFAULT 0,
+		output_digests_json BLOB,
+		input_digests_json BLOB,
+		accounting_hash TEXT NOT NULL DEFAULT '',
+		first_output_at TEXT,
+		recorded_at TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_session_turn_receipts_run ON session_turn_receipts(run_id, logical_key, session_generation, turn_number)`,
+	`CREATE TABLE IF NOT EXISTS assignment_artifact_uploads (
+		assignment_id TEXT NOT NULL,
+		attempt_id TEXT NOT NULL,
+		run_id TEXT NOT NULL,
+		activation_id TEXT NOT NULL DEFAULT '',
+		worker_id TEXT NOT NULL,
+		generation INTEGER NOT NULL,
+		coordinator_epoch INTEGER NOT NULL,
+		digest TEXT NOT NULL,
+		declared_size INTEGER NOT NULL,
+		mime TEXT NOT NULL DEFAULT '',
+		stage_id TEXT NOT NULL DEFAULT '',
+		upload_token_hash TEXT NOT NULL DEFAULT '',
+		state TEXT NOT NULL DEFAULT 'reserved',
+		staging_cleaned INTEGER NOT NULL DEFAULT 0,
+		expires_at TEXT NOT NULL,
+		drain_until TEXT,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
+		PRIMARY KEY(assignment_id, generation, digest)
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_assignment_uploads_attempt ON assignment_artifact_uploads(attempt_id, generation, state)`,
+	`CREATE TABLE IF NOT EXISTS worker_enrollments (
+		enrollment_id TEXT PRIMARY KEY,
+		worker_id TEXT NOT NULL UNIQUE,
+		bootstrap_verifier_hash TEXT NOT NULL DEFAULT '',
+		bootstrap_expires_at TEXT NOT NULL,
+		redeemed_at TEXT,
+		redemption_nonce_hash TEXT NOT NULL DEFAULT '',
+		credential_verifier_hash TEXT NOT NULL DEFAULT '',
+		previous_verifier_hash TEXT NOT NULL DEFAULT '',
+		previous_verifier_until TEXT,
+		credential_expires_at TEXT,
+		authority_json BLOB NOT NULL,
+		revoked INTEGER NOT NULL DEFAULT 0,
+		revoked_at TEXT,
+		revoke_reason TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_worker_enrollments_cred ON worker_enrollments(credential_verifier_hash)`,
+	`CREATE TABLE IF NOT EXISTS worker_revocations (
+		worker_id TEXT PRIMARY KEY,
+		reason TEXT NOT NULL DEFAULT '',
+		revoked_at TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS worker_audit_events (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		timestamp TEXT NOT NULL,
+		event_type TEXT NOT NULL,
+		worker_id TEXT NOT NULL,
+		enrollment_id TEXT NOT NULL DEFAULT '',
+		actor_id TEXT NOT NULL DEFAULT '',
+		details_json BLOB NOT NULL DEFAULT '{}'
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_worker_audit_worker ON worker_audit_events(worker_id, id)`,
+	`CREATE TABLE IF NOT EXISTS principal_revocations (
+		principal_id TEXT PRIMARY KEY,
+		actor_id TEXT NOT NULL DEFAULT '',
+		reason TEXT NOT NULL DEFAULT '',
+		revoked_at TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS managed_environments (
+		id TEXT PRIMARY KEY,
+		run_id TEXT NOT NULL,
+		generation INTEGER NOT NULL,
+		profile_name TEXT NOT NULL,
+		profile_revision TEXT NOT NULL,
+		provider TEXT NOT NULL,
+		provider_resource_id TEXT NOT NULL DEFAULT '',
+		sandbox_name TEXT NOT NULL,
+		ownership_marker TEXT NOT NULL,
+		source_workspace_id TEXT NOT NULL DEFAULT '',
+		bound_workspace_id TEXT NOT NULL DEFAULT '',
+		source_mode TEXT NOT NULL,
+		sandbox_workspace_path TEXT NOT NULL DEFAULT '',
+		worker_id TEXT NOT NULL,
+		bootstrap_id TEXT NOT NULL DEFAULT '',
+		state TEXT NOT NULL,
+		last_error TEXT NOT NULL DEFAULT '',
+		lost_outputs INTEGER NOT NULL DEFAULT 0,
+		cleanup_attempts INTEGER NOT NULL DEFAULT 0,
+		artifact_transfer_grace_seconds INTEGER NOT NULL DEFAULT 30,
+		next_cleanup_at TEXT,
+		expires_at TEXT NOT NULL,
+		retain_until TEXT,
+		created_at TEXT NOT NULL,
+		ready_at TEXT,
+		destroyed_at TEXT,
+		updated_at TEXT NOT NULL,
+		UNIQUE(run_id, generation)
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_managed_environments_profile_state ON managed_environments(profile_name, state)`,
+	`CREATE TABLE IF NOT EXISTS protected_effects (
+		effect_key TEXT PRIMARY KEY,
+		run_id TEXT NOT NULL,
+		activation_id TEXT NOT NULL,
+		attempt_id TEXT NOT NULL DEFAULT '',
+		profile_name TEXT NOT NULL,
+		profile_revision TEXT NOT NULL,
+		caller_id TEXT NOT NULL DEFAULT '',
+		plan_digest TEXT NOT NULL DEFAULT '',
+		auth_revision TEXT NOT NULL DEFAULT '',
+		payload_digest TEXT NOT NULL,
+		value_units INTEGER NOT NULL DEFAULT 0,
+		approval_request_id TEXT NOT NULL DEFAULT '',
+		approver_id TEXT NOT NULL DEFAULT '',
+		approved_at TEXT,
+		state TEXT NOT NULL,
+		receipt_json TEXT,
+		last_error TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_protected_effects_run_profile ON protected_effects(run_id, profile_name, state)`,
+	`CREATE INDEX IF NOT EXISTS idx_protected_effects_caller_profile ON protected_effects(caller_id, profile_name, state)`,
 	`CREATE TABLE IF NOT EXISTS exclusive_resources (resource_key TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, activation_id TEXT NOT NULL)`,
 	`PRAGMA journal_mode = WAL`,
 	`PRAGMA busy_timeout = 5000`,
@@ -69,7 +234,10 @@ var schemaStmts = []string{
   output_json TEXT,
   error TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  auth_revision TEXT NOT NULL DEFAULT '',
+  authority_json TEXT NOT NULL DEFAULT '',
+  environment_profile TEXT NOT NULL DEFAULT ''
 )`,
 	`CREATE TABLE IF NOT EXISTS activations (
   id TEXT PRIMARY KEY,
@@ -98,7 +266,7 @@ var schemaStmts = []string{
 	`CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, seq)`,
 	`CREATE INDEX IF NOT EXISTS idx_events_subject_type ON events(run_id, subject_id, type)`,
 	`CREATE TABLE IF NOT EXISTS assignments (activation_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, worker_id TEXT NOT NULL, generation INTEGER NOT NULL, lease_until TEXT NOT NULL, state TEXT NOT NULL, assignment_id TEXT NOT NULL DEFAULT '', attempt_id TEXT NOT NULL DEFAULT '', FOREIGN KEY(run_id) REFERENCES runs(id))`,
-	`CREATE TABLE IF NOT EXISTS workers (id TEXT PRIMARY KEY, capacity INTEGER NOT NULL, capabilities_json TEXT NOT NULL, labels_json TEXT NOT NULL DEFAULT '{}', last_seen TEXT NOT NULL, draining INTEGER NOT NULL DEFAULT 0)`,
+	`CREATE TABLE IF NOT EXISTS workers (id TEXT PRIMARY KEY, capacity INTEGER NOT NULL, capabilities_json TEXT NOT NULL, labels_json TEXT NOT NULL DEFAULT '{}', authority_json TEXT NOT NULL DEFAULT '', last_seen TEXT NOT NULL, draining INTEGER NOT NULL DEFAULT 0)`,
 	`CREATE TABLE IF NOT EXISTS dispatches (assignment_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, activation_id TEXT NOT NULL UNIQUE, attempt_id TEXT NOT NULL, executor TEXT NOT NULL, request_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', FOREIGN KEY(run_id) REFERENCES runs(id))`,
 	`CREATE TABLE IF NOT EXISTS worker_results (attempt_id TEXT PRIMARY KEY, result_json BLOB NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS worker_diagnostics (id INTEGER PRIMARY KEY AUTOINCREMENT, attempt_id TEXT NOT NULL, payload_json BLOB NOT NULL, recorded_at TEXT NOT NULL)`,
@@ -110,7 +278,7 @@ var schemaStmts = []string{
 	`CREATE TABLE IF NOT EXISTS input_requests (run_id TEXT NOT NULL, request_id TEXT NOT NULL, activation_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, schema_json TEXT, expires_at TEXT, permissions_json TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'pending', response_json TEXT, responder_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, fulfilled_at TEXT, idempotency_key TEXT NOT NULL DEFAULT '', PRIMARY KEY(run_id, request_id), FOREIGN KEY(run_id) REFERENCES runs(id))`,
 	`CREATE INDEX IF NOT EXISTS idx_input_requests_run ON input_requests(run_id, state)`,
 	`CREATE TABLE IF NOT EXISTS log_chunks (run_id TEXT NOT NULL, activation_id TEXT NOT NULL, stream TEXT NOT NULL, seq INTEGER NOT NULL, data BLOB NOT NULL, timestamp TEXT NOT NULL, PRIMARY KEY(activation_id,stream,seq), FOREIGN KEY(run_id) REFERENCES runs(id))`,
-	`CREATE TABLE IF NOT EXISTS execution_attempts (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, activation_id TEXT NOT NULL, retry_number INTEGER NOT NULL, executor TEXT NOT NULL, state TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT NOT NULL, failure TEXT NOT NULL DEFAULT '', execution_duration_ms INTEGER, accounting_json TEXT, accounting_revision INTEGER NOT NULL DEFAULT 0, accounting_final INTEGER NOT NULL DEFAULT 0, accounting_hash TEXT, accounting_assignment TEXT, accounting_generation INTEGER, remote_accounting_revision TEXT, remote_accounting_hash TEXT, operation_attempt_id TEXT NOT NULL DEFAULT '', operation_action TEXT NOT NULL DEFAULT '', FOREIGN KEY(run_id) REFERENCES runs(id))`,
+	`CREATE TABLE IF NOT EXISTS execution_attempts (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, activation_id TEXT NOT NULL, retry_number INTEGER NOT NULL, executor TEXT NOT NULL, state TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT NOT NULL, failure TEXT NOT NULL DEFAULT '', execution_duration_ms INTEGER, accounting_json TEXT, accounting_revision INTEGER NOT NULL DEFAULT 0, accounting_final INTEGER NOT NULL DEFAULT 0, accounting_hash TEXT, accounting_assignment TEXT, accounting_generation INTEGER, remote_accounting_revision TEXT, remote_accounting_hash TEXT, operation_attempt_id TEXT NOT NULL DEFAULT '', operation_action TEXT NOT NULL DEFAULT '', auth_revision TEXT NOT NULL DEFAULT '', FOREIGN KEY(run_id) REFERENCES runs(id))`,
 	`CREATE TABLE IF NOT EXISTS worker_execution_timings (attempt_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, run_id TEXT NOT NULL, activation_id TEXT NOT NULL, worker_id TEXT NOT NULL, duration_ms INTEGER CHECK(duration_ms>=0), PRIMARY KEY(attempt_id,assignment_id,generation))`,
 	`CREATE INDEX IF NOT EXISTS idx_execution_attempts_run ON execution_attempts(run_id, activation_id, retry_number)`,
 	`CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL, published_at TEXT)`,
@@ -131,7 +299,7 @@ var schemaStmts = []string{
 		UNIQUE(workflow_id, publication_revision)
 	)`,
 	`CREATE TABLE IF NOT EXISTS triggers (id TEXT PRIMARY KEY, definition_json BLOB NOT NULL, secret TEXT NOT NULL, created_at TEXT NOT NULL)`,
-	`CREATE TABLE IF NOT EXISTS trigger_deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, trigger_id TEXT NOT NULL, idempotency_key TEXT NOT NULL DEFAULT '', run_id TEXT, workflow_digest TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', timestamp TEXT NOT NULL, body_digest TEXT NOT NULL DEFAULT '', FOREIGN KEY(trigger_id) REFERENCES triggers(id), FOREIGN KEY(run_id) REFERENCES runs(id))`,
+	`CREATE TABLE IF NOT EXISTS trigger_deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, trigger_id TEXT NOT NULL, idempotency_key TEXT NOT NULL DEFAULT '', run_id TEXT, workflow_digest TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', timestamp TEXT NOT NULL, body_digest TEXT NOT NULL DEFAULT '', dedup_until TEXT NOT NULL DEFAULT '', original_delivery_id INTEGER, FOREIGN KEY(trigger_id) REFERENCES triggers(id), FOREIGN KEY(run_id) REFERENCES runs(id))`,
 	`CREATE INDEX IF NOT EXISTS idx_trigger_deliveries_dedup ON trigger_deliveries(trigger_id, idempotency_key, state, timestamp)`,
 	`CREATE INDEX IF NOT EXISTS idx_trigger_deliveries_run ON trigger_deliveries(run_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_events_operational_type ON events(type,timestamp)`,
@@ -153,6 +321,59 @@ var schemaStmts = []string{
   FOREIGN KEY(run_id) REFERENCES runs(id)
 )`,
 	`CREATE INDEX IF NOT EXISTS idx_run_idempotency_keys_run ON run_idempotency_keys(run_id)`,
+	`CREATE TABLE IF NOT EXISTS subscription_revisions (
+		subscription_id TEXT NOT NULL,
+		revision INTEGER NOT NULL,
+		definition_json BLOB NOT NULL,
+		secret TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		PRIMARY KEY(subscription_id, revision)
+	)`,
+	`CREATE TABLE IF NOT EXISTS run_correlations (
+		namespace TEXT NOT NULL,
+		external_key TEXT NOT NULL,
+		generation INTEGER NOT NULL DEFAULT 1,
+		run_id TEXT NOT NULL,
+		trigger_id TEXT NOT NULL DEFAULT '',
+		trigger_revision INTEGER NOT NULL DEFAULT 1,
+		workflow_digest TEXT NOT NULL DEFAULT '',
+		effective_plan_digest TEXT NOT NULL DEFAULT '',
+		auth_revision TEXT NOT NULL DEFAULT '',
+		state TEXT NOT NULL DEFAULT 'active',
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
+		expires_at TEXT,
+		PRIMARY KEY(namespace, external_key)
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_run_correlations_run ON run_correlations(run_id)`,
+	`CREATE TABLE IF NOT EXISTS run_correlation_history (
+		namespace TEXT NOT NULL,
+		external_key TEXT NOT NULL,
+		generation INTEGER NOT NULL,
+		run_id TEXT NOT NULL,
+		trigger_id TEXT NOT NULL DEFAULT '',
+		trigger_revision INTEGER NOT NULL DEFAULT 1,
+		workflow_digest TEXT NOT NULL DEFAULT '',
+		effective_plan_digest TEXT NOT NULL DEFAULT '',
+		auth_revision TEXT NOT NULL DEFAULT '',
+		state TEXT NOT NULL DEFAULT 'active',
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
+		expires_at TEXT,
+		PRIMARY KEY(namespace, external_key, generation)
+	)`,
+	`CREATE TABLE IF NOT EXISTS automation_deployments (
+		name TEXT PRIMARY KEY,
+		revision INTEGER NOT NULL DEFAULT 1,
+		manifest_digest TEXT NOT NULL,
+		manifest_json BLOB NOT NULL,
+		resources_json BLOB NOT NULL,
+		state TEXT NOT NULL DEFAULT 'active',
+		caller_id TEXT NOT NULL DEFAULT '',
+		auth_revision TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	)`,
 }
 
 var _ state.Store = (*Store)(nil)
@@ -186,6 +407,9 @@ func Open(path string) (*Store, error) {
 		`ALTER TABLE runs ADD COLUMN workspace_id TEXT`,
 		`ALTER TABLE runs ADD COLUMN origin_label TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE runs ADD COLUMN caller_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE runs ADD COLUMN auth_revision TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE runs ADD COLUMN authority_json TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE runs ADD COLUMN environment_profile TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE runs ADD COLUMN fork_json BLOB`,
 		`ALTER TABLE runs ADD COLUMN plan_json BLOB`,
 		`ALTER TABLE runs ADD COLUMN plan_digest TEXT NOT NULL DEFAULT ''`,
@@ -195,6 +419,7 @@ func Open(path string) (*Store, error) {
 		`ALTER TABLE signals ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE workers ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE workers ADD COLUMN labels_json TEXT NOT NULL DEFAULT '{}'`,
+		`ALTER TABLE workers ADD COLUMN authority_json TEXT NOT NULL DEFAULT ''`,
 		// Attempt-level token usage reported by the executor/adapter.
 		`ALTER TABLE execution_attempts ADD COLUMN result_json TEXT`,
 		`ALTER TABLE execution_attempts ADD COLUMN execution_duration_ms INTEGER`,
@@ -213,7 +438,28 @@ func Open(path string) (*Store, error) {
 		`ALTER TABLE execution_attempts ADD COLUMN await_reconciliation_reason TEXT NOT NULL DEFAULT ''`,
 		// Wall time of successful worker process/invocation start; distinct from admit started_at.
 		`ALTER TABLE execution_attempts ADD COLUMN worker_started_at TEXT`,
+		`ALTER TABLE execution_attempts ADD COLUMN auth_revision TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE trigger_deliveries ADD COLUMN dedup_until TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE trigger_deliveries ADD COLUMN original_delivery_id INTEGER`,
 		`ALTER TABLE trigger_deliveries ADD COLUMN body_digest TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE triggers ADD COLUMN effective_plan_json BLOB`,
+		`ALTER TABLE triggers ADD COLUMN previous_secret TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE triggers ADD COLUMN previous_secret_until TEXT`,
+		`ALTER TABLE trigger_deliveries ADD COLUMN revision INTEGER NOT NULL DEFAULT 1`,
+		`ALTER TABLE trigger_deliveries ADD COLUMN event_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE trigger_deliveries ADD COLUMN route_mode TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE trigger_deliveries ADD COLUMN correlation_namespace TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE trigger_deliveries ADD COLUMN correlation_key TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE trigger_deliveries ADD COLUMN correlation_generation INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE trigger_deliveries ADD COLUMN signal_name TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE trigger_deliveries ADD COLUMN collection_name TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE trigger_deliveries ADD COLUMN item_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE assignment_artifact_uploads ADD COLUMN drain_until TEXT`,
+		`ALTER TABLE managed_environments ADD COLUMN artifact_transfer_grace_seconds INTEGER NOT NULL DEFAULT 30`,
+		`ALTER TABLE schedules ADD COLUMN effective_plan_json BLOB`,
+		`ALTER TABLE schedule_fires ADD COLUMN revision INTEGER NOT NULL DEFAULT 1`,
+		`ALTER TABLE schedule_fires ADD COLUMN trigger_kind TEXT NOT NULL DEFAULT 'scheduled'`,
+		`ALTER TABLE schedule_fires ADD COLUMN reason TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumn(err) {
 			db.Close()
@@ -226,6 +472,7 @@ func Open(path string) (*Store, error) {
 		`CREATE INDEX IF NOT EXISTS idx_runs_discovery_caller ON runs(caller_id,` + runTimestamp("created_at") + `,id)`,
 		`CREATE INDEX IF NOT EXISTS idx_runs_discovery_created ON runs(` + runTimestamp("created_at") + `,id)`,
 		`CREATE INDEX IF NOT EXISTS idx_runs_discovery_state ON runs(state,` + runTimestamp("created_at") + `,id)`,
+		`CREATE INDEX IF NOT EXISTS idx_trigger_deliveries_event_id ON trigger_deliveries(trigger_id, event_id, state, timestamp)`,
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			db.Close()
@@ -292,6 +539,9 @@ func (s *Store) StartCoordinator() (int64, error) {
 		return 0, err
 	}
 	if _, err = tx.Exec(`UPDATE assignments SET state='uncertain' WHERE state='active'`); err != nil {
+		return 0, err
+	}
+	if _, err = tx.Exec(`UPDATE assignment_artifact_uploads SET state='aborted', updated_at=? WHERE state IN ('reserved','staged') AND (drain_until IS NULL OR drain_until<=?)`, leaseTimestamp(time.Now()), leaseTimestamp(time.Now())); err != nil {
 		return 0, err
 	}
 	if _, err = tx.Exec(`UPDATE dispatches SET state='uncertain' WHERE state='assigned' AND activation_id IN (SELECT activation_id FROM assignments WHERE state='uncertain')`); err != nil {
@@ -392,6 +642,9 @@ func (s *Store) CompleteWorkerAssignment(a state.Assignment, terminalState strin
 			return false, err
 		}
 		if (req.ExecutionDeadline != nil && !now.Before(*req.ExecutionDeadline)) || (req.Deadline != nil && !now.Before(*req.Deadline)) {
+			if err := prepareArtifactFenceTx(tx, a.RunID, a.AttemptID, now); err != nil {
+				return false, err
+			}
 			if _, err := tx.Exec(`UPDATE assignments SET state='cancelled',generation=generation+1 WHERE attempt_id=? AND state='active'`, a.AttemptID); err != nil {
 				return false, err
 			}
@@ -399,6 +652,24 @@ func (s *Store) CompleteWorkerAssignment(a state.Assignment, terminalState strin
 				return false, err
 			}
 			return false, tx.Commit()
+		}
+	}
+	var logicalSessionKey string
+	if req.Session != nil && req.SessionLogicalKey != "" {
+		err := tx.QueryRow(`SELECT logical_key FROM session_bindings WHERE run_id=? AND generation=?
+			AND in_flight_attempt_id=? AND in_flight_assignment_id=? AND in_flight_generation=? AND logical_key=?`,
+			a.RunID, req.Session.Generation, a.AttemptID, a.AssignmentID, a.Generation, req.SessionLogicalKey).Scan(&logicalSessionKey)
+		if err != nil && err != sql.ErrNoRows {
+			return false, err
+		}
+		if err == sql.ErrNoRows {
+			var active int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM assignments WHERE assignment_id=? AND generation=? AND state='active'`, a.AssignmentID, a.Generation).Scan(&active); err != nil {
+				return false, err
+			}
+			if active != 0 {
+				return false, nil
+			}
 		}
 	}
 	var cancelled int
@@ -439,10 +710,8 @@ func (s *Store) CompleteWorkerAssignment(a state.Assignment, terminalState strin
 		return len(result) > 0 && bytes.Equal(saved, result[0]), nil
 	}
 	if len(result) > 0 {
-		var completion struct {
-			Accounting *contract.Accounting `json:"accounting"`
-		}
-		if err := json.Unmarshal(result[0], &completion); err != nil {
+		var completion workers.ExecuteResult
+		if err := decodePersistedValue(string(result[0]), &completion); err != nil {
 			return false, err
 		}
 		if completion.Accounting != nil {
@@ -457,6 +726,19 @@ func (s *Store) CompleteWorkerAssignment(a state.Assignment, terminalState strin
 		}
 		if _, err = tx.Exec(`INSERT INTO worker_results(attempt_id,result_json) VALUES(?,?) ON CONFLICT(attempt_id) DO NOTHING`, a.AttemptID, result[0]); err != nil {
 			return false, err
+		}
+		if logicalSessionKey != "" {
+			if err := recordSessionTurnReceiptTx(tx, state.SessionTurnReceipt{
+				AttemptID: a.AttemptID, RunID: a.RunID, ActivationID: a.ActivationID,
+				LogicalKey: logicalSessionKey, SessionGeneration: req.Session.Generation, TurnNumber: req.Session.TurnNumber,
+				Mode: req.Session.Mode, AssignmentID: a.AssignmentID, AssignmentGeneration: a.Generation, CoordinatorEpoch: a.CoordinatorEpoch,
+				WorkerID: a.WorkerID, Executor: req.Executor, Handle: completion.Session,
+				ProviderCompleted: completion.Session != nil && (completion.TurnCompleted || terminalState == "succeeded"),
+				NotStarted:        completion.WorkerStartedAt == nil && completion.Session == nil && terminalState == "failed",
+				FirstOutputAt:     completion.FirstOutputAt, RecordedAt: now,
+			}); err != nil {
+				return false, err
+			}
 		}
 	}
 	if _, err = tx.Exec(`DELETE FROM exclusive_resources WHERE attempt_id=?`, a.AttemptID); err != nil {
@@ -492,6 +774,14 @@ func (s *Store) RegisterWorker(w state.Worker) error {
 	if err != nil {
 		return err
 	}
+	authRaw := ""
+	if w.Authority != nil {
+		b, err := json.Marshal(w.Authority)
+		if err != nil {
+			return err
+		}
+		authRaw = string(b)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
@@ -499,6 +789,13 @@ func (s *Store) RegisterWorker(w state.Worker) error {
 		return err
 	}
 	defer tx.Rollback()
+	var revokedCount int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM worker_revocations WHERE worker_id=?`, w.ID).Scan(&revokedCount); err != nil {
+		return err
+	}
+	if revokedCount > 0 {
+		return state.ErrEnrollmentRevoked
+	}
 	var previous string
 	err = tx.QueryRow(`SELECT instance_id FROM workers WHERE id=?`, w.ID).Scan(&previous)
 	if err != nil && err != sql.ErrNoRows {
@@ -517,7 +814,12 @@ func (s *Store) RegisterWorker(w state.Worker) error {
 	if err = recoverLostDispatches(tx); err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO workers(id,instance_id,capacity,capabilities_json,labels_json,last_seen,draining) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET instance_id=excluded.instance_id,capacity=excluded.capacity,capabilities_json=excluded.capabilities_json,labels_json=excluded.labels_json,last_seen=excluded.last_seen,draining=excluded.draining`, w.ID, w.InstanceID, w.Capacity, string(raw), string(labelsRaw), rfc3339(w.LastSeen), boolToInt(w.Draining))
+	// Once a worker instance registers, finalize single-use bootstrap state so
+	// lost-response recovery can no longer be invoked.
+	if _, err = tx.Exec(`UPDATE worker_enrollments SET bootstrap_verifier_hash='', redemption_nonce_hash='' WHERE worker_id=?`, w.ID); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO workers(id,instance_id,capacity,capabilities_json,labels_json,authority_json,last_seen,draining) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET instance_id=excluded.instance_id,capacity=excluded.capacity,capabilities_json=excluded.capabilities_json,labels_json=excluded.labels_json,authority_json=excluded.authority_json,last_seen=excluded.last_seen,draining=excluded.draining`, w.ID, w.InstanceID, w.Capacity, string(raw), string(labelsRaw), authRaw, rfc3339(w.LastSeen), boolToInt(w.Draining))
 	if err != nil {
 		return err
 	}
@@ -528,7 +830,7 @@ func (s *Store) RegisterWorker(w state.Worker) error {
 func (s *Store) ListWorkers(since time.Time) ([]state.Worker, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, err := s.db.Query(`SELECT id,instance_id,capacity,capabilities_json,labels_json,last_seen,draining FROM workers WHERE `+runTimestamp("last_seen")+`>=? ORDER BY id`, leaseTimestamp(since))
+	rows, err := s.db.Query(`SELECT id,instance_id,capacity,capabilities_json,labels_json,authority_json,last_seen,draining FROM workers WHERE `+runTimestamp("last_seen")+`>=? ORDER BY id`, leaseTimestamp(since))
 	if err != nil {
 		return nil, err
 	}
@@ -536,9 +838,9 @@ func (s *Store) ListWorkers(since time.Time) ([]state.Worker, error) {
 	var result []state.Worker
 	for rows.Next() {
 		var w state.Worker
-		var raw, labelsRaw, seen string
+		var raw, labelsRaw, authRaw, seen string
 		var draining int
-		if err := rows.Scan(&w.ID, &w.InstanceID, &w.Capacity, &raw, &labelsRaw, &seen, &draining); err != nil {
+		if err := rows.Scan(&w.ID, &w.InstanceID, &w.Capacity, &raw, &labelsRaw, &authRaw, &seen, &draining); err != nil {
 			return nil, err
 		}
 		w.Capabilities, err = decodeWorkerCapabilities(raw)
@@ -547,6 +849,13 @@ func (s *Store) ListWorkers(since time.Time) ([]state.Worker, error) {
 		}
 		if err := json.Unmarshal([]byte(labelsRaw), &w.Labels); err != nil {
 			return nil, err
+		}
+		if authRaw != "" {
+			var auth state.WorkerAuthority
+			if err := json.Unmarshal([]byte(authRaw), &auth); err != nil {
+				return nil, err
+			}
+			w.Authority = &auth
 		}
 		w.LastSeen, err = time.Parse(time.RFC3339Nano, seen)
 		if err != nil {
@@ -574,6 +883,17 @@ func (s *Store) EnqueueDispatch(d state.Dispatch) error {
 		return err
 	}
 	defer tx.Rollback()
+	authorized, err := authorizedDispatchArtifacts(tx, d.RunID, request.Inputs, d.ArtifactInputCeiling)
+	if err != nil {
+		return err
+	}
+	if len(authorized) > 0 || len(request.AuthorizedArtifactInputs) > 0 {
+		request.AuthorizedArtifactInputs = authorized
+		d.Request, err = json.Marshal(request)
+		if err != nil {
+			return err
+		}
+	}
 	// A cancelled attempt yields its slot once its assignment is fenced. Active
 	// or uncertain assignments may still be performing side effects.
 	_, err = tx.Exec(`INSERT INTO dispatches(assignment_id,run_id,activation_id,attempt_id,executor,request_json,state) VALUES(?,?,?,?,?,?,'pending') ON CONFLICT(activation_id) DO UPDATE SET assignment_id=excluded.assignment_id,attempt_id=excluded.attempt_id,executor=excluded.executor,request_json=excluded.request_json,state='pending' WHERE dispatches.attempt_id<>excluded.attempt_id AND (dispatches.state='completed' OR (dispatches.state='cancelled' AND NOT EXISTS (SELECT 1 FROM assignments WHERE attempt_id=dispatches.attempt_id AND state IN ('active','uncertain'))) OR (dispatches.state='pending' AND NOT EXISTS (SELECT 1 FROM assignments WHERE activation_id=dispatches.activation_id)))`, d.AssignmentID, d.RunID, d.ActivationID, d.AttemptID, d.Executor, string(d.Request))
@@ -697,8 +1017,8 @@ func (s *Store) ClaimDispatchForEpoch(workerID string, lease time.Time, epoch in
 	// only unexpired active leases so a worker can recover after a coordinator
 	// outage without waiting for an explicit cleanup pass.
 	var capacity int
-	var capRaw, labelsRaw string
-	if err = tx.QueryRow(`SELECT capacity,capabilities_json,labels_json FROM workers WHERE id=? AND draining=0`, workerID).Scan(&capacity, &capRaw, &labelsRaw); err != nil {
+	var capRaw, labelsRaw, authRaw string
+	if err = tx.QueryRow(`SELECT capacity,capabilities_json,labels_json,authority_json FROM workers WHERE id=? AND draining=0`, workerID).Scan(&capacity, &capRaw, &labelsRaw, &authRaw); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, 0, tx.Commit()
 		}
@@ -711,6 +1031,14 @@ func (s *Store) ClaimDispatchForEpoch(workerID string, lease time.Time, epoch in
 	var workerLabels map[string]string
 	if err := json.Unmarshal([]byte(labelsRaw), &workerLabels); err != nil {
 		return nil, 0, err
+	}
+	var workerAuth *state.WorkerAuthority
+	if authRaw != "" {
+		var a state.WorkerAuthority
+		if err := json.Unmarshal([]byte(authRaw), &a); err != nil {
+			return nil, 0, err
+		}
+		workerAuth = &a
 	}
 	cfg, err := readAdmissionConfig(tx)
 	if err != nil {
@@ -755,6 +1083,9 @@ func (s *Store) ClaimDispatchForEpoch(workerID string, lease time.Time, epoch in
 				rows.Close()
 				return nil, 0, err
 			}
+		}
+		if !workers.AuthorityPermitsDispatch(workerAuth, d.RunID, envelope) {
+			continue
 		}
 		if !workers.MatchWorkerDispatch(workerID, d.Executor, []byte(raw), caps, workerLabels) {
 			continue
@@ -819,6 +1150,10 @@ func (s *Store) ClaimDispatchForEpoch(workerID string, lease time.Time, epoch in
 	if selected == nil {
 		return nil, 0, tx.Commit()
 	}
+	var selectedRequest workers.ExecuteRequest
+	if err := decodePersistedValue(string(selected.Request), &selectedRequest); err != nil {
+		return nil, 0, err
+	}
 	var generation int64
 	err = tx.QueryRow(`SELECT generation FROM assignments WHERE activation_id=?`, selected.ActivationID).Scan(&generation)
 	if err != nil && err != sql.ErrNoRows {
@@ -828,6 +1163,24 @@ func (s *Store) ClaimDispatchForEpoch(workerID string, lease time.Time, epoch in
 		return nil, 0, err
 	} else if blocked {
 		return nil, 0, tx.Commit()
+	}
+	if session := selectedRequest.Session; session != nil && selectedRequest.SessionLogicalKey != "" {
+		bound, err := tx.Exec(`UPDATE session_bindings SET in_flight_assignment_id=?,in_flight_generation=?
+			WHERE run_id=? AND generation=? AND in_flight_attempt_id=? AND in_flight_assignment_id='' AND logical_key=?`,
+			selected.AssignmentID, generation+1, selected.RunID, session.Generation, selected.AttemptID, selectedRequest.SessionLogicalKey)
+		if err != nil {
+			return nil, 0, err
+		}
+		n, err := bound.RowsAffected()
+		if err != nil {
+			return nil, 0, err
+		}
+		if n != 1 {
+			if _, err := tx.Exec(`UPDATE dispatches SET state='cancelled' WHERE assignment_id=? AND state='pending'`, selected.AssignmentID); err != nil {
+				return nil, 0, err
+			}
+			return nil, 0, tx.Commit()
+		}
 	}
 	if err = reserveAdmission(tx, cfg, *selected, demand, time.Now()); err != nil {
 		return nil, 0, err
@@ -1309,6 +1662,9 @@ func (s *Store) CancelRunWork(runID string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := prepareArtifactFenceTx(tx, runID, "", time.Now()); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`UPDATE assignments SET state='cancelled', generation=generation+1 WHERE run_id=? AND state IN ('active','uncertain')`, runID); err != nil {
 		return err
 	}
@@ -1424,7 +1780,7 @@ func (s *Store) RecordExecutionAttempt(a state.ExecutionAttempt) error {
 		}
 		operationRefJSON = string(raw)
 	}
-	_, err = tx.Exec(`INSERT INTO execution_attempts(id,run_id,activation_id,retry_number,executor,state,started_at,finished_at,failure,result_json,execution_duration_ms,effect,idempotency_key,operation_ref_json,await_reconciliation_reason,accounting_json,accounting_revision,accounting_final,accounting_hash,operation_attempt_id,operation_action,worker_started_at) VALUES(?,?,?,?,?,?,?,?,?,?,COALESCE((SELECT SUM(duration_ms) FROM worker_execution_timings WHERE attempt_id=?),?),?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,finished_at=excluded.finished_at,failure=excluded.failure,result_json=COALESCE(excluded.result_json,execution_attempts.result_json),execution_duration_ms=COALESCE((SELECT SUM(duration_ms) FROM worker_execution_timings WHERE attempt_id=excluded.id),excluded.execution_duration_ms,execution_attempts.execution_duration_ms),effect=COALESCE(NULLIF(execution_attempts.effect,''),excluded.effect),idempotency_key=COALESCE(NULLIF(execution_attempts.idempotency_key,''),excluded.idempotency_key),operation_ref_json=COALESCE(excluded.operation_ref_json,execution_attempts.operation_ref_json),await_reconciliation_reason=CASE WHEN excluded.state IN ('failed','succeeded','cancelled','resolved') THEN excluded.await_reconciliation_reason WHEN excluded.await_reconciliation_reason<>'' THEN excluded.await_reconciliation_reason ELSE execution_attempts.await_reconciliation_reason END,accounting_json=COALESCE(excluded.accounting_json,execution_attempts.accounting_json),accounting_revision=CASE WHEN excluded.accounting_revision>execution_attempts.accounting_revision THEN excluded.accounting_revision ELSE execution_attempts.accounting_revision END,accounting_final=MAX(execution_attempts.accounting_final,excluded.accounting_final),accounting_hash=COALESCE(excluded.accounting_hash,execution_attempts.accounting_hash),operation_attempt_id=COALESCE(NULLIF(execution_attempts.operation_attempt_id,''),excluded.operation_attempt_id),operation_action=COALESCE(NULLIF(execution_attempts.operation_action,''),excluded.operation_action),worker_started_at=COALESCE(execution_attempts.worker_started_at,excluded.worker_started_at)`, a.ID, a.RunID, a.ActivationID, a.RetryNumber, a.Executor, a.State, rfc3339(a.StartedAt), rfc3339(a.FinishedAt), a.Failure, resultJSON, a.ID, a.ExecutionDurationMS, a.Effect, a.IdempotencyKey, operationRefJSON, a.AwaitReconciliationReason, accountingJSON, accountingRevision, accountingFinal, accountingHash, a.OperationAttemptID, a.OperationAction, optionalRFC3339(a.WorkerStartedAt))
+	_, err = tx.Exec(`INSERT INTO execution_attempts(id,run_id,activation_id,retry_number,executor,state,started_at,finished_at,failure,result_json,execution_duration_ms,effect,idempotency_key,operation_ref_json,await_reconciliation_reason,accounting_json,accounting_revision,accounting_final,accounting_hash,operation_attempt_id,operation_action,worker_started_at,auth_revision) VALUES(?,?,?,?,?,?,?,?,?,?,COALESCE((SELECT SUM(duration_ms) FROM worker_execution_timings WHERE attempt_id=?),?),?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,finished_at=excluded.finished_at,failure=excluded.failure,result_json=COALESCE(excluded.result_json,execution_attempts.result_json),execution_duration_ms=COALESCE((SELECT SUM(duration_ms) FROM worker_execution_timings WHERE attempt_id=excluded.id),excluded.execution_duration_ms,execution_attempts.execution_duration_ms),effect=COALESCE(NULLIF(execution_attempts.effect,''),excluded.effect),idempotency_key=COALESCE(NULLIF(execution_attempts.idempotency_key,''),excluded.idempotency_key),operation_ref_json=COALESCE(excluded.operation_ref_json,execution_attempts.operation_ref_json),await_reconciliation_reason=CASE WHEN excluded.state IN ('failed','succeeded','cancelled','resolved') THEN excluded.await_reconciliation_reason WHEN excluded.await_reconciliation_reason<>'' THEN excluded.await_reconciliation_reason ELSE execution_attempts.await_reconciliation_reason END,accounting_json=COALESCE(excluded.accounting_json,execution_attempts.accounting_json),accounting_revision=CASE WHEN excluded.accounting_revision>execution_attempts.accounting_revision THEN excluded.accounting_revision ELSE execution_attempts.accounting_revision END,accounting_final=MAX(execution_attempts.accounting_final,excluded.accounting_final),accounting_hash=COALESCE(excluded.accounting_hash,execution_attempts.accounting_hash),operation_attempt_id=COALESCE(NULLIF(execution_attempts.operation_attempt_id,''),excluded.operation_attempt_id),operation_action=COALESCE(NULLIF(execution_attempts.operation_action,''),excluded.operation_action),worker_started_at=COALESCE(execution_attempts.worker_started_at,excluded.worker_started_at),auth_revision=COALESCE(NULLIF(execution_attempts.auth_revision,''),excluded.auth_revision)`, a.ID, a.RunID, a.ActivationID, a.RetryNumber, a.Executor, a.State, rfc3339(a.StartedAt), rfc3339(a.FinishedAt), a.Failure, resultJSON, a.ID, a.ExecutionDurationMS, a.Effect, a.IdempotencyKey, operationRefJSON, a.AwaitReconciliationReason, accountingJSON, accountingRevision, accountingFinal, accountingHash, a.OperationAttemptID, a.OperationAction, optionalRFC3339(a.WorkerStartedAt), a.AuthRevision)
 	if err != nil {
 		return err
 	}
@@ -1546,7 +1902,7 @@ func (s *Store) listExecutionAttemptPage(runID, activationID string, offset, lim
 func (s *Store) listExecutionAttemptPageOrdered(runID, activationID string, offset, limit int, details bool, attemptID string, analyticsOrder bool) ([]state.ExecutionAttempt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	query := `SELECT id,run_id,activation_id,retry_number,executor,state,started_at,finished_at,failure,result_json,execution_duration_ms,effect,idempotency_key,operation_ref_json,await_reconciliation_reason,accounting_json,operation_attempt_id,operation_action,worker_started_at,COALESCE((SELECT COALESCE(workspace_id,json_extract(NULLIF(plan_json,''),'$.workspaceId')) FROM runs WHERE runs.id=execution_attempts.run_id),'') FROM execution_attempts WHERE run_id=?`
+	query := `SELECT id,run_id,activation_id,retry_number,executor,state,started_at,finished_at,failure,result_json,execution_duration_ms,effect,idempotency_key,operation_ref_json,await_reconciliation_reason,accounting_json,operation_attempt_id,operation_action,worker_started_at,COALESCE((SELECT COALESCE(workspace_id,json_extract(NULLIF(plan_json,''),'$.workspaceId')) FROM runs WHERE runs.id=execution_attempts.run_id),''),auth_revision FROM execution_attempts WHERE run_id=?`
 	args := []any{runID}
 	if activationID != "" {
 		query += ` AND activation_id=?`
@@ -1583,7 +1939,7 @@ func (s *Store) listExecutionAttemptPageOrdered(runID, activationID string, offs
 		var resultJSON, accountingJSON sql.NullString
 		var execDuration sql.NullInt64
 		var operationRefJSON, effect, idempotencyKey, awaitReconciliation sql.NullString
-		if err := rows.Scan(&a.ID, &a.RunID, &a.ActivationID, &a.RetryNumber, &a.Executor, &a.State, &started, &finished, &a.Failure, &resultJSON, &execDuration, &effect, &idempotencyKey, &operationRefJSON, &awaitReconciliation, &accountingJSON, &a.OperationAttemptID, &a.OperationAction, &workerStarted, &a.WorkspaceID); err != nil {
+		if err := rows.Scan(&a.ID, &a.RunID, &a.ActivationID, &a.RetryNumber, &a.Executor, &a.State, &started, &finished, &a.Failure, &resultJSON, &execDuration, &effect, &idempotencyKey, &operationRefJSON, &awaitReconciliation, &accountingJSON, &a.OperationAttemptID, &a.OperationAction, &workerStarted, &a.WorkspaceID, &a.AuthRevision); err != nil {
 			return nil, err
 		}
 		a.StartedAt, err = time.Parse(time.RFC3339Nano, started)
@@ -1658,6 +2014,15 @@ func (s *Store) CreateRun(run *state.Run) error {
 		return err
 	}
 
+	authJSON := ""
+	if run.Authority != nil {
+		b, mErr := json.Marshal(run.Authority.Normalized())
+		if mErr != nil {
+			return mErr
+		}
+		authJSON = string(b)
+	}
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -1665,9 +2030,9 @@ func (s *Store) CreateRun(run *state.Run) error {
 	defer tx.Rollback()
 
 	_, err = tx.Exec(
-		`INSERT INTO runs (id, workflow_name, state, input_json, error, created_at, updated_at, plan_json, plan_digest, fork_json, workspace_id, origin_label, caller_id)
-		 VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, NULLIF(?,''), ?, ?)`,
-		run.ID, run.WorkflowName, run.State, inputJSON, rfc3339(run.CreatedAt), rfc3339(run.UpdatedAt), []byte(run.PlanJSON), run.PlanDigest, forkJSON, run.WorkspaceID, run.OriginLabel, run.CallerID,
+		`INSERT INTO runs (id, workflow_name, state, input_json, error, created_at, updated_at, plan_json, plan_digest, fork_json, workspace_id, origin_label, caller_id, auth_revision, authority_json, environment_profile)
+		 VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, NULLIF(?,''), ?, ?, ?, ?, ?)`,
+		run.ID, run.WorkflowName, run.State, inputJSON, rfc3339(run.CreatedAt), rfc3339(run.UpdatedAt), []byte(run.PlanJSON), run.PlanDigest, forkJSON, run.WorkspaceID, run.OriginLabel, run.CallerID, run.AuthRevision, authJSON, run.EnvironmentProfile,
 	)
 	if err != nil {
 		return fmt.Errorf("muxlio: inserting run: %w", err)
@@ -1761,10 +2126,18 @@ func (s *Store) CreateRunIdempotent(run *state.Run, idempotencyKey, inputDigest 
 	if err != nil {
 		return "", false, err
 	}
+	authJSON := ""
+	if run.Authority != nil {
+		b, mErr := json.Marshal(run.Authority.Normalized())
+		if mErr != nil {
+			return "", false, mErr
+		}
+		authJSON = string(b)
+	}
 	_, err = tx.Exec(
-		`INSERT INTO runs (id, workflow_name, state, input_json, error, created_at, updated_at, plan_json, plan_digest, fork_json, workspace_id, origin_label, caller_id)
-		 VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, NULLIF(?,''), ?, ?)`,
-		run.ID, run.WorkflowName, run.State, inputJSON, rfc3339(run.CreatedAt), rfc3339(run.UpdatedAt), []byte(run.PlanJSON), run.PlanDigest, forkJSON, run.WorkspaceID, run.OriginLabel, run.CallerID,
+		`INSERT INTO runs (id, workflow_name, state, input_json, error, created_at, updated_at, plan_json, plan_digest, fork_json, workspace_id, origin_label, caller_id, auth_revision, authority_json, environment_profile)
+		 VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, NULLIF(?,''), ?, ?, ?, ?, ?)`,
+		run.ID, run.WorkflowName, run.State, inputJSON, rfc3339(run.CreatedAt), rfc3339(run.UpdatedAt), []byte(run.PlanJSON), run.PlanDigest, forkJSON, run.WorkspaceID, run.OriginLabel, run.CallerID, run.AuthRevision, authJSON, run.EnvironmentProfile,
 	)
 	if err != nil {
 		return "", false, fmt.Errorf("muxlio: inserting run: %w", err)
@@ -1812,7 +2185,7 @@ func (s *Store) getRun(id string, details bool) (*state.Run, error) {
 	row := s.db.QueryRow(
 		`SELECT id, workflow_name, state, `+contents+`, error, created_at, updated_at, plan_json, plan_digest,
    EXISTS(SELECT 1 FROM retention_pins WHERE kind='run' AND id=runs.id),
-   (SELECT retained_until FROM run_retention WHERE run_id=runs.id), fork_json, COALESCE(workspace_id,json_extract(NULLIF(plan_json,''),'$.workspaceId'),''), origin_label, caller_id
+   (SELECT retained_until FROM run_retention WHERE run_id=runs.id), fork_json, COALESCE(workspace_id,json_extract(NULLIF(plan_json,''),'$.workspaceId'),''), origin_label, caller_id, auth_revision, authority_json, environment_profile
    FROM runs WHERE id = ?`, id)
 	return scanRun(row)
 }
@@ -2174,7 +2547,7 @@ func (s *Store) ListRuns() ([]*state.Run, error) {
 	rows, err := s.db.Query(
 		`SELECT id, workflow_name, state, input_json, output_json, error, created_at, updated_at, plan_json, plan_digest,
    EXISTS(SELECT 1 FROM retention_pins WHERE kind='run' AND id=runs.id),
-   (SELECT retained_until FROM run_retention WHERE run_id=runs.id), fork_json, COALESCE(workspace_id,json_extract(NULLIF(plan_json,''),'$.workspaceId'),''), origin_label, caller_id
+   (SELECT retained_until FROM run_retention WHERE run_id=runs.id), fork_json, COALESCE(workspace_id,json_extract(NULLIF(plan_json,''),'$.workspaceId'),''), origin_label, caller_id, auth_revision, authority_json, environment_profile
    FROM runs ORDER BY ` + runTimestamp("created_at"))
 	if err != nil {
 		return nil, err
@@ -2519,13 +2892,20 @@ func scanRun(row rowScanner) (*state.Run, error) {
 	var r state.Run
 	var pinned, fork []byte
 	var input, output sql.NullString
-	var created, updated string
+	var created, updated, authRaw string
 	var until sql.NullString
-	if err := row.Scan(&r.ID, &r.WorkflowName, &r.State, &input, &output, &r.Error, &created, &updated, &pinned, &r.PlanDigest, &r.Pinned, &until, &fork, &r.WorkspaceID, &r.OriginLabel, &r.CallerID); err != nil {
+	if err := row.Scan(&r.ID, &r.WorkflowName, &r.State, &input, &output, &r.Error, &created, &updated, &pinned, &r.PlanDigest, &r.Pinned, &until, &fork, &r.WorkspaceID, &r.OriginLabel, &r.CallerID, &r.AuthRevision, &authRaw, &r.EnvironmentProfile); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("muxlio: run not found")
 		}
 		return nil, err
+	}
+	if authRaw != "" {
+		var auth state.ExecutionAuthority
+		if err := json.Unmarshal([]byte(authRaw), &auth); err != nil {
+			return nil, err
+		}
+		r.Authority = &auth
 	}
 	if until.Valid {
 		t, err := time.Parse(time.RFC3339Nano, until.String)

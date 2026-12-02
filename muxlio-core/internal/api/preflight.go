@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +9,8 @@ import (
 	"sort"
 	"time"
 
+	"github.com/muxlio/muxlio-adapters/contract"
+	"github.com/muxlio/muxlio-core/internal/environments"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
@@ -16,9 +19,12 @@ import (
 // PreflightRequest is the input to a preflight check. Plan is required; Input
 // defaults to {} when omitted, matching submission.
 type PreflightRequest struct {
-	WorkspaceID string          `json:"workspaceId,omitempty"`
-	Plan        plan.Plan       `json:"plan"`
-	Input       json.RawMessage `json:"input,omitempty"`
+	WorkspaceID        string          `json:"workspaceId,omitempty"`
+	EnvironmentProfile string          `json:"environmentProfile,omitempty"`
+	Plan               plan.Plan       `json:"plan"`
+	PlanDigest         string          `json:"planDigest,omitempty"`
+	WorkflowID         string          `json:"workflowId,omitempty"`
+	Input              json.RawMessage `json:"input,omitempty"`
 }
 
 // PreflightResponse is the output of a preflight check. It is always returned
@@ -30,16 +36,30 @@ type PreflightRequest struct {
 //   - Input conforms to the plan's input schema.
 //   - Every executor referenced by plan nodes has at least one live, ready
 //     worker that satisfies all matching constraints.
+type EnvironmentPreflight struct {
+	Profile         string   `json:"profile"`
+	ProfileRevision string   `json:"profileRevision,omitempty"`
+	Provisionable   bool     `json:"provisionable"`
+	SourceMode      string   `json:"sourceMode,omitempty"`
+	ActiveCount     int      `json:"activeCount"`
+	MaxConcurrent   int      `json:"maxConcurrent,omitempty"`
+	BlockingReasons []string `json:"blockingReasons,omitempty"`
+	Diagnostics     []string `json:"diagnostics,omitempty"`
+}
+
 type PreflightResponse struct {
 	// Feasible is true when the plan is valid, the effective input is valid,
-	// and every execute node is satisfiable by at least one live worker.
-	Feasible          bool            `json:"feasible"`
-	WorkspaceID       string          `json:"workspaceId,omitempty"`
-	WorkspaceWorkerID string          `json:"workspaceWorkerId,omitempty"`
-	WorkspaceError    string          `json:"workspaceError,omitempty"`
-	WorkerError       string          `json:"workerError,omitempty"`
-	InputSchema       json.RawMessage `json:"inputSchema,omitempty"`
-	Deferred          []string        `json:"deferred"`
+	// and every execute node is satisfiable by at least one live worker or
+	// provisionable managed environment.
+	Feasible           bool                  `json:"feasible"`
+	WorkspaceID        string                `json:"workspaceId,omitempty"`
+	WorkspaceWorkerID  string                `json:"workspaceWorkerId,omitempty"`
+	WorkspaceError     string                `json:"workspaceError,omitempty"`
+	EnvironmentProfile string                `json:"environmentProfile,omitempty"`
+	Environment        *EnvironmentPreflight `json:"environment,omitempty"`
+	WorkerError        string                `json:"workerError,omitempty"`
+	InputSchema        json.RawMessage       `json:"inputSchema,omitempty"`
+	Deferred           []string              `json:"deferred"`
 
 	// PlanIssues contains structural plan-validation diagnostics. Fatal errors
 	// prevent execution; warnings are informational.
@@ -102,6 +122,11 @@ type ExecutorPreflight struct {
 	// MatchingWorkers lists compatible live workers. Capacity is not reserved.
 	MatchingWorkers []string `json:"matchingWorkers,omitempty"`
 
+	// ProvisionableViaEnvironment is true when no existing worker is required
+	// because an operator-configured managed environmentProfile can provision a
+	// compatible worker at run start.
+	ProvisionableViaEnvironment bool `json:"provisionableViaEnvironment,omitempty"`
+
 	// Constraints summarises the requirements extracted from the plan nodes.
 	Constraints ExecutorConstraints `json:"constraints"`
 }
@@ -152,24 +177,45 @@ type executorRequirements struct {
 	isolationRequired    bool
 	isolationRuntime     string
 	workspaceRequired    bool
+	sessionAffinity      string
+	sessionPolicy        string
+	sessionRequired      bool
 }
 
 // Keep nodes independent: different version pins, labels, policies, and
 // isolation settings on the same executor may require different workers.
 func collectExecutorRequirements(p *plan.Plan) []*executorRequirements {
 	var out []*executorRequirements
+	loopSGs := plan.LoopSubgraphs(p)
 	for sg, graph := range p.Subgraphs {
 		for _, node := range graph.Nodes {
 			if node.Kind != "execute" || node.Executor == "" {
 				continue
 			}
+			spec := plan.EffectiveSessionSpec(p, sg, &node, loopSGs)
+			reqCaps := node.RequiredCapabilities
+			sessReq := node.Session
+			sessionRequired := false
+			if sessReq == nil && spec.Enabled && spec.Policy == plan.SessionPolicyRequired {
+				sessionRequired = true
+				sessReq = &contract.SessionRequest{Mode: "create", Generation: 1, TurnNumber: 1}
+				merged := make(map[string]string, len(reqCaps)+1)
+				for k, v := range reqCaps {
+					merged[k] = v
+				}
+				merged[contract.CapabilitySession] = contract.SessionVersion
+				reqCaps = merged
+			} else if sessReq != nil {
+				sessionRequired = true
+			}
 			req := &executorRequirements{
 				nodeIDs: []string{node.ID}, subgraph: sg,
-				requiredCapabilities: node.RequiredCapabilities, executorVersion: node.ExecutorVersion,
+				requiredCapabilities: reqCaps, executorVersion: node.ExecutorVersion,
 				placementLabels: node.PlacementLabels, workspaceRequired: node.WorkspaceMode != "empty",
+				sessionAffinity: spec.AffinityID, sessionPolicy: spec.Policy, sessionRequired: sessionRequired,
 				request: workers.ExecuteRequest{Executor: node.Executor, ExecutorVersion: node.ExecutorVersion,
-					ContractVersion: node.ContractVersion, RequiredCapabilities: node.RequiredCapabilities,
-					Environment: node.Environment, Session: node.Session, SessionID: node.SessionID, RemoteTask: node.RemoteTask,
+					ContractVersion: node.ContractVersion, RequiredCapabilities: reqCaps,
+					Environment: node.Environment, Session: sessReq, SessionID: node.SessionID, RemoteTask: node.RemoteTask,
 					PlacementLabels: node.PlacementLabels, WorkspaceMode: node.WorkspaceMode,
 					ConcurrencyKeys: node.ConcurrencyKeys, Params: node.Params},
 			}
@@ -341,12 +387,22 @@ func buildExecutorPreflight(execName string, req *executorRequirements, liveWork
 		ep.Constraints.PlacementLabels = req.placementLabels
 	}
 
+	if req.sessionRequired && req.isolationRequired {
+		ep.BlockingReasons = []string{"incompatible_session"}
+		ep.Diagnostics = []string{preflightReasonMessage("incompatible_session")}
+		return ep
+	}
 	guarded, guardErr := workers.GuardSelectionRequest(req.request)
 	if guardErr == nil {
 		guardErr = workers.ValidatePermissions(guarded)
 	}
 	ep.Policy = guarded.Policy
 	if guardErr != nil {
+		if req.sessionRequired && guarded.Session != nil {
+			ep.BlockingReasons = []string{"incompatible_session"}
+			ep.Diagnostics = []string{guardErr.Error()}
+			return ep
+		}
 		ep.BlockingReasons = []string{"incompatible_execution_policy"}
 		ep.Diagnostics = []string{guardErr.Error()}
 		return ep
@@ -359,7 +415,15 @@ func buildExecutorPreflight(execName string, req *executorRequirements, liveWork
 	reasons := make(map[string]struct{})
 	owner := guarded.WorkspaceWorkerID
 	ownerLive := false
+	sessionOwner := ""
+	sessionOwnerLive := false
+	if guarded.Session != nil && guarded.Session.Mode == "resume" && guarded.Session.Handle != nil {
+		sessionOwner = guarded.Session.Handle.OwnerWorker
+	}
 	for _, w := range liveWorkers {
+		if sessionOwner != "" && w.ID == sessionOwner {
+			sessionOwnerLive = true
+		}
 		for _, capability := range w.Capabilities {
 			if capability.Name == execName || (workers.IsAnyAgent(execName) && workers.IsAgent(capability.Name)) {
 				ep.WorkerEvidence = append(ep.WorkerEvidence, PreflightWorkerEvidence{WorkerID: w.ID, LastSeen: w.LastSeen, Capability: capability})
@@ -405,6 +469,11 @@ func buildExecutorPreflight(execName string, req *executorRequirements, liveWork
 			reasons["worker_registry_unavailable"] = struct{}{}
 		case req.workspaceRequired && owner != "" && !ownerLive:
 			reasons["workspace_owner_offline"] = struct{}{}
+		case sessionOwner != "" && !sessionOwnerLive:
+			reasons["session_owner_offline"] = struct{}{}
+			if len(liveWorkers) == 0 {
+				reasons["no_live_workers"] = struct{}{}
+			}
 		case len(liveWorkers) == 0:
 			reasons["no_live_workers"] = struct{}{}
 		}
@@ -453,6 +522,12 @@ func preflightReasonMessage(reason string) string {
 		return "A draining worker cannot accept new work; select an active worker."
 	case "worker_capacity_disabled":
 		return "Enable positive worker capacity before submitting work."
+	case "unsupported_session_adapter":
+		return "Select or deploy an adapter advertising structured persistent session capability (session v2), or relax sessionPolicy to reuse/fresh."
+	case "session_owner_offline":
+		return "The worker owning this persistent session has no recent heartbeat; bring the owner worker online or reset the session explicitly."
+	case "incompatible_session":
+		return "The persistent session configuration, environment, or per-attempt isolation boundary is incompatible with resuming or persisting this session."
 	default:
 		return "No worker satisfies the complete dispatch contract; check workspace mode, isolation configuration, environment pins, and session ownership."
 	}
@@ -461,7 +536,28 @@ func preflightReasonMessage(reason string) string {
 // collectBlockingReasons inspects why a specific worker does not match the
 // executor and records the reason classes in the provided set.
 func collectBlockingReasons(execName string, req *executorRequirements, w state.Worker, reasons *map[string]struct{}) {
+	if req.request.Session != nil && req.request.Session.Mode == "resume" && req.request.Session.Handle != nil {
+		h := req.request.Session.Handle
+		if w.ID == h.OwnerWorker && w.Labels[workers.SessionEnvironmentLabel] != h.OwnerEnvironment {
+			(*reasons)["incompatible_session"] = struct{}{}
+		}
+	}
 	if workers.IsAnyAgent(execName) {
+		if req.sessionRequired {
+			anyAgentRegistered := false
+			anySessionSupported := false
+			for _, c := range w.Capabilities {
+				if workers.IsAgent(c.Name) {
+					anyAgentRegistered = true
+					if workers.ManifestSupportsSessionV2(c.Contract) {
+						anySessionSupported = true
+					}
+				}
+			}
+			if anyAgentRegistered && !anySessionSupported {
+				(*reasons)["unsupported_session_adapter"] = struct{}{}
+			}
+		}
 		raw, _ := json.Marshal(req.request)
 		if reason := workers.ExplainWorkerDispatch(w.ID, execName, raw, w.Capabilities, w.Labels); reason != nil {
 			(*reasons)[reason.Code] = struct{}{}
@@ -500,10 +596,16 @@ func collectBlockingReasons(execName string, req *executorRequirements, w state.
 		descriptor := cap.Contract
 		if descriptor == nil {
 			(*reasons)["missing_required_capability"] = struct{}{}
+			if req.sessionRequired {
+				(*reasons)["unsupported_session_adapter"] = struct{}{}
+			}
 		} else {
 			for capName, capVer := range req.requiredCapabilities {
 				if !descriptor.Supports(capName) {
 					(*reasons)["missing_required_capability"] = struct{}{}
+					if capName == contract.CapabilitySession {
+						(*reasons)["unsupported_session_adapter"] = struct{}{}
+					}
 					break
 				}
 				if capVer != "" {
@@ -513,6 +615,9 @@ func collectBlockingReasons(execName string, req *executorRequirements, w state.
 					}
 					if actual != capVer {
 						(*reasons)["missing_required_capability"] = struct{}{}
+						if capName == contract.CapabilitySession {
+							(*reasons)["unsupported_session_adapter"] = struct{}{}
+						}
 						break
 					}
 				}
@@ -562,9 +667,16 @@ func handlePreflightRun(w http.ResponseWriter, r *http.Request, store state.Stor
 		return
 	}
 
-	var req PreflightRequest
+	var wire struct {
+		WorkspaceID        string          `json:"workspaceId,omitempty"`
+		EnvironmentProfile string          `json:"environmentProfile,omitempty"`
+		Plan               *plan.Plan      `json:"plan"`
+		PlanDigest         string          `json:"planDigest,omitempty"`
+		WorkflowID         string          `json:"workflowId,omitempty"`
+		Input              json.RawMessage `json:"input,omitempty"`
+	}
 	decoder := json.NewDecoder(r.Body)
-	if err := decoder.Decode(&req); err != nil {
+	if err := decoder.Decode(&wire); err != nil {
 		writeError(w, 400, CodeInvalidJSON, err.Error())
 		return
 	}
@@ -572,6 +684,35 @@ func handlePreflightRun(w http.ResponseWriter, r *http.Request, store state.Stor
 	if err := decoder.Decode(&extra); err != io.EOF {
 		writeError(w, 400, CodeInvalidJSON, "request body must contain one JSON object")
 		return
+	}
+
+	hasInlinePlan := wire.Plan != nil
+	var resolvedPlan *plan.Plan
+	var resolvedDigest string
+	if wire.Plan == nil && wire.PlanDigest == "" && wire.WorkflowID == "" {
+		// Preserve historical empty-plan structural diagnostic behavior for unwrapped/admin preflight.
+		resolvedPlan = &plan.Plan{}
+		hasInlinePlan = true
+	} else {
+		var ok bool
+		resolvedPlan, _, resolvedDigest, ok = resolveSubmittedPlanSelector(w, store, wire.Plan, wire.PlanDigest, wire.WorkflowID)
+		if !ok {
+			return
+		}
+	}
+	if _, ok := authorizeSubmissionRequest(
+		w, CallerFromRequest(r), runner, resolvedPlan, hasInlinePlan,
+		resolvedDigest, wire.WorkflowID, wire.WorkspaceID, wire.EnvironmentProfile, "",
+	); !ok {
+		return
+	}
+	req := PreflightRequest{
+		WorkspaceID:        wire.WorkspaceID,
+		EnvironmentProfile: wire.EnvironmentProfile,
+		Plan:               *resolvedPlan,
+		PlanDigest:         resolvedDigest,
+		WorkflowID:         wire.WorkflowID,
+		Input:              wire.Input,
 	}
 
 	var resp PreflightResponse
@@ -618,5 +759,196 @@ func (c *Coordinator) PreflightRun(req PreflightRequest) PreflightResponse {
 			return preflightRun(&p, req.Input, c.store, c, err.Error())
 		}
 	}
-	return preflightRun(&p, req.Input, c.store, c, "")
+	if req.EnvironmentProfile != "" {
+		var wsErr string
+		if err := c.AuthorizePlanWorkspaceForEnvironment(&p, req.Input); err != nil {
+			wsErr = err.Error()
+		}
+		resp := preflightRun(&p, req.Input, c.store, nil, wsErr)
+		if wsErr == "" {
+			resp.Verified = append(resp.Verified, "workspace_authorization")
+			resp.WorkspaceID = p.WorkspaceID
+		}
+		resp = c.applyProtectedProfilePreflight(resp)
+		return c.applyEnvironmentProfilePreflight(req.EnvironmentProfile, &p, resp)
+	}
+	return c.applyProtectedProfilePreflight(preflightRun(&p, req.Input, c.store, c, ""))
+}
+
+func (c *Coordinator) applyProtectedProfilePreflight(resp PreflightResponse) PreflightResponse {
+	if len(c.ProtectedProfiles) == 0 {
+		for i := range resp.Executors {
+			if _, isProt := workers.IsProtectedExecutorName(resp.Executors[i].Executor); isProt {
+				resp.Executors[i].Satisfiable = false
+				resp.Executors[i].BlockingReasons = []string{"unknown_protected_profile"}
+				resp.Executors[i].Diagnostics = []string{fmt.Sprintf("protected executor %q is not configured", resp.Executors[i].Executor)}
+				resp.Feasible = false
+			}
+		}
+		return resp
+	}
+	var liveWorkers []state.Worker
+	if c.store != nil {
+		liveWorkers, _ = c.store.ListWorkers(time.Now().Add(-c.heartbeat))
+	}
+	allSatisfiable := true
+	for i := range resp.Executors {
+		ep := &resp.Executors[i]
+		if profName, isProt := workers.IsProtectedExecutorName(ep.Executor); isProt {
+			prof, exists := c.ProtectedProfiles[profName]
+			if !exists {
+				ep.Satisfiable = false
+				ep.BlockingReasons = []string{"unknown_protected_profile"}
+				ep.Diagnostics = []string{fmt.Sprintf("protected profile %q is not configured", profName)}
+				allSatisfiable = false
+				continue
+			}
+			norm := prof.Normalized()
+			probeReq := workers.ExecuteRequest{
+				Executor:        norm.Executor,
+				WorkspaceMode:   "empty",
+				PlacementLabels: norm.PlacementLabels,
+			}
+			raw, _ := json.Marshal(probeReq)
+			var matched []string
+			for _, w := range liveWorkers {
+				if !w.Draining && w.Capacity > 0 && workers.MatchWorkerDispatch(w.ID, norm.Executor, raw, w.Capabilities, w.Labels) {
+					matched = append(matched, w.ID)
+				}
+			}
+			ep.MatchingWorkers = matched
+			ep.Satisfiable = len(matched) > 0
+			if ep.Satisfiable {
+				ep.BlockingReasons = nil
+				ep.Diagnostics = nil
+			} else {
+				ep.BlockingReasons = []string{"no_matching_trusted_worker"}
+				ep.Diagnostics = []string{fmt.Sprintf("no live trusted worker advertises underlying protected executor %q", norm.Executor)}
+				allSatisfiable = false
+			}
+			continue
+		}
+		for pName, prof := range c.ProtectedProfiles {
+			if prof.DeniesDirectBypass() && prof.Normalized().Executor == ep.Executor {
+				ep.Satisfiable = false
+				ep.MatchingWorkers = nil
+				ep.BlockingReasons = []string{"protected_bypass_denied"}
+				ep.Diagnostics = []string{fmt.Sprintf("executor %q is owned by protected profile %q and cannot be invoked directly", ep.Executor, pName)}
+				allSatisfiable = false
+				break
+			}
+		}
+		if !ep.Satisfiable {
+			allSatisfiable = false
+		}
+	}
+	if !allSatisfiable {
+		resp.Feasible = false
+	}
+	return resp
+}
+
+func (c *Coordinator) applyEnvironmentProfilePreflight(profileName string, p *plan.Plan, resp PreflightResponse) PreflightResponse {
+	resp.EnvironmentProfile = profileName
+	envPF := &EnvironmentPreflight{Profile: profileName}
+	resp.Environment = envPF
+	resp.Verified = append(resp.Verified, "environment_profile_configuration")
+
+	prof, exists := c.EnvironmentProfiles[profileName]
+	if !exists {
+		envPF.BlockingReasons = []string{"unknown_environment_profile"}
+		envPF.Diagnostics = []string{fmt.Sprintf("environment profile %q is not configured on this coordinator", profileName)}
+		resp.Feasible = false
+		return resp
+	}
+	if err := prof.Validate(profileName); err != nil {
+		envPF.BlockingReasons = []string{"invalid_environment_profile"}
+		envPF.Diagnostics = []string{err.Error()}
+		resp.Feasible = false
+		return resp
+	}
+	norm := prof.Normalized()
+	envPF.ProfileRevision = norm.Revision()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.EnvironmentManager.ValidateProvisioner(ctx, norm); err != nil {
+		envPF.BlockingReasons = append(envPF.BlockingReasons, "environment_provisioner_unavailable")
+		envPF.Diagnostics = append(envPF.Diagnostics, err.Error())
+	}
+	envPF.MaxConcurrent = norm.Limits.MaxConcurrent
+	sourceMode := norm.SourceMaterialization.DefaultMode
+	if p.WorkspaceID == "" {
+		sourceMode = environments.SourceModeEmpty
+		if !norm.PermitsSourceMode(sourceMode) {
+			sourceMode = norm.SourceMaterialization.DefaultMode
+		}
+	}
+	envPF.SourceMode = sourceMode
+	if !norm.PermitsSourceMode(sourceMode) {
+		envPF.BlockingReasons = append(envPF.BlockingReasons, "unsupported_source_mode")
+		envPF.Diagnostics = append(envPF.Diagnostics, fmt.Sprintf("profile %q does not permit source materialization mode %q", profileName, sourceMode))
+	}
+
+	if envStore, ok := c.store.(state.EnvironmentStore); ok {
+		active, err := envStore.CountActiveEnvironments(profileName)
+		if err == nil {
+			envPF.ActiveCount = active
+			if active >= norm.Limits.MaxConcurrent {
+				envPF.BlockingReasons = append(envPF.BlockingReasons, "environment_quota_exceeded")
+				envPF.Diagnostics = append(envPF.Diagnostics, fmt.Sprintf("profile %q active+retained environments (%d) reached maxConcurrent (%d)", profileName, active, norm.Limits.MaxConcurrent))
+			}
+		}
+	}
+
+	allExecOK := true
+	for i := range resp.Executors {
+		ep := &resp.Executors[i]
+		if len(ep.Executor) > 10 && ep.Executor[:10] == "protected/" {
+			// Protected steps execute on separately authorized host/trusted workers, not inside the sandbox!
+			if !ep.Satisfiable {
+				allExecOK = false
+			}
+			continue
+		}
+		var reasons []string
+		var diags []string
+		if !norm.SupportsExecutor(ep.Executor) {
+			reasons = append(reasons, "executor_not_in_environment_profile")
+			diags = append(diags, fmt.Sprintf("profile %q does not allow executor %q", profileName, ep.Executor))
+		}
+		if ep.Constraints.ExecutorVersion != "" && !workers.IsAnyAgent(ep.Executor) {
+			if gotVer, ok := norm.RunnerVersions[ep.Executor]; !ok || gotVer != ep.Constraints.ExecutorVersion {
+				reasons = append(reasons, "runner_version_mismatch")
+				diags = append(diags, fmt.Sprintf("profile %q runner version for %q is %q, step requires %q", profileName, ep.Executor, gotVer, ep.Constraints.ExecutorVersion))
+			}
+		}
+		if ep.Constraints.IsolationRequired && !norm.SupportsInnerIsolation(ep.Constraints.IsolationRuntime) {
+			reasons = append(reasons, "inner_isolation_unavailable")
+			diags = append(diags, fmt.Sprintf("outer Docker Sandbox containment does not satisfy inner isolation.mode=required (runtime %q) without profile.isolationBackends", ep.Constraints.IsolationRuntime))
+		}
+		if len(reasons) == 0 && len(envPF.BlockingReasons) == 0 {
+			ep.Satisfiable = true
+			if len(ep.MatchingWorkers) == 0 {
+				ep.ProvisionableViaEnvironment = true
+				ep.BlockingReasons = nil
+				ep.Diagnostics = nil
+			}
+		} else {
+			ep.Satisfiable = false
+			ep.BlockingReasons = append(ep.BlockingReasons, reasons...)
+			ep.Diagnostics = append(ep.Diagnostics, diags...)
+			allExecOK = false
+		}
+	}
+
+	envPF.Provisionable = len(envPF.BlockingReasons) == 0 && allExecOK
+	planHasErrors := false
+	for _, iss := range resp.PlanIssues {
+		if iss.Severity == "error" {
+			planHasErrors = true
+			break
+		}
+	}
+	resp.Feasible = !planHasErrors && resp.InputError == "" && envPF.Provisionable && allExecOK && resp.WorkspaceError == "" && resp.WorkerError == ""
+	return resp
 }

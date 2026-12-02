@@ -79,6 +79,8 @@ func finalizeDiagnostics(p *Plan, errs []ValidationError) []ValidationError {
 				"MUXLIO_MISSING_CONDITION": "condition", "MUXLIO_MISSING_THEN_REF": "thenRef",
 				"MUXLIO_MISSING_MAP_BODY": "bodyRef", "MUXLIO_MISSING_LOOP_BODY": "bodyRef",
 				"MUXLIO_MISSING_WHILE": "while", "MUXLIO_UNBOUNDED_LOOP": "maxIterations",
+				"MUXLIO_BAD_SESSION_AFFINITY": "sessionAffinity", "MUXLIO_BAD_SESSION_POLICY": "sessionPolicy",
+				"MUXLIO_SESSION_AFFINITY_IR_VERSION": "sessionAffinity",
 			}
 			if field := fields[d.Code]; field != "" {
 				pointer += "/" + field

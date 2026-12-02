@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/muxlio/muxlio-adapters/contract"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -18,6 +19,8 @@ var _ Store = (*Memory)(nil)
 type Memory struct {
 	collections             map[[2]string]RunCollection
 	sessionQueues           map[string]*SessionQueue
+	sessionBindings         map[[2]string]*SessionBinding
+	sessionReceipts         map[string]*SessionTurnReceipt
 	namedWorkflows          map[string]NamedWorkflow
 	workflowVersions        map[string][]byte
 	retiredWorkflowVersions map[string]bool
@@ -35,6 +38,9 @@ type Memory struct {
 	attempts                []ExecutionAttempt
 	outbox                  []*OutboxRecord
 	unavailable             map[string]*ExecutorUnavailability
+	principalRevocations    map[string]PrincipalRevocation
+	managedEnvironments     map[string]ManagedEnvironment
+	protectedEffects        map[string]ProtectedEffectRecord
 	// idempotencyKeys tracks run creation idempotency for in-process callers.
 	idempotencyKeys map[[2]string]*memIdempotencyEntry // key → entry
 }
@@ -54,6 +60,11 @@ func New() *Memory {
 		workflowVersions:        make(map[string][]byte),
 		retiredWorkflowVersions: make(map[string]bool),
 		sessionQueues:           make(map[string]*SessionQueue),
+		sessionBindings:         make(map[[2]string]*SessionBinding),
+		sessionReceipts:         make(map[string]*SessionTurnReceipt),
+		principalRevocations:    make(map[string]PrincipalRevocation),
+		managedEnvironments:     make(map[string]ManagedEnvironment),
+		protectedEffects:        make(map[string]ProtectedEffectRecord),
 		runs:                    make(map[string]*Run),
 		activations:             make(map[string]*Activation),
 		events:                  make(map[string][]Event),
@@ -898,6 +909,9 @@ func (s *Memory) RecordExecutionAttempt(a ExecutionAttempt) error {
 			if a.OperationAction == "" {
 				a.OperationAction = s.attempts[i].OperationAction
 			}
+			if s.attempts[i].AuthRevision != "" {
+				a.AuthRevision = s.attempts[i].AuthRevision
+			}
 			priorAccounting := s.attempts[i].Accounting
 			if a.Accounting != nil && priorAccounting != nil {
 				if err := a.Accounting.Validate(); err != nil {
@@ -1207,6 +1221,10 @@ func cloneRun(run *Run) (*Run, error) {
 		return nil, err
 	}
 	snapshot.PlanJSON = append(json.RawMessage(nil), run.PlanJSON...)
+	if run.Authority != nil {
+		norm := run.Authority.Normalized()
+		snapshot.Authority = &norm
+	}
 	return &snapshot, nil
 }
 
@@ -1236,4 +1254,157 @@ func cloneActivation(a *Activation) (*Activation, error) {
 	}
 	snapshot.Outputs = outputs
 	return &snapshot, nil
+}
+
+func (m *Memory) RevokePrincipal(principalID, actorID, reason string, now time.Time) error {
+	principalID = strings.TrimSpace(principalID)
+	if principalID == "" {
+		return fmt.Errorf("principalId is required")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.principalRevocations[principalID] = PrincipalRevocation{
+		PrincipalID: principalID,
+		ActorID:     strings.TrimSpace(actorID),
+		Reason:      strings.TrimSpace(reason),
+		RevokedAt:   now,
+	}
+	return nil
+}
+
+func (m *Memory) IsPrincipalRevoked(principalID string) (bool, error) {
+	principalID = strings.TrimSpace(principalID)
+	if principalID == "" {
+		return false, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, ok := m.principalRevocations[principalID]
+	return ok, nil
+}
+
+func (m *Memory) ListPrincipalRevocations() ([]PrincipalRevocation, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]PrincipalRevocation, 0, len(m.principalRevocations))
+	for _, r := range m.principalRevocations {
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PrincipalID < out[j].PrincipalID })
+	return out, nil
+}
+
+func cloneManagedEnv(e ManagedEnvironment) ManagedEnvironment {
+	cp := e
+	if e.NextCleanupAt != nil {
+		t := *e.NextCleanupAt
+		cp.NextCleanupAt = &t
+	}
+	if e.RetainUntil != nil {
+		t := *e.RetainUntil
+		cp.RetainUntil = &t
+	}
+	if e.ReadyAt != nil {
+		t := *e.ReadyAt
+		cp.ReadyAt = &t
+	}
+	if e.DestroyedAt != nil {
+		t := *e.DestroyedAt
+		cp.DestroyedAt = &t
+	}
+	return cp
+}
+
+func (m *Memory) ReserveEnvironment(env ManagedEnvironment, maxConcurrent int) (ManagedEnvironment, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, existing := range m.managedEnvironments {
+		if existing.RunID == env.RunID && existing.Generation == env.Generation {
+			return cloneManagedEnv(existing), true, nil
+		}
+	}
+	if maxConcurrent > 0 {
+		active := 0
+		for _, existing := range m.managedEnvironments {
+			if existing.ProfileName == env.ProfileName && existing.ConsumesQuota() {
+				active++
+			}
+		}
+		if active >= maxConcurrent {
+			return ManagedEnvironment{}, false, fmt.Errorf("managed environment concurrency quota exceeded for profile %q (%d/%d)", env.ProfileName, active, maxConcurrent)
+		}
+	}
+	m.managedEnvironments[env.ID] = cloneManagedEnv(env)
+	return cloneManagedEnv(env), false, nil
+}
+
+func (m *Memory) SaveEnvironment(env ManagedEnvironment) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.managedEnvironments[env.ID] = cloneManagedEnv(env)
+	return nil
+}
+
+func (m *Memory) GetEnvironment(id string) (*ManagedEnvironment, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	e, ok := m.managedEnvironments[id]
+	if !ok {
+		return nil, nil
+	}
+	cp := cloneManagedEnv(e)
+	return &cp, nil
+}
+
+func (m *Memory) GetRunEnvironment(runID string, generation int) (*ManagedEnvironment, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var best *ManagedEnvironment
+	for _, e := range m.managedEnvironments {
+		if e.RunID != runID {
+			continue
+		}
+		if generation > 0 && e.Generation != generation {
+			continue
+		}
+		if best == nil || e.Generation > best.Generation {
+			cp := cloneManagedEnv(e)
+			best = &cp
+		}
+	}
+	return best, nil
+}
+
+func (m *Memory) ListEnvironments(profileName string, activeOnly bool) ([]ManagedEnvironment, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]ManagedEnvironment, 0, len(m.managedEnvironments))
+	for _, e := range m.managedEnvironments {
+		if profileName != "" && e.ProfileName != profileName {
+			continue
+		}
+		if activeOnly && !e.ConsumesQuota() {
+			continue
+		}
+		out = append(out, cloneManagedEnv(e))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (m *Memory) CountActiveEnvironments(profileName string) (int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := 0
+	for _, e := range m.managedEnvironments {
+		if (profileName == "" || e.ProfileName == profileName) && e.ConsumesQuota() {
+			n++
+		}
+	}
+	return n, nil
 }

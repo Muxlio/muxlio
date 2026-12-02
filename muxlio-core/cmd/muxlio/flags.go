@@ -40,7 +40,7 @@ func partitionArgs(args []string) (before, cmdAndRest []string) {
 
 func globalFlagTakesValue(flag string) bool {
 	switch longFlagName(flag) {
-	case "fake-config", "data-dir", "adapters", "workspace", "workspace-id", "addr", "coordinator", "worker-id", "capabilities", "capacity", "state", "server", "token", "token-file", "worker-token", "worker-token-file":
+	case "fake-config", "data-dir", "adapters", "workspace", "workspace-id", "environment-profile", "plan-digest", "workflow-id", "addr", "coordinator", "worker-id", "capabilities", "capacity", "state", "server", "token", "token-file", "worker-token", "worker-token-file", "bootstrap-token", "bootstrap-token-file":
 		return true
 	default:
 		return false
@@ -123,7 +123,7 @@ func reorderArgs(args []string) []string {
 func isBoolFlag(flagName string) bool {
 	name := strings.TrimLeft(flagName, "-")
 	switch name {
-	case "json", "fake", "open", "starter", "allow-command", "current", "dry-run", "list-requests", "config-only":
+	case "json", "fake", "open", "starter", "allow-command", "current", "dry-run", "list-requests", "config-only", "force", "cancel-pending", "bypass-overlap", "rotate-secrets":
 		return true
 	default:
 		return false

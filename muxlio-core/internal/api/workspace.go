@@ -18,14 +18,97 @@ func (e WorkspaceAuthorizationError) ProtocolError() (int, string, string) {
 	return 400, "MUXLIO_WORKSPACE_UNAUTHORIZED", e.Message
 }
 
+func (c *Coordinator) BindDynamicWorkspace(id string, binding workers.WorkspaceBinding) {
+	c.dynamicWsMu.Lock()
+	defer c.dynamicWsMu.Unlock()
+	if c.dynamicWorkspaces == nil {
+		c.dynamicWorkspaces = make(workers.WorkspaceRegistry)
+	}
+	c.dynamicWorkspaces[id] = binding
+}
+
+func (c *Coordinator) UnbindDynamicWorkspace(id string) {
+	c.dynamicWsMu.Lock()
+	defer c.dynamicWsMu.Unlock()
+	delete(c.dynamicWorkspaces, id)
+}
+
+func (c *Coordinator) ResolveHostWorkspaceSource(workspaceID string) (string, string, error) {
+	c.dynamicWsMu.RLock()
+	base := c.Workspaces
+	ws := c.Workspace
+	c.dynamicWsMu.RUnlock()
+	var reg workers.WorkspaceRegistry
+	if len(base) != 0 {
+		reg = base
+	} else if ws != "" {
+		reg = workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: ws}}
+	}
+	if len(reg) == 0 {
+		return "", "", fmt.Errorf("workspace %q is not configured", workspaceID)
+	}
+	canon, binding, err := reg.Resolve(workspaceID)
+	if err != nil {
+		return "", "", err
+	}
+	return canon, binding.Path, nil
+}
+
 func (c *Coordinator) workspaceRegistry() workers.WorkspaceRegistry {
+	c.dynamicWsMu.RLock()
+	dyn := c.dynamicWorkspaces
+	c.dynamicWsMu.RUnlock()
+
+	var base workers.WorkspaceRegistry
 	if len(c.Workspaces) != 0 {
-		return c.Workspaces
+		base = c.Workspaces
+	} else if c.Workspace != "" {
+		base = workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: c.Workspace}}
 	}
-	if c.Workspace != "" {
-		return workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: c.Workspace}}
+	if len(dyn) == 0 {
+		return base
 	}
-	return nil
+	merged := make(workers.WorkspaceRegistry, len(base)+len(dyn))
+	for k, v := range base {
+		merged[k] = v
+	}
+	c.dynamicWsMu.RLock()
+	for k, v := range c.dynamicWorkspaces {
+		merged[k] = v
+	}
+	c.dynamicWsMu.RUnlock()
+	return merged
+}
+
+// AuthorizePlanWorkspaceForEnvironment validates workspace authority for a run
+// that provisions a managed environmentProfile. Unlike host execution, omitting
+// workspaceId is valid (empty sandbox directory), and source workspaces do not
+// require their host worker to be currently online before sandbox provisioning.
+func (c *Coordinator) AuthorizePlanWorkspaceForEnvironment(p *plan.Plan, input json.RawMessage) error {
+	if err := p.VerifyDigest(); err != nil {
+		return err
+	}
+	var inputs map[string]any
+	_ = json.Unmarshal(input, &inputs)
+	if err := workers.CheckWorkspaceInput(inputs, "", false); err != nil {
+		return WorkspaceAuthorizationError{err.Error()}
+	}
+	if p.WorkspaceID == "" {
+		return nil
+	}
+	req, err := c.authorizeDispatchWorkspace(workers.ExecuteRequest{
+		WorkspaceID:     p.WorkspaceID,
+		WorkspaceDigest: p.WorkspaceDigest,
+		Inputs:          inputs,
+	}, false)
+	if err != nil {
+		return WorkspaceAuthorizationError{err.Error()}
+	}
+	if p.WorkspaceID != req.WorkspaceID {
+		p.WorkspaceID = req.WorkspaceID
+		_, err = p.ComputeDigest()
+	}
+	return err
 }
 
 // AuthorizePlanWorkspace pins the canonical identity into the immutable plan

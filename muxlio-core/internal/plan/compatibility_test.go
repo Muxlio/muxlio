@@ -4,9 +4,9 @@ import "testing"
 
 func TestCheckCompatibility(t *testing.T) {
 	if err := CheckCompatibility(CurrentIRVersion); err != nil {
-		t.Fatalf("current IR should be supported: %v", err)
+		t.Fatalf("IR %q should be supported: %v", CurrentIRVersion, err)
 	}
-	for _, version := range []string{"0.9", "1.1", "2.0", "next"} {
+	for _, version := range []string{"0.9", "1.1", "1.2", "2.0", "next"} {
 		if err := CheckCompatibility(version); err == nil {
 			t.Errorf("IR %q should be rejected", version)
 		}

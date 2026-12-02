@@ -79,8 +79,18 @@ func main() {
 		adapter.Fail("agent-kiro: %v", err)
 	}
 
+	var sessionRunnerVersion string
 	args, err := adapter.AuthorizeRunner(req, kiroCLI, func(p *contract.AuthorizationPolicy, version string) ([]string, error) {
-		return invocationArgs(p, version, model, req.WorkDir, prompt)
+		sessionRunnerVersion = version
+		resumeID, err := adapter.NativeResumeID(req, version)
+		if err != nil {
+			return nil, err
+		}
+		args, err := invocationArgs(p, version, model, req.WorkDir, prompt)
+		if err != nil {
+			return nil, err
+		}
+		return sessionInvocationArgs(args, resumeID), nil
 	})
 	if err != nil {
 		adapter.Fail("agent-kiro: %v", err)
@@ -124,6 +134,7 @@ func main() {
 	var runErr string
 	var quota *contract.Availability
 	var completed bool
+	nativeID := ""
 	var usage *adapter.TokenCounters
 	var estimate kiroOutputEstimator
 	recorder := accounting.NewRecorder()
@@ -152,6 +163,20 @@ func main() {
 		}
 		var evType string
 		_ = json.Unmarshal(typeRaw, &evType)
+		switch evType {
+		case "runStarted", "sessionUpdate", "runFinished":
+			var payload struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(ev["data"], &payload)
+			if err := adapter.ObserveNativeSessionID(req, &nativeID, payload.SessionID); err != nil {
+				_ = cmd.Process.Kill()
+				runErr = appendFailure(runErr, err.Error())
+			}
+		}
+		if runErr != "" {
+			break
+		}
 		estimate.observe(evType, ev["data"])
 		// ACP reports turn metadata on sessionUpdate before runFinished. The
 		// final event may carry no usage; do not discard already reported counts.
@@ -200,10 +225,11 @@ func main() {
 			}
 		case "runFinished":
 			var payload struct {
-				Status    string `json:"status"`
-				FinalText string `json:"finalText"`
-				ExitCode  *int   `json:"exitCode"`
-				Error     string `json:"error"`
+				StopReason string `json:"stopReason"`
+				Status     string `json:"status"`
+				FinalText  string `json:"finalText"`
+				ExitCode   *int   `json:"exitCode"`
+				Error      string `json:"error"`
 			}
 			dataRaw := ev["data"]
 			if len(dataRaw) == 0 || strings.TrimSpace(string(dataRaw)) == "null" || json.Unmarshal(dataRaw, &payload) != nil {
@@ -213,6 +239,9 @@ func main() {
 			completed = true
 			if payload.Status != "" && payload.Status != "success" {
 				runErr = appendFailure(runErr, fmt.Sprintf("kiro run finished with status %s", payload.Status))
+			}
+			if req.Session != nil && (payload.Status != "success" || payload.StopReason != "end_turn") {
+				runErr = appendFailure(runErr, "kiro did not confirm a completed session turn")
 			}
 			if textChunks.Len() == 0 && payload.FinalText != "" {
 				adapter.CaptureAgentText(&textChunks, payload.FinalText)
@@ -289,6 +318,11 @@ func main() {
 		adapter.FailWithAccounting(finalAccounting, "agent-kiro: %s", withStderr(runErr, stderr.String()))
 	}
 
+	handle, err := adapter.NativeSessionResult(req, sessionRunnerVersion, nativeID)
+	if err != nil {
+		adapter.FailWithAccounting(finalAccounting, "agent-kiro: %v", err)
+	}
+
 	// Collect declared outputs. Scalar ports (no file path) are returned as
 	// parsed JSON values; file-artifact ports as {mime, path, data} maps.
 	outputs, missing, outputErrors := adapter.CollectOutputs(req)
@@ -308,7 +342,7 @@ func main() {
 		)
 	}
 
-	_ = adapter.WriteResponse(adapter.Response{Outputs: outputs, OutputErrors: outputErrors, Error: errMsg, Accounting: finalAccounting})
+	_ = adapter.WriteResponse(adapter.Response{Outputs: outputs, OutputErrors: outputErrors, Error: errMsg, Accounting: finalAccounting, Session: handle, TurnCompleted: handle != nil})
 }
 
 // kiroSessionUpdateBody returns the ACP session/update payload carried in a

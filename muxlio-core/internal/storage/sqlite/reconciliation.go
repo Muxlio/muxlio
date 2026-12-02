@@ -3,6 +3,8 @@ package sqlite
 import (
 	"encoding/json"
 	"fmt"
+	"time"
+
 	"github.com/muxlio/muxlio-core/internal/state"
 )
 
@@ -50,6 +52,12 @@ func (s *Store) ResolveExecutionAttempt(runID, attemptID string, r state.Attempt
 		if _, err = tx.Exec(`DELETE FROM `+table+` WHERE activation_id=?`, activation); err != nil {
 			return err
 		}
+	}
+	if err = reconcileSessionBindingTx(tx, runID, attemptID, r, time.Now().UTC()); err != nil {
+		return err
+	}
+	if err = reconcileProtectedEffectTx(tx, runID, attemptID, r, time.Now().UTC()); err != nil {
+		return err
 	}
 	if err = appendEvent(tx, runID, "execution.resolved", activation, map[string]any{"attemptId": attemptID, "outcome": r.Outcome, "reason": r.Reason}); err != nil {
 		return err

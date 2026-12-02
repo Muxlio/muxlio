@@ -18,7 +18,6 @@
 package api
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -100,10 +99,16 @@ func setArtifactHeaders(w http.ResponseWriter, ref artifacts.Ref, head []byte) {
 }
 
 func newRouter(store state.Store, runner Runner, artifactDriver artifacts.Driver, workerProtocol ...http.Handler) http.Handler {
+	return newRouterWithQuota(store, runner, artifactDriver, state.AssignmentArtifactQuota{}, workerProtocol...)
+}
+
+func newRouterWithQuota(store state.Store, runner Runner, artifactDriver artifacts.Driver, quota state.AssignmentArtifactQuota, workerProtocol ...http.Handler) http.Handler {
 	mux := http.NewServeMux()
-	registerSchedules(mux, store)
+	registerSchedules(mux, store, runner)
 	registerSubscriptions(mux, store)
 	registerTriggers(mux, store, runner)
+	registerCorrelations(mux, store)
+	registerDeployments(mux, store, runner)
 	registerOperations(mux, store, artifactDriver)
 	registerAnalytics(mux, store)
 	registerAvailability(mux, store)
@@ -111,157 +116,16 @@ func newRouter(store state.Store, runner Runner, artifactDriver artifacts.Driver
 		handleWorkspaceCatalog(w, r, runner)
 	})
 	if artifactDriver != nil {
-		planner := artifacts.PlannerFromDriver(artifactDriver)
-		mux.HandleFunc("/v1/artifacts/", func(w http.ResponseWriter, r *http.Request) {
-			remainder := strings.TrimPrefix(r.URL.Path, "/v1/artifacts/")
-			if remainder == "" || strings.Count(remainder, "/") > 1 {
-				writeError(w, http.StatusBadRequest, CodeInvalidArtifactDigest, "invalid artifact digest")
-				return
-			}
-			parts := strings.SplitN(remainder, "/", 2)
-			digest := parts[0]
-			sub := ""
-			if len(parts) > 1 {
-				sub = parts[1]
-			}
-			if sub == "transfer" {
-				if r.Method != http.MethodGet {
-					w.Header().Set("Allow", http.MethodGet)
-					writeError(w, http.StatusMethodNotAllowed, CodeMethodNotAllowed, "use GET")
-					return
-				}
-				method := r.URL.Query().Get("method")
-				if method == "" {
-					method = http.MethodGet
-				}
-				var size int64
-				if raw := r.URL.Query().Get("size"); raw != "" {
-					var err error
-					size, err = strconv.ParseInt(raw, 10, 64)
-					if err != nil || size < 0 {
-						writeError(w, http.StatusBadRequest, CodeBadRequest, "size must be a non-negative integer")
-						return
-					}
-				}
-				plan, err := planner.Plan(r.Context(), digest, method, size, nil)
-				if err != nil {
-					status := http.StatusBadRequest
-					if errors.Is(err, artifacts.ErrInvalidDigest) {
-						status = http.StatusBadRequest
-					}
-					writeError(w, status, CodeArtifactDownloadFailed, err.Error())
-					return
-				}
-				writeJSON(w, http.StatusOK, plan)
-				return
-			}
-			if sub != "" {
-				writeError(w, http.StatusNotFound, CodeNotFound, "unknown artifact endpoint")
-				return
-			}
-			switch r.Method {
-			case http.MethodPut:
-				expected := r.Header.Get("X-Artifact-SHA256")
-				if expected != "" && expected != digest {
-					writeError(w, http.StatusUnprocessableEntity, CodeDigestMismatch, "header digest does not match URL digest")
-					return
-				}
-				r.Body = http.MaxBytesReader(w, r.Body, artifacts.MaxTransferBytes)
-				ref, err := artifactDriver.PutStream(r.Context(), r.Body, r.Header.Get("Content-Type"), digest)
-				if err != nil {
-					status := http.StatusBadRequest
-					if errors.Is(err, artifacts.ErrIntegrity) || errors.Is(err, artifacts.ErrInvalidDigest) {
-						status = http.StatusUnprocessableEntity
-					}
-					writeError(w, status, CodeArtifactUploadFailed, err.Error())
-					return
-				}
-				writeJSON(w, http.StatusCreated, ref)
-			case http.MethodGet:
-				stream, ref, err := artifactDriver.GetStream(r.Context(), digest)
-				if err != nil {
-					status := http.StatusInternalServerError
-					if errors.Is(err, artifacts.ErrNotFound) {
-						status = http.StatusNotFound
-					} else if errors.Is(err, artifacts.ErrExpired) {
-						writeError(w, http.StatusGone, CodeArtifactExpired, err.Error())
-						return
-					} else if errors.Is(err, artifacts.ErrInvalidDigest) {
-						status = http.StatusBadRequest
-					}
-					writeError(w, status, CodeArtifactDownloadFailed, err.Error())
-					return
-				}
-				defer stream.Close()
-				if ref.Size > artifacts.MaxTransferBytes {
-					writeError(w, http.StatusRequestEntityTooLarge, CodeArtifactDownloadFailed, "artifact exceeds transfer limit")
-					return
-				}
-				head, err := readArtifactHead(stream)
-				if err != nil {
-					writeError(w, http.StatusInternalServerError, CodeArtifactDownloadFailed, "artifact unavailable")
-					return
-				}
-				body := io.MultiReader(bytes.NewReader(head), stream)
-				setArtifactHeaders(w, ref, head)
-				var offset int64
-				if value := r.Header.Get("Range"); value != "" {
-					var err error
-					if strings.HasPrefix(value, "bytes=") && strings.HasSuffix(value, "-") {
-						offset, err = strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(value, "bytes="), "-"), 10, 64)
-					} else {
-						err = fmt.Errorf("unsupported range")
-					}
-					if err != nil || offset < 0 || offset >= ref.Size {
-						w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", ref.Size))
-						w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
-						return
-					}
-					if _, err := io.CopyN(io.Discard, body, offset); err != nil {
-						writeError(w, http.StatusInternalServerError, CodeArtifactDownloadFailed, "artifact range unavailable")
-						return
-					}
-					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, ref.Size-1, ref.Size))
-				}
-				w.Header().Set("Accept-Ranges", "bytes")
-				w.Header().Set("Content-Length", strconv.FormatInt(ref.Size-offset, 10))
-				if r.Header.Get("Range") != "" {
-					w.WriteHeader(http.StatusPartialContent)
-				}
-				_, _ = io.CopyN(w, body, ref.Size-offset)
-			case http.MethodHead:
-				stream, ref, err := artifactDriver.GetStream(r.Context(), digest)
-				if err != nil {
-					status := http.StatusInternalServerError
-					if errors.Is(err, artifacts.ErrNotFound) {
-						status = http.StatusNotFound
-					} else if errors.Is(err, artifacts.ErrExpired) {
-						writeError(w, http.StatusGone, CodeArtifactExpired, err.Error())
-						return
-					} else if errors.Is(err, artifacts.ErrInvalidDigest) {
-						status = http.StatusBadRequest
-					}
-					writeError(w, status, CodeArtifactDownloadFailed, err.Error())
-					return
-				}
-				head, err := readArtifactHead(stream)
-				_ = stream.Close()
-				if err != nil {
-					writeError(w, http.StatusInternalServerError, CodeArtifactDownloadFailed, "artifact unavailable")
-					return
-				}
-				w.Header().Set("Content-Length", strconv.FormatInt(ref.Size, 10))
-				setArtifactHeaders(w, ref, head)
-				w.WriteHeader(http.StatusOK)
-			default:
-				w.Header().Set("Allow", "GET, HEAD, PUT")
-				writeError(w, http.StatusMethodNotAllowed, CodeMethodNotAllowed, "use GET, HEAD, or PUT")
-			}
-		})
+		registerArtifactRoutes(mux, store, artifactDriver, quota)
 	}
+	var workerHandler http.Handler
 	if len(workerProtocol) > 0 && workerProtocol[0] != nil {
-		mux.Handle("/v1/workers/", workerProtocol[0])
+		workerHandler = workerProtocol[0]
 	}
+	registerWorkerEnrollmentRoutes(mux, store, workerHandler)
+	registerPrincipalAuthorityRoutes(mux, store)
+	registerEnvironmentRoutes(mux, store, runner)
+	registerProtectedProfileRoutes(mux, store, runner)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
@@ -437,6 +301,18 @@ func newRouter(store state.Store, runner Runner, artifactDriver artifacts.Driver
 		}
 		if len(parts) == 2 && parts[1] == "compare" && r.Method == http.MethodGet {
 			handleCompareRuns(w, r, store, runID)
+			return
+		}
+		if len(parts) == 2 && parts[1] == "sessions" {
+			handleGetRunSessions(w, r, store, runID)
+			return
+		}
+		if len(parts) == 2 && parts[1] == "protected-effects" {
+			handleGetRunProtectedEffects(w, r, store, runID)
+			return
+		}
+		if len(parts) == 3 && parts[1] == "sessions" && parts[2] == "reset" {
+			handleResetRunSession(w, r, store, runID)
 			return
 		}
 		if len(parts) == 3 && parts[1] == "sessions" {
@@ -684,7 +560,7 @@ func newRouter(store state.Store, runner Runner, artifactDriver artifacts.Driver
 		writeJSON(w, http.StatusOK, map[string]any{"workers": assignments, "registeredWorkers": registered, "heartbeatWindowSeconds": WorkerHeartbeatWindow.Seconds(), "serverTime": time.Now().UTC()})
 	})
 
-	return mux
+	return storeBoundRouter{Handler: mux, store: store}
 }
 
 type workerRegistry interface {
@@ -729,11 +605,13 @@ func handleGetAttempts(w http.ResponseWriter, r *http.Request, store state.Store
 
 func handleCreateRun(w http.ResponseWriter, r *http.Request, runner Runner, store state.Store) {
 	var request struct {
-		OriginLabel string          `json:"originLabel,omitempty"`
-		WorkspaceID string          `json:"workspaceId,omitempty"`
-		Plan        *plan.Plan      `json:"plan"`
-		PlanDigest  string          `json:"planDigest,omitempty"`
-		Input       json.RawMessage `json:"input"`
+		OriginLabel        string          `json:"originLabel,omitempty"`
+		WorkspaceID        string          `json:"workspaceId,omitempty"`
+		EnvironmentProfile string          `json:"environmentProfile,omitempty"`
+		Plan               *plan.Plan      `json:"plan"`
+		PlanDigest         string          `json:"planDigest,omitempty"`
+		WorkflowID         string          `json:"workflowId,omitempty"`
+		Input              json.RawMessage `json:"input"`
 	}
 	decoder := json.NewDecoder(r.Body)
 	if err := decoder.Decode(&request); err != nil {
@@ -745,32 +623,12 @@ func handleCreateRun(w http.ResponseWriter, r *http.Request, runner Runner, stor
 		writeError(w, http.StatusBadRequest, CodeInvalidJSON, "request body must contain one JSON object")
 		return
 	}
-	if (request.Plan == nil) == (request.PlanDigest == "") {
-		writeError(w, http.StatusBadRequest, CodeInvalidJSON, "select exactly one of plan or planDigest")
+	hasInlinePlan := request.Plan != nil
+	resolvedPlan, registered, resolvedDigest, ok := resolveSubmittedPlanSelector(w, store, request.Plan, request.PlanDigest, request.WorkflowID)
+	if !ok {
 		return
 	}
-	var registered []byte
-	if request.PlanDigest != "" {
-		var err error
-		registered, err = store.GetWorkflowVersion(request.PlanDigest)
-		if err != nil {
-			if errors.Is(err, state.ErrWorkflowVersionRetired) {
-				writeError(w, http.StatusGone, CodeWorkflowVersionRetired, err.Error())
-			} else {
-				writeError(w, http.StatusNotFound, CodeNotFound, err.Error())
-			}
-			return
-		}
-		request.Plan = &plan.Plan{}
-		if err := json.Unmarshal(registered, request.Plan); err != nil {
-			writeError(w, http.StatusInternalServerError, CodeStoreError, err.Error())
-			return
-		}
-		if err := request.Plan.VerifyDigest(); err != nil || request.Plan.Digest != request.PlanDigest {
-			writeError(w, http.StatusInternalServerError, CodeStoreError, "registered workflow digest mismatch")
-			return
-		}
-	}
+	request.Plan = resolvedPlan
 	// Match preflight and MCP submission defaults on every submission path.
 	if len(request.Input) == 0 {
 		request.Input = json.RawMessage(`{}`)
@@ -782,6 +640,38 @@ func handleCreateRun(w http.ResponseWriter, r *http.Request, runner Runner, stor
 	if err := plan.ValidateInput(request.Plan, request.Input); err != nil {
 		writeError(w, http.StatusBadRequest, string(plan.InputValidationFailed), err.Error())
 		return
+	}
+	submissionMeta, ok := authorizeSubmissionRequest(
+		w, CallerFromRequest(r), runner, request.Plan, hasInlinePlan,
+		resolvedDigest, request.WorkflowID, request.WorkspaceID, request.EnvironmentProfile, request.OriginLabel,
+	)
+	if !ok {
+		return
+	}
+	if submissionMeta.EnvironmentProfile != "" {
+		if coord := coordinatorFromRunner(runner); coord != nil {
+			prof, exists := coord.EnvironmentProfiles[submissionMeta.EnvironmentProfile]
+			if !exists {
+				writeError(w, http.StatusBadRequest, CodeBadRequest, fmt.Sprintf("environment profile %q is not configured", submissionMeta.EnvironmentProfile))
+				return
+			}
+			if vErr := prof.Validate(submissionMeta.EnvironmentProfile); vErr != nil {
+				writeError(w, http.StatusBadRequest, CodeBadRequest, vErr.Error())
+				return
+			}
+			effectiveWS := request.WorkspaceID
+			if effectiveWS == "" {
+				effectiveWS = request.Plan.WorkspaceID
+			}
+			if effectiveWS == "" && !prof.PermitsSourceMode("empty") {
+				writeError(w, http.StatusBadRequest, CodeBadRequest, fmt.Sprintf("environment profile %q requires an authorized workspaceId", submissionMeta.EnvironmentProfile))
+				return
+			}
+			if effectiveWS != "" && !prof.PermitsSourceMode("snapshot") && !prof.PermitsSourceMode("clone") {
+				writeError(w, http.StatusBadRequest, CodeBadRequest, fmt.Sprintf("environment profile %q only permits empty sandbox workspaces", submissionMeta.EnvironmentProfile))
+				return
+			}
+		}
 	}
 	if runner == nil {
 		writeError(w, http.StatusInternalServerError, CodeRunnerUnavailable, "run execution is unavailable")
@@ -801,7 +691,7 @@ func handleCreateRun(w http.ResponseWriter, r *http.Request, runner Runner, stor
 	submitted, supportsSubmission := runner.(submittedRunner)
 	switch {
 	case supportsSubmission:
-		runID, duplicate, err = submitted.CreateSubmittedRun(request.Plan, registered, request.Input, request.WorkspaceID, idempotencyKey, state.SubmissionMetadata{OriginLabel: request.OriginLabel, CallerID: CallerFromRequest(r).ID})
+		runID, duplicate, err = submitted.CreateSubmittedRun(request.Plan, registered, request.Input, request.WorkspaceID, idempotencyKey, submissionMeta)
 	case registered != nil:
 		rr, ok := runner.(registeredRunner)
 		if !ok {

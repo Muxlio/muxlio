@@ -54,3 +54,40 @@ test('async compilation rejects traced values embedded in params', async () => {
     /traced values belong in inputs/,
   );
 });
+
+test('async compilation records sessionAffinity and rejects unordered shared affinity', async () => {
+  const { plan } = await defineAsyncWorkflow({
+    name: 'async-session-affinity',
+    run: async ctx => {
+      const first = await ctx.execute('first', {
+        executor: 'agent/any',
+        sessionAffinity: 'worker-a',
+        sessionPolicy: 'reuse',
+        outputs: { out: { mime: 'application/json' } },
+      });
+      await ctx.execute('second', {
+        executor: 'agent/any',
+        sessionAffinity: 'worker-a',
+        inputs: { prev: first.outputs.out },
+        outputs: { out: { mime: 'application/json' } },
+      });
+      return {};
+    },
+  });
+  assert.equal(plan.irVersion, '1.0');
+  assert.equal(plan.subgraphs.root.nodes[0].sessionAffinity, 'worker-a');
+  assert.equal(plan.subgraphs.root.nodes[0].sessionPolicy, 'reuse');
+
+  await assert.rejects(
+    () => defineAsyncWorkflow({
+      name: 'async-unordered-session',
+      run: async ctx => {
+        await ctx.execute('a', { executor: 'agent/any', sessionAffinity: 'shared' });
+        await ctx.execute('b', { executor: 'agent/any', sessionAffinity: 'shared' });
+        return {};
+      },
+    }),
+    /ambiguous execution order/,
+  );
+});
+

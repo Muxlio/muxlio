@@ -21,18 +21,22 @@ type ExecuteRequest struct {
 	WorkspaceID       string                     `json:"workspaceId,omitempty"`
 	WorkspaceWorkerID string                     `json:"workspaceWorkerId,omitempty"`
 	// TraceContext contains W3C trace identity only; no baggage or content.
-	TraceContext         map[string]string             `json:"traceContext,omitempty"`
-	QueuedAt             *time.Time                    `json:"queuedAt,omitempty"`
-	Environment          *contract.EnvironmentManifest `json:"environment,omitempty"`
-	SessionInputs        []contract.SessionInput       `json:"sessionInputs,omitempty"`
-	Action               string                        `json:"action,omitempty"`
-	OperationAttemptID   string                        `json:"operationAttemptId,omitempty"`
-	IdempotencyKey       string                        `json:"idempotencyKey,omitempty"`
-	ContractVersion      string                        `json:"contractVersion,omitempty"`
-	RequiredCapabilities map[string]string             `json:"requiredCapabilities,omitempty"`
-	Session              *contract.SessionRequest      `json:"session,omitempty"`
-	SessionID            string                        `json:"sessionId,omitempty"`
-	RemoteTask           *contract.RemoteTaskReference `json:"remoteTask,omitempty"`
+	TraceContext             map[string]string             `json:"traceContext,omitempty"`
+	QueuedAt                 *time.Time                    `json:"queuedAt,omitempty"`
+	Environment              *contract.EnvironmentManifest `json:"environment,omitempty"`
+	SessionInputs            []contract.SessionInput       `json:"sessionInputs,omitempty"`
+	Action                   string                        `json:"action,omitempty"`
+	OperationAttemptID       string                        `json:"operationAttemptId,omitempty"`
+	IdempotencyKey           string                        `json:"idempotencyKey,omitempty"`
+	ContractVersion          string                        `json:"contractVersion,omitempty"`
+	RequiredCapabilities     map[string]string             `json:"requiredCapabilities,omitempty"`
+	Session                  *contract.SessionRequest      `json:"session,omitempty"`
+	SessionLogicalKey        string                        `json:"sessionLogicalKey,omitempty"`
+	AuthorizedArtifactInputs []string                      `json:"authorizedArtifactInputs,omitempty"`
+	SessionID                string                        `json:"sessionId,omitempty"`
+	RemoteTask               *contract.RemoteTaskReference `json:"remoteTask,omitempty"`
+	// ArtifactInputCeiling narrows pinned artifact authority before dispatch.
+	ArtifactInputCeiling *[]string `json:"-"`
 	// LifetimeContext is the hosting coordinator lifetime. Its cancellation
 	// suspends durable dispatch for recovery instead of revoking workflow intent.
 	LifetimeContext context.Context `json:"-"`
@@ -55,6 +59,7 @@ type ExecuteRequest struct {
 	// resourcesAdmitted is set only after receiving a coordinator assignment.
 	// Direct script calls cannot enforce durable, cross-worker reservations.
 	resourcesAdmitted bool
+	sessionAssignment *remoteAssignment
 	// attemptScratch is owned by one invocation and shared with artifact transfer.
 	attemptScratch  string
 	redactions      map[string]string
@@ -75,6 +80,15 @@ type ExecuteRequest struct {
 	Outputs    map[string]OutputDecl `json:"outputs,omitempty"`
 	ScopePath  []string              `json:"scopePath,omitempty"`
 	NodeID     string                `json:"nodeId,omitempty"`
+	// ProtectedProfileBound marks an ExecuteRequest whose executor/secretRefs
+	// were already bound by an operator-authorized F12 ProtectedProfile.
+	ProtectedProfileBound     bool       `json:"-"`
+	ProtectedProfileName      string     `json:"protectedProfile,omitempty"`
+	ProtectedProfileRevision  string     `json:"protectedProfileRevision,omitempty"`
+	ProtectedExecutablePath   string     `json:"protectedExecutablePath,omitempty"`
+	ProtectedExecutableSHA256 string     `json:"protectedExecutableSha256,omitempty"`
+	AuthorizationRevision     string     `json:"authorizationRevision,omitempty"`
+	ApprovalExpiresAt         *time.Time `json:"approvalExpiresAt,omitempty"`
 	// LogSink receives incremental output while the attempt is running.
 	LogSink        LogSink        `json:"-"`
 	AccountingSink AccountingSink `json:"-"`
@@ -177,22 +191,67 @@ type Executor interface {
 // node ID or executor name. It supports per-node fixtures and can simulate
 // failures for testing retry logic.
 type FakeExecutor struct {
-	mu      sync.Mutex
-	byNode  map[string]ExecuteResult
-	byExec  map[string]ExecuteResult
-	calls   []ExecuteRequest
-	failOn  map[string]error
-	callCnt map[string]int
+	mu               sync.Mutex
+	byNode           map[string]ExecuteResult
+	byExec           map[string]ExecuteResult
+	calls            []ExecuteRequest
+	failOn           map[string]error
+	callCnt          map[string]int
+	sessionsEnabled  bool
+	sessionSeq       int
+	sessionExecutors map[string]bool
+	customHandler    func(ExecuteRequest) (ExecuteResult, error)
 }
 
 // NewFake creates a fake executor.
 func NewFake() *FakeExecutor {
 	return &FakeExecutor{
-		byNode:  make(map[string]ExecuteResult),
-		byExec:  make(map[string]ExecuteResult),
-		failOn:  make(map[string]error),
-		callCnt: make(map[string]int),
+		byNode:           make(map[string]ExecuteResult),
+		byExec:           make(map[string]ExecuteResult),
+		failOn:           make(map[string]error),
+		callCnt:          make(map[string]int),
+		sessionExecutors: make(map[string]bool),
 	}
+}
+
+// WithSessionSupport enables session v2 simulation on FakeExecutor for the
+// specified executors (or all executors when none are named).
+func (f *FakeExecutor) WithSessionSupport(executors ...string) *FakeExecutor {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(executors) == 0 {
+		f.sessionsEnabled = true
+	} else {
+		for _, name := range executors {
+			f.sessionExecutors[name] = true
+		}
+	}
+	return f
+}
+
+// WithHandler sets an optional per-call handler for fine-grained test scenarios.
+func (f *FakeExecutor) WithHandler(fn func(ExecuteRequest) (ExecuteResult, error)) *FakeExecutor {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.customHandler = fn
+	return f
+}
+
+// SupportsSessionV2 reports whether FakeExecutor simulates persistent sessions for executor.
+func (f *FakeExecutor) SupportsSessionV2(executor string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sessionsEnabled || f.sessionExecutors[executor] || f.sessionExecutors["*"] {
+		return true
+	}
+	if IsAnyAgent(executor) {
+		for name := range f.sessionExecutors {
+			if IsAgent(name) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ByNode registers a canned result for a specific node ID.
@@ -251,23 +310,53 @@ func (f *FakeExecutor) Execute(req ExecuteRequest) (ExecuteResult, error) {
 		return f.measured(started, ExecuteResult{}), err
 	}
 
+	if f.customHandler != nil {
+		res, err := f.customHandler(req)
+		if err == nil && res.Error != "" && res.WorkerStartedAt == nil {
+			return res, nil
+		}
+		return f.measured(started, res), err
+	}
+
 	// Look up by node ID first, then by executor.
-	if result, ok := f.byNode[req.NodeID]; ok {
-		return f.measured(started, result), nil
+	var result ExecuteResult
+	found := false
+	if r, ok := f.byNode[req.NodeID]; ok {
+		result, found = r, true
+	} else if r, ok := f.byExec[req.Executor]; ok {
+		result, found = r, true
 	}
-	if result, ok := f.byExec[req.Executor]; ok {
-		return f.measured(started, result), nil
+	if !found {
+		outputs := make(map[string]any)
+		for port, decl := range req.Outputs {
+			outputs[port] = map[string]any{
+				"digest": "sha256:fake",
+				"mime":   decl.Mime,
+				"path":   decl.Path,
+			}
+		}
+		result = ExecuteResult{Outputs: outputs}
 	}
-	// Default: produce empty outputs for each declared port.
-	outputs := make(map[string]any)
-	for port, decl := range req.Outputs {
-		outputs[port] = map[string]any{
-			"digest": "sha256:fake",
-			"mime":   decl.Mime,
-			"path":   decl.Path,
+	if req.Session != nil && (f.sessionsEnabled || f.sessionExecutors[req.Executor]) && result.Session == nil && (result.Error == "" || result.TurnCompleted) {
+		if req.Session.Mode == "resume" && req.Session.Handle != nil {
+			cloned := *req.Session.Handle
+			result.Session = &cloned
+			result.TurnCompleted = true
+		} else if req.Session.Mode == "create" {
+			f.sessionSeq++
+			result.Session = &contract.SessionHandle{
+				ID:               fmt.Sprintf("fake-session-%d", f.sessionSeq),
+				Executor:         req.Executor,
+				RunnerVersion:    "fake-1.0",
+				OwnerWorker:      "fake-worker",
+				OwnerEnvironment: "fake-env",
+				ExpiresAt:        time.Now().UTC().Add(24 * time.Hour),
+				Recoverable:      true,
+			}
+			result.TurnCompleted = true
 		}
 	}
-	return f.measured(started, ExecuteResult{Outputs: outputs}), nil
+	return f.measured(started, result), nil
 }
 
 func (f *FakeExecutor) measured(started time.Time, result ExecuteResult) ExecuteResult {

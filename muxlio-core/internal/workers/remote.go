@@ -4,13 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/muxlio/muxlio-core/internal/diagnostic"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/muxlio/muxlio-adapters/contract"
 	"github.com/muxlio/muxlio-core/internal/artifacts"
+	"github.com/muxlio/muxlio-core/internal/diagnostic"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/telemetry"
 )
@@ -81,6 +84,7 @@ type remoteError struct {
 	Retryable  bool                   `json:"retryable,omitempty"`
 }
 type remoteCompletion struct {
+	EvidenceOnly        bool                             `json:"evidenceOnly,omitempty"`
 	RemoteAccounting    *contract.RemoteAccountingUpdate `json:"remoteAccounting,omitempty"`
 	OutputErrors        map[string]string                `json:"outputErrors,omitempty"`
 	AcknowledgedInputs  []string                         `json:"acknowledgedInputs,omitempty"`
@@ -96,6 +100,9 @@ type remoteCompletion struct {
 	Logs                string                           `json:"logs,omitempty"`
 	Accounting          *contract.Accounting             `json:"accounting,omitempty"`
 	Session             *contract.SessionHandle          `json:"session,omitempty"`
+	SessionUnavailable  bool                             `json:"sessionUnavailable,omitempty"`
+	TurnCompleted       bool                             `json:"turnCompleted,omitempty"`
+	FirstOutputAt       *time.Time                       `json:"firstOutputAt,omitempty"`
 	SessionID           string                           `json:"sessionId,omitempty"`
 	Reconciliation      *contract.Reconciliation         `json:"reconciliation,omitempty"`
 	RemoteTask          *contract.RemoteTaskReference    `json:"remoteTask,omitempty"`
@@ -106,18 +113,20 @@ type remoteCompletion struct {
 
 // RemoteWorkerConfig describes an outbound worker connection.
 type RemoteWorkerConfig struct {
-	CoordinatorURL    string
-	WorkerID          string
-	Token             string
-	Capacity          int
-	Capabilities      []RemoteCapability
-	Labels            map[string]string
-	PollInterval      time.Duration
-	HeartbeatInterval time.Duration
-	HTTPClient        *http.Client
-	WorkBase          string
-	Workspaces        WorkspaceRegistry
-	Workspace         string
+	CoordinatorURL      string
+	WorkerID            string
+	Token               string
+	BootstrapToken      string
+	CredentialStateFile string
+	Capacity            int
+	Capabilities        []RemoteCapability
+	Labels              map[string]string
+	PollInterval        time.Duration
+	HeartbeatInterval   time.Duration
+	HTTPClient          *http.Client
+	WorkBase            string
+	Workspaces          WorkspaceRegistry
+	Workspace           string
 	// CapacityLimit optionally supplies a live admission limit (zero drains).
 	// It is read by the supervisor, never by executor goroutines.
 	CapacityLimit func() int
@@ -129,6 +138,30 @@ type RemoteWorkerConfig struct {
 	// executors must support concurrent Execute calls; attempt-aware executors
 	// can implement NewAttempt instead.
 	ExecutorFactory func() Executor
+}
+
+type persistedWorkerCredentialState struct {
+	WorkerID       string `json:"workerId"`
+	CoordinatorURL string `json:"coordinatorUrl"`
+	WorkerToken    string `json:"workerToken,omitempty"`
+	ExpiresAt      string `json:"expiresAt,omitempty"`
+	RecoveryNonce  string `json:"recoveryNonce,omitempty"`
+	BootstrapHash  string `json:"bootstrapHash,omitempty"`
+}
+
+func loadPersistedWorkerCredential(path, workerID, coordinatorURL string) persistedWorkerCredentialState {
+	if path == "" {
+		return persistedWorkerCredentialState{}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return persistedWorkerCredentialState{}
+	}
+	var st persistedWorkerCredentialState
+	if json.Unmarshal(raw, &st) != nil || st.WorkerID != workerID || st.CoordinatorURL != coordinatorURL {
+		return persistedWorkerCredentialState{}
+	}
+	return st
 }
 
 // RunRemoteWorker registers and polls until cancellation or drain. With a
@@ -150,7 +183,8 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		children.Wait()
 	}()
 	base, err := url.Parse(strings.TrimRight(cfg.CoordinatorURL, "/"))
-	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" {
+	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" ||
+		base.User != nil || base.RawQuery != "" || base.ForceQuery || base.Fragment != "" {
 		return fmt.Errorf("invalid coordinator URL")
 	}
 	if cfg.Capacity < 1 {
@@ -166,7 +200,23 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 	if client == nil {
 		client = &http.Client{Timeout: 35 * time.Second}
 	}
-	callWithTimeout := func(method, path string, body any, target any, requestTimeout time.Duration) (int, error) {
+	coordinatorClient := *client
+	// Worker credentials are valid only at the configured coordinator URL.
+	coordinatorClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	var liveToken atomic.Value
+	liveToken.Store(cfg.Token)
+	currentToken := func() string {
+		if v, ok := liveToken.Load().(string); ok {
+			return v
+		}
+		return ""
+	}
+	var credExpiresMu sync.Mutex
+	var credExpiresAt time.Time
+
+	callWithBearer := func(bearerTok, method, path string, body any, target any, requestTimeout time.Duration) (int, error) {
 		var reader io.Reader
 		if body != nil {
 			raw, e := json.Marshal(body)
@@ -187,15 +237,15 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		if cfg.Token != "" {
-			req.Header.Set("Authorization", "Bearer "+cfg.Token)
+		if bearerTok != "" {
+			req.Header.Set("Authorization", "Bearer "+bearerTok)
 		}
-		resp, e := client.Do(req)
+		resp, e := coordinatorClient.Do(req)
 		if e != nil {
 			return 0, e
 		}
 		defer resp.Body.Close()
-		if resp.StatusCode >= 400 {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			return resp.StatusCode, fmt.Errorf("coordinator returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
 		}
@@ -205,6 +255,66 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 			}
 		}
 		return resp.StatusCode, nil
+	}
+	callWithTimeout := func(method, path string, body any, target any, requestTimeout time.Duration) (int, error) {
+		return callWithBearer(currentToken(), method, path, body, target, requestTimeout)
+	}
+
+	// Load previously redeemed credential state across worker restarts, or redeem
+	// single-use bootstrap token with persisted recoveryNonce for safe lost-response retry.
+	coordinatorURL := base.String()
+	persisted := loadPersistedWorkerCredential(cfg.CredentialStateFile, cfg.WorkerID, coordinatorURL)
+	bootstrap := strings.TrimSpace(cfg.BootstrapToken)
+	if bootstrap != "" {
+		fingerprint := fmt.Sprintf("%x", sha256.Sum256([]byte("muxlio-worker-bootstrap-v1:"+bootstrap)))
+		if persisted.BootstrapHash != fingerprint {
+			persisted = persistedWorkerCredentialState{WorkerID: cfg.WorkerID, CoordinatorURL: coordinatorURL, BootstrapHash: fingerprint}
+		}
+	}
+	if currentToken() == "" && persisted.WorkerToken != "" {
+		if exp, parseErr := time.Parse(time.RFC3339Nano, persisted.ExpiresAt); parseErr == nil && time.Now().Before(exp) {
+			liveToken.Store(persisted.WorkerToken)
+			credExpiresAt = exp
+		}
+	}
+	if currentToken() == "" && bootstrap != "" {
+		nonce := persisted.RecoveryNonce
+		if nonce == "" {
+			nb := make([]byte, 16)
+			if _, nErr := rand.Read(nb); nErr != nil {
+				return nErr
+			}
+			nonce = fmt.Sprintf("%x", nb)
+			persisted.WorkerID = cfg.WorkerID
+			persisted.RecoveryNonce = nonce
+			if err := writeAtomicWorkerJSON(cfg.CredentialStateFile, persisted); err != nil {
+				return fmt.Errorf("persist bootstrap recovery nonce: %w", err)
+			}
+		}
+		var redeemed struct {
+			WorkerToken string `json:"workerToken"`
+			ExpiresAt   string `json:"expiresAt"`
+		}
+		if _, rErr := callWithBearer(bootstrap, http.MethodPost, "/v1/workers/enroll/redeem", map[string]any{
+			"workerId":      cfg.WorkerID,
+			"recoveryNonce": nonce,
+		}, &redeemed, 30*time.Second); rErr != nil {
+			return fmt.Errorf("redeem worker bootstrap token: %w", rErr)
+		}
+		liveToken.Store(redeemed.WorkerToken)
+		if exp, pErr := time.Parse(time.RFC3339Nano, redeemed.ExpiresAt); pErr == nil {
+			credExpiresAt = exp
+		}
+		persisted = persistedWorkerCredentialState{
+			WorkerID:       cfg.WorkerID,
+			CoordinatorURL: coordinatorURL,
+			WorkerToken:    redeemed.WorkerToken,
+			ExpiresAt:      redeemed.ExpiresAt,
+			BootstrapHash:  persisted.BootstrapHash,
+		}
+		if sErr := writeAtomicWorkerJSON(cfg.CredentialStateFile, persisted); sErr != nil {
+			return fmt.Errorf("persist worker credential: %w", sErr)
+		}
 	}
 	if len(cfg.Workspaces) == 0 && cfg.Workspace != "" {
 		cfg.Workspaces = WorkspaceRegistry{"default": {WorkerID: cfg.WorkerID, Path: cfg.Workspace}}
@@ -336,6 +446,10 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 	if registered.ProtocolVersion != "" && registered.ProtocolVersion != remoteProtocolVersion {
 		return fmt.Errorf("coordinator selected unsupported worker protocol %q", registered.ProtocolVersion)
 	}
+	if cfg.WorkBase != "" {
+		replayPendingRemoteCompletions(cfg.WorkBase, cfg.WorkerID, retryableCall)
+		replayLocalSessionReceipts(cfg.WorkBase, cfg.WorkerID, retryableCall)
+	}
 	// Registration remains cancellable. Once registered, signal cancellation
 	// initiates drain while requests and children retain a live grace context.
 	if cfg.ShutdownGracePeriod > 0 {
@@ -343,6 +457,59 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		graceCtx, graceStop := context.WithCancel(context.WithoutCancel(parent))
 		defer graceStop()
 		ctx = graceCtx
+	}
+
+	credExpiresMu.Lock()
+	hasRenewableCred := !credExpiresAt.IsZero()
+	credExpiresMu.Unlock()
+	if hasRenewableCred {
+		children.Add(1)
+		go func() {
+			defer children.Done()
+			for {
+				credExpiresMu.Lock()
+				exp := credExpiresAt
+				credExpiresMu.Unlock()
+				if exp.IsZero() {
+					return
+				}
+				rem := time.Until(exp)
+				wait := rem / 2
+				if rem > 2*time.Minute && rem-time.Minute < wait {
+					wait = rem - time.Minute
+				}
+				if wait < 200*time.Millisecond {
+					wait = 200 * time.Millisecond
+				}
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				var renewed struct {
+					WorkerToken string `json:"workerToken"`
+					ExpiresAt   string `json:"expiresAt"`
+				}
+				_, rErr := callWithTimeout(http.MethodPost, "/v1/workers/"+url.PathEscape(cfg.WorkerID)+"/credentials/renew", map[string]any{}, &renewed, 15*time.Second)
+				if rErr == nil && renewed.WorkerToken != "" {
+					liveToken.Store(renewed.WorkerToken)
+					if nextExp, pErr := time.Parse(time.RFC3339Nano, renewed.ExpiresAt); pErr == nil {
+						credExpiresMu.Lock()
+						credExpiresAt = nextExp
+						credExpiresMu.Unlock()
+					}
+					_ = writeAtomicWorkerJSON(cfg.CredentialStateFile, persistedWorkerCredentialState{
+						WorkerID:       cfg.WorkerID,
+						CoordinatorURL: coordinatorURL,
+						WorkerToken:    renewed.WorkerToken,
+						ExpiresAt:      renewed.ExpiresAt,
+						BootstrapHash:  persisted.BootstrapHash,
+					})
+				}
+			}
+		}()
 	}
 
 	type attempt struct {
@@ -440,6 +607,9 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		}
 		executeReq.RunID, executeReq.ActivationID, executeReq.AttemptID = assignment.RunID, assignment.ActivationID, assignment.AttemptID
 		executeReq.resourcesAdmitted = true
+		if executeReq.Session != nil && executeReq.SessionLogicalKey != "" {
+			executeReq.sessionAssignment = &assignment
+		}
 		executeReq, err = ApplyAuthorizedWorkspace(executeReq, cfg.WorkerID, cfg.Workspaces, cfg.Workspace)
 		if err != nil {
 			return reject(fmt.Errorf("workspace: %w", err))
@@ -496,8 +666,21 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 			return reject(fmt.Errorf("attempt executor is required"))
 		}
 		runExecutor := ArtifactTransferExecutor{
-			Inner:    inner,
-			Client:   artifacts.Client{BaseURL: base.String(), Token: cfg.Token, HTTP: client},
+			Inner: inner,
+			Client: artifacts.Client{
+				BaseURL:              base.String(),
+				Token:                currentToken(),
+				HTTP:                 client,
+				GrantedUploadContext: ctx,
+				Assignment: &artifacts.AssignmentAuth{
+					AssignmentID:     assignment.AssignmentID,
+					RunID:            assignment.RunID,
+					ActivationID:     assignment.ActivationID,
+					AttemptID:        assignment.AttemptID,
+					CoordinatorEpoch: assignment.CoordinatorEpoch,
+					Generation:       assignment.Generation,
+				},
+			},
 			WorkBase: cfg.WorkBase,
 			Snapshot: func(seq int, snapshot state.ArtifactSnapshot) error {
 				_, err := call(http.MethodPost, "/v1/workers/"+url.PathEscape(cfg.WorkerID)+"/assignments/log", map[string]any{
@@ -772,7 +955,7 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 				reconciliation.Reason = diagnostic.Redact(RedactSecrets(reconciliation.Reason, executeReq.Secrets))
 				result.Reconciliation = &reconciliation
 			}
-			completion := remoteCompletion{OutputErrors: result.OutputErrors, AcknowledgedInputs: result.AcknowledgedInputs, AssignmentID: assignment.AssignmentID, RunID: assignment.RunID, ActivationID: assignment.ActivationID, AttemptID: assignment.AttemptID, CoordinatorEpoch: assignment.CoordinatorEpoch, Generation: assignment.Generation, State: "succeeded", Outputs: result.Outputs, Logs: result.Logs, Accounting: result.Accounting, RemoteAccounting: result.RemoteAccounting, Session: result.Session, SessionID: result.SessionID, Reconciliation: result.Reconciliation, RemoteTask: result.RemoteTask, ExecutionDurationMS: result.ExecutionDurationMS, WorkerStartedAt: result.WorkerStartedAt, Availability: result.Availability}
+			completion := remoteCompletion{OutputErrors: result.OutputErrors, AcknowledgedInputs: result.AcknowledgedInputs, AssignmentID: assignment.AssignmentID, RunID: assignment.RunID, ActivationID: assignment.ActivationID, AttemptID: assignment.AttemptID, CoordinatorEpoch: assignment.CoordinatorEpoch, Generation: assignment.Generation, State: "succeeded", Outputs: result.Outputs, Logs: result.Logs, Accounting: result.Accounting, RemoteAccounting: result.RemoteAccounting, Session: result.Session, SessionUnavailable: result.SessionUnavailable, TurnCompleted: result.TurnCompleted, FirstOutputAt: result.FirstOutputAt, SessionID: result.SessionID, Reconciliation: result.Reconciliation, RemoteTask: result.RemoteTask, ExecutionDurationMS: result.ExecutionDurationMS, WorkerStartedAt: result.WorkerStartedAt, Availability: result.Availability}
 			if child.revoked {
 				completion.State = "cancelled"
 				completion.Outputs = nil
@@ -793,10 +976,18 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 				}
 			}
 
+			completion.Logs = "" // Logs use the independent worker log stream.
+			receiptFile := writePendingRemoteCompletion(cfg.WorkBase, completion)
 			children.Add(1)
 			go func() {
 				defer children.Done()
 				status, err := retryableCall(http.MethodPost, "/v1/workers/"+url.PathEscape(cfg.WorkerID)+"/assignments/complete", completion, nil)
+				if err == nil || status == http.StatusConflict {
+					removePendingRemoteCompletion(receiptFile)
+					if err == nil && cfg.WorkBase != "" {
+						removePendingRemoteCompletion(filepath.Join(cfg.WorkBase, "session-receipts", safePathPart(completion.AttemptID)+".json"))
+					}
+				}
 				select {
 				case receipts <- receipt{completion.AssignmentID, status, err}:
 				case <-ctx.Done():
@@ -811,6 +1002,78 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 				return r.err
 			}
 			pollReady = true
+		}
+	}
+}
+
+func writePendingRemoteCompletion(workBase string, completion remoteCompletion) string {
+	if workBase == "" || completion.AssignmentID == "" {
+		return ""
+	}
+	target := filepath.Join(workBase, "pending-completions", safePathPart(completion.AssignmentID)+".json")
+	if err := writeAtomicWorkerJSON(target, completion); err != nil {
+		return ""
+	}
+	return target
+}
+
+func removePendingRemoteCompletion(path string) {
+	if path != "" {
+		_ = os.Remove(path)
+	}
+}
+
+func replayPendingRemoteCompletions(workBase, workerID string, call func(string, string, any, any) (int, error)) {
+	dir := filepath.Join(workBase, "pending-completions")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		full := filepath.Join(dir, entry.Name())
+		raw, readErr := os.ReadFile(full)
+		if readErr != nil {
+			continue
+		}
+		var completion remoteCompletion
+		if json.Unmarshal(raw, &completion) != nil || completion.AssignmentID == "" {
+			continue
+		}
+		status, sendErr := call(http.MethodPost, "/v1/workers/"+url.PathEscape(workerID)+"/assignments/complete", completion, nil)
+		if sendErr == nil || status == http.StatusConflict {
+			_ = os.Remove(full)
+			if sendErr == nil {
+				removePendingRemoteCompletion(filepath.Join(workBase, "session-receipts", safePathPart(completion.AttemptID)+".json"))
+			}
+		}
+	}
+}
+
+func replayLocalSessionReceipts(workBase, workerID string, call func(string, string, any, any) (int, error)) {
+	dir := filepath.Join(workBase, "session-receipts")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		full := filepath.Join(dir, entry.Name())
+		raw, err := os.ReadFile(full)
+		if err != nil {
+			continue
+		}
+		var receipt localSessionTurnReceipt
+		if json.Unmarshal(raw, &receipt) != nil || receipt.Completion == nil {
+			continue
+		}
+		status, err := call(http.MethodPost, "/v1/workers/"+url.PathEscape(workerID)+"/assignments/complete", *receipt.Completion, nil)
+		if err == nil || status == http.StatusConflict {
+			_ = os.Remove(full)
 		}
 	}
 }

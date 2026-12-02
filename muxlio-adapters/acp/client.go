@@ -25,16 +25,19 @@ type message struct {
 type Capabilities map[string]json.RawMessage
 
 type Client struct {
-	reader       io.Reader
-	writer       *json.Encoder
-	incoming     chan message
-	done         chan struct{}
-	err          error
-	next         int
-	session      string
-	Capabilities Capabilities
+	SessionUnavailable bool
+	reader             io.Reader
+	writer             *json.Encoder
+	incoming           chan message
+	done               chan struct{}
+	err                error
+	next               int
+	session            string
+	Capabilities       Capabilities
 	// Update receives validated session updates, including future variants.
 	Update             func(json.RawMessage) error
+	ReplayedUpdate     func(json.RawMessage) error
+	loading            bool
 	Negotiated         func(Capabilities)
 	SessionReady       func(string)
 	ModelSelected      func(string)
@@ -201,8 +204,12 @@ func (c *Client) handle(ctx context.Context, m message) error {
 			Update json.RawMessage `json:"update"`
 		}
 		_ = json.Unmarshal(m.Params, &raw)
-		if c.Update != nil {
-			return c.Update(raw.Update)
+		callback := c.Update
+		if c.loading {
+			callback = c.ReplayedUpdate
+		}
+		if callback != nil {
+			return callback(raw.Update)
 		}
 		return nil
 	}
@@ -222,6 +229,21 @@ func (c *Client) handle(ctx context.Context, m message) error {
 // It negotiates v1 and creates a fresh session. Authentication is managed
 // by the configured agent; auth_required is surfaced without starting a login.
 func (c *Client) Execute(ctx context.Context, cwd, prompt string) error {
+	return c.execute(ctx, cwd, prompt, false, false, "")
+}
+
+// ExecutePersistent negotiates session loading and either creates a session
+// or loads the exact supplied session before sending the prompt.
+func (c *Client) ExecutePersistent(ctx context.Context, cwd, prompt, resumeID string) error {
+	return c.execute(ctx, cwd, prompt, true, false, resumeID)
+}
+
+// ExecuteOptionalSession permits a fresh stateless turn if the agent cannot load sessions.
+func (c *Client) ExecuteOptionalSession(ctx context.Context, cwd, prompt string) error {
+	return c.execute(ctx, cwd, prompt, true, true, "")
+}
+
+func (c *Client) execute(ctx context.Context, cwd, prompt string, persistent, allowStateless bool, resumeID string) error {
 	readCtx, stop := context.WithCancel(context.Background())
 	defer stop()
 	go c.read(readCtx, c.reader)
@@ -260,25 +282,50 @@ func (c *Client) Execute(ctx context.Context, cwd, prompt string) error {
 	if c.Negotiated != nil {
 		c.Negotiated(c.Capabilities)
 	}
+	if persistent && !known.LoadSession {
+		if !allowStateless {
+			return fmt.Errorf("ACP agent does not advertise session loading")
+		}
+		c.SessionUnavailable = true
+	}
 	var session struct {
 		ID            string          `json:"sessionId"`
 		ConfigOptions json.RawMessage `json:"configOptions"`
 	}
-	if err := c.call(ctx, "session/new", map[string]any{"cwd": cwd, "mcpServers": []any{}}, &session); err != nil {
-		return err
+	params := map[string]any{"cwd": cwd, "mcpServers": []any{}}
+	if resumeID != "" {
+		c.session = resumeID
+		if c.SessionReady != nil {
+			c.SessionReady(c.session)
+		}
+		params["sessionId"] = resumeID
+		c.loading = true
+		err := c.call(ctx, "session/load", params, &session)
+		c.loading = false
+		if err != nil {
+			return err
+		}
+		if session.ID != "" && session.ID != resumeID {
+			return fmt.Errorf("ACP session/load returned a different session ID")
+		}
+	} else {
+		if err := c.call(ctx, "session/new", params, &session); err != nil {
+			return err
+		}
+		if session.ID == "" {
+			return fmt.Errorf("ACP session/new missing sessionId")
+		}
+		c.session = session.ID
+		if c.SessionReady != nil {
+			c.SessionReady(c.session)
+		}
 	}
-	if session.ID == "" {
-		return fmt.Errorf("ACP session/new missing sessionId")
-	}
-	c.session = session.ID
 	if c.ModelSelected != nil {
 		for _, model := range selectedModelsAtSessionSetup(session.ConfigOptions, c.pendingUpdates) {
 			c.ModelSelected(model)
 		}
 	}
-	if c.SessionReady != nil {
-		c.SessionReady(c.session)
-	}
+
 	for _, m := range c.pendingUpdates {
 		if err := c.handle(ctx, m); err != nil {
 			return err

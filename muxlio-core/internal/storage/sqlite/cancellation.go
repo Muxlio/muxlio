@@ -21,6 +21,9 @@ func (s *Store) CancelAttemptWork(attemptID string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := prepareArtifactFenceTx(tx, "", attemptID, time.Now()); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`UPDATE assignments SET state='cancelled',generation=generation+1 WHERE attempt_id=? AND state IN ('active','uncertain')`, attemptID); err != nil {
 		return err
 	}
@@ -103,6 +106,9 @@ func (s *Store) ExpireExecutingAttempt(attemptID string, now time.Time) (bool, e
 		// the timeout. A queued cancel does not use this path, so it cannot
 		// become a retryable queue timeout.
 		return true, nil
+	}
+	if err := prepareArtifactFenceTx(tx, "", attemptID, now); err != nil {
+		return false, err
 	}
 	if _, err := tx.Exec(`UPDATE assignments SET state='cancelled',generation=generation+1 WHERE attempt_id=? AND state IN ('active','uncertain')`, attemptID); err != nil {
 		return false, err

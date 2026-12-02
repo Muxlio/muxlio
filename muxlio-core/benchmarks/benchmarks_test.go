@@ -6,10 +6,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/muxlio/muxlio-adapters/contract"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
@@ -291,6 +293,167 @@ func TestAgentCasesWithContractFixtures(t *testing.T) {
 			}
 			if !obs.Correct {
 				t.Fatal("fixture failed independent verification")
+			}
+		})
+	}
+}
+
+func TestSessionEfficiencyWorkloadsWithFakeProviders(t *testing.T) {
+	cases := []string{
+		"session-oneshot-normal",
+		"session-oneshot-stable-prefix",
+		"session-native-reuse",
+		"session-worker-restart",
+		"session-long-compaction",
+		"session-parallel-affinities",
+	}
+	for _, name := range cases {
+		t.Run(name, func(t *testing.T) {
+			p, err := workload(name, 4, "agent/codex", "agent/claude")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if errs := plan.Validate(p); plan.HasErrors(errs) {
+				t.Fatalf("invalid session benchmark plan %s: %+v", name, errs)
+			}
+
+			var restartInjected sync.Once
+			fake := workers.NewFake().WithSessionSupport("agent/codex", "agent/claude")
+			fake.WithHandler(func(req workers.ExecuteRequest) (workers.ExecuteResult, error) {
+				now := time.Now().UTC()
+				started := now.Add(-15 * time.Millisecond)
+				firstOut := started.Add(5 * time.Millisecond)
+
+				// Simulate worker/environment restart before launch on first resume in session-worker-restart.
+				if name == "session-worker-restart" && req.Session != nil && req.Session.Mode == "resume" {
+					cancelledBeforeLaunch := false
+					restartInjected.Do(func() { cancelledBeforeLaunch = true })
+					if cancelledBeforeLaunch {
+						return workers.ExecuteResult{
+							Error: "session state missing after worker restart",
+						}, nil
+					}
+				}
+
+				st, _ := req.Inputs["state"].(map[string]any)
+				round := 0
+				switch r := st["round"].(type) {
+				case float64:
+					round = int(r)
+				case json.Number:
+					v, _ := r.Int64()
+					round = int(v)
+				}
+				targetRounds := 2
+				if name == "session-long-compaction" {
+					targetRounds = 4
+				}
+
+				var sess *contract.SessionHandle
+				inputTok := "1200"
+				var cacheRead *contract.Reading[contract.Count]
+				if req.Session != nil {
+					if req.Session.Mode == "resume" && req.Session.Handle != nil {
+						cp := *req.Session.Handle
+						sess = &cp
+						cacheRead = &contract.Reading[contract.Count]{Value: "900", Source: "fixture", Fidelity: "metered"}
+					} else {
+						sess = &contract.SessionHandle{
+							ID:               req.Executor + "-" + req.ActivationID,
+							Executor:         req.Executor,
+							RunnerVersion:    "1.0",
+							OwnerWorker:      "bench-worker",
+							OwnerEnvironment: "bench-env",
+							ExpiresAt:        now.Add(time.Hour),
+							Recoverable:      true,
+						}
+						cacheRead = &contract.Reading[contract.Count]{Value: "0", Source: "fixture", Fidelity: "metered"}
+					}
+				} else if name == "session-oneshot-stable-prefix" {
+					cacheRead = &contract.Reading[contract.Count]{Value: "700", Source: "fixture", Fidelity: "metered"}
+				}
+
+				acc := &contract.Accounting{
+					Revision: 1,
+					Final:    true,
+					Models:   []contract.AccountingModel{{ID: "fixture-model-v1", Role: "served", Source: "fixture"}},
+					Entries: []contract.AccountingEntry{{
+						ID: "turn",
+						Tokens: &contract.TokenMeasures{
+							Input:     contract.Measure[contract.Count]{Collected: &contract.Reading[contract.Count]{Value: contract.Count(inputTok), Source: "fixture", Fidelity: "metered"}},
+							CacheRead: contract.Measure[contract.Count]{Collected: cacheRead},
+							Output:    contract.Measure[contract.Count]{Collected: &contract.Reading[contract.Count]{Value: "100", Source: "fixture", Fidelity: "metered"}},
+						},
+					}},
+				}
+
+				counts := map[string]any{"critical": 3, "warning": 5, "info": 4}
+				if req.NodeID == "draft" {
+					return workers.ExecuteResult{
+						Outputs:         map[string]any{"report": counts},
+						Session:         sess,
+						TurnCompleted:   sess != nil,
+						WorkerStartedAt: &started,
+						FirstOutputAt:   &firstOut,
+						Accounting:      acc,
+					}, nil
+				}
+				nextRound := round + 1
+				return workers.ExecuteResult{
+					Outputs: map[string]any{
+						"next": map[string]any{
+							"done":   nextRound >= targetRounds,
+							"round":  nextRound,
+							"counts": counts,
+						},
+					},
+					Session:         sess,
+					TurnCompleted:   sess != nil,
+					WorkerStartedAt: &started,
+					FirstOutputAt:   &firstOut,
+					Accounting:      acc,
+				}, nil
+			})
+
+			dir := filepath.Join(t.TempDir(), name)
+			obs, err := runCase(dir, name, p, fake, 4, 1)
+			if name == "session-worker-restart" {
+				if err == nil || obs.Correct || !strings.Contains(err.Error(), "MUXLIO_SESSION_INCOMPATIBLE") {
+					t.Fatalf("missing native state must fail the resumed workflow, got %v", err)
+				}
+			} else if err != nil || !obs.Correct {
+				t.Fatalf("session benchmark %s failed: err=%v obs=%+v", name, err, obs)
+			}
+			if obs.Sessions == nil {
+				t.Fatalf("expected session observation recorded for %s", name)
+			}
+			switch name {
+			case "session-worker-restart":
+				if obs.Sessions.UncertainBindings != 0 || obs.Sessions.InvalidatedGenerations != 1 || obs.Sessions.CreatedTurns != 2 {
+					t.Fatalf("expected an invalidated binding and no replacement conversation, got %+v", obs.Sessions)
+				}
+			case "session-oneshot-normal", "session-oneshot-stable-prefix":
+				if obs.Sessions.ResumedTurns != 0 || obs.Sessions.StatelessTurns == 0 {
+					t.Fatalf("oneshot %s must execute stateless turns only, got %+v", name, obs.Sessions)
+				}
+				if name == "session-oneshot-normal" && obs.Accounting.TokenDimensions.CacheRead.KnownSubtotal != nil {
+					t.Fatalf("unavailable cacheRead must remain nil, got %+v", obs.Accounting.TokenDimensions.CacheRead)
+				}
+				if name == "session-oneshot-stable-prefix" && obs.Accounting.TokenDimensions.CacheRead.KnownSubtotal == nil {
+					t.Fatalf("stable-prefix prompt cache hits must be recorded independently of session reuse")
+				}
+			case "session-native-reuse":
+				if obs.Sessions.ActiveBindings != 2 || obs.Sessions.CreatedTurns != 2 || obs.Sessions.ResumedTurns != 2 {
+					t.Fatalf("expected 2 isolated bindings (implementer + reviewer) each with 1 create + 1 resume, got %+v", obs.Sessions)
+				}
+			case "session-long-compaction":
+				if obs.Sessions.ResumedTurns != 6 {
+					t.Fatalf("expected 6 resumed turns across 4 rounds x 2 roles, got %+v", obs.Sessions)
+				}
+			case "session-parallel-affinities":
+				if obs.Sessions.ActiveBindings != 4 || obs.Sessions.CreatedTurns != 4 || obs.Sessions.ResumedTurns != 4 {
+					t.Fatalf("expected 4 isolated per-item session bindings, got %+v", obs.Sessions)
+				}
 			}
 		})
 	}

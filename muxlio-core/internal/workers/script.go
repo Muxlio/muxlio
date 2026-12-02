@@ -57,6 +57,12 @@ type ScriptExecutor struct {
 	Executors map[string]ExecutorConfig
 	// WorkerEnv supplies shared native execution settings, below executor overrides.
 	WorkerEnv map[string]string
+	// ProtectedStatePaths lists supervisor credential/state files or directories
+	// that must never overlap adapterDir, scratch workDir, or mounted workspaces.
+	ProtectedStatePaths []string
+	// SupervisorIsolation records whether an OS/user/mount/container boundary
+	// isolates supervisor credentials ("enforced" or "trusted-sandbox-only").
+	SupervisorIsolation string
 }
 
 // isolationPolicy uses the shared sandbox contract.
@@ -85,12 +91,18 @@ func (s *ScriptExecutor) NewAttempt() Executor {
 
 // scriptPath converts an executor name to an absolute script path.
 func (s *ScriptExecutor) scriptPath(executor string) string {
+	if cfg, ok := s.Executors[executor]; ok && strings.TrimSpace(cfg.ExecutablePath) != "" {
+		return strings.TrimSpace(cfg.ExecutablePath)
+	}
 	name := strings.ReplaceAll(executor, "/", "-")
 	return filepath.Join(s.adapterDir, name)
 }
 
 // Execute implements Executor.
 func (s *ScriptExecutor) Execute(req ExecuteRequest) (result ExecuteResult, executionErr error) {
+	if req.ApprovalExpiresAt != nil && !time.Now().Before(*req.ApprovalExpiresAt) && req.Action == "" {
+		return ExecuteResult{Error: "exact-input approval expired before execution"}, nil
+	}
 	if req.Context == nil {
 		req.Context = s.Context
 	}
@@ -144,6 +156,28 @@ func (s *ScriptExecutor) execute(req ExecuteRequest) (ExecuteResult, error) {
 		return ExecuteResult{Error: "executor host execution denied by worker policy"}, nil
 	}
 	script := s.scriptPath(req.Executor)
+	cfg := s.Executors[req.Executor]
+	if req.ProtectedExecutablePath != "" && filepath.Clean(script) != req.ProtectedExecutablePath {
+		return ExecuteResult{Error: "worker executable path does not match the protected profile"}, nil
+	}
+	expectedDigest := cfg.ExecutableSHA256
+	if req.ProtectedExecutableSHA256 != "" {
+		if configured := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(expectedDigest)), "sha256:"); configured != "" && configured != req.ProtectedExecutableSHA256 {
+			return ExecuteResult{Error: "worker executable digest does not match the protected profile"}, nil
+		}
+		expectedDigest = req.ProtectedExecutableSHA256
+	}
+	if cfg.ExecutablePath != "" || expectedDigest != "" || req.ProtectedExecutablePath != "" {
+		wsPaths := []string{s.Workspace, req.Workspace}
+		for _, wb := range s.Workspaces {
+			wsPaths = append(wsPaths, wb.Path)
+		}
+		verified, err := VerifyTrustedExecutable(script, expectedDigest, wsPaths)
+		if err != nil {
+			return ExecuteResult{Error: err.Error()}, nil
+		}
+		script = verified
+	}
 	if _, err := os.Stat(script); err != nil {
 		d := diagnostic.New("MUXLIO_ADAPTER_NOT_FOUND", "runtime", fmt.Sprintf("no adapter for executor %q (expected script at %s)", req.Executor, script), "Install the executor adapter in the configured adapters directory or correct the executor name.")
 		d.Expected = script
@@ -177,6 +211,10 @@ func (s *ScriptExecutor) execute(req ExecuteRequest) (ExecuteResult, error) {
 		if err != nil {
 			return ExecuteResult{}, err
 		}
+	}
+
+	if err := ValidateSupervisorCredentialBoundary(s.ProtectedStatePaths, s.adapterDir, s.workBase, workDir, req.Workspace); err != nil {
+		return ExecuteResult{Error: err.Error()}, nil
 	}
 
 	req, err := prepareAttemptWorkspace(req, workDir)
@@ -399,6 +437,12 @@ func (s *ScriptExecutor) launch(req ExecuteRequest, script, workDir string, argu
 	if authorization != nil && authorization.Isolation == "required" && policy.Mode != "required" {
 		return sandbox.Launch{}, fmt.Errorf("operator authorization requires enforced isolation")
 	}
+	if s.SupervisorIsolation == "trusted-sandbox-only" && RequestRequiresSupervisorIsolation(req) {
+		return sandbox.Launch{}, fmt.Errorf("supervisor isolation is trusted-sandbox-only; execution requiring enforced isolation fails closed")
+	}
+	if err := ValidateSupervisorCredentialBoundary(s.ProtectedStatePaths, s.adapterDir, workDir, req.Workspace); err != nil {
+		return sandbox.Launch{}, err
+	}
 	env, err := s.environment(workDir, policy.Mode == "required", req.Executor)
 	if err != nil {
 		return sandbox.Launch{}, &executorEnvironmentError{Err: err}
@@ -545,6 +589,9 @@ func (s *ScriptExecutor) environment(workDir string, isolated bool, executor str
 			merged[key] = value
 		}
 		for key, value := range merged {
+			if strings.HasPrefix(key, "MUXLIO_WORKER_") || key == "MUXLIO_TOKEN" || key == "MUXLIO_BOOTSTRAP_TOKEN" {
+				return nil, fmt.Errorf("supervisor credential environment variable %q cannot be passed to child processes", key)
+			}
 			prefix := key + "="
 			for i := 0; i < len(env); i++ {
 				if strings.HasPrefix(env[i], prefix) {

@@ -49,7 +49,7 @@ type executorEvidence struct {
 
 func executorDiscoveryTools() []toolDef {
 	requestProperties := map[string]any{}
-	for _, key := range []string{"executorVersion", "contractVersion", "workspaceId", "workspaceWorkerId", "workspaceMode", "sessionId", "effect", "idempotencyKey"} {
+	for _, key := range []string{"executorVersion", "contractVersion", "workspaceId", "workspaceWorkerId", "workspaceMode", "sessionId", "sessionAffinity", "sessionPolicy", "effect", "idempotencyKey"} {
 		requestProperties[key] = map[string]any{"type": "string"}
 	}
 	for _, key := range []string{"requiredCapabilities", "placementLabels"} {

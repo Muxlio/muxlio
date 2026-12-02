@@ -18,6 +18,12 @@ type ExecutorConfig struct {
 	TimeoutSeconds int `json:"timeoutSeconds,omitempty"`
 	// SecretEnv maps opaque handles to operator environment variable names.
 	SecretEnv map[string]string `json:"secretEnv,omitempty"`
+	// ExecutablePath optionally pins a trusted operator executable outside adapterDir/workspaces (F12).
+	ExecutablePath string `json:"executablePath,omitempty"`
+	// ExecutableSHA256 optionally verifies the exact SHA-256 digest of ExecutablePath before launch (F12).
+	ExecutableSHA256 string `json:"executableSha256,omitempty"`
+	// SessionConfigRevision is an opaque operator revision for model and credential configuration.
+	SessionConfigRevision string `json:"sessionConfigRevision,omitempty"`
 }
 
 func (c ExecutorConfig) ExplicitlyAllowed() bool { return c.Allow != nil && *c.Allow }

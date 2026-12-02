@@ -12,6 +12,7 @@ export type {
   Node,
   NodeKind,
   ExecutorRequirements,
+  SessionPolicy,
   EnvironmentManifest,
   ProviderSession,
   ExecutionSecurityParams,
@@ -57,6 +58,8 @@ export {
   defineWorkflow,
   computeDigest,
   externalDependencies,
+  assertValidSessionRequirements,
+  assertValidPlanSessionAffinity,
   toExpr,
 } from './builder.js';
 

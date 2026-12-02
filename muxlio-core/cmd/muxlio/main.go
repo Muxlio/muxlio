@@ -66,6 +66,10 @@ Usage:
   muxlio pause|resume|cancel [--server URL] run-id      Control a remote run
   muxlio test-event --server URL --secret-file FILE [--idempotency-key KEY] trigger-id payload.json
                                                    Send a signed webhook (creates a real run)
+  muxlio triggers|schedules|subscriptions <subcmd>     Manage revisioned triggers, schedules, and subscriptions
+  muxlio deployments validate|diff|apply|status|remove Declarative automation configuration lifecycle
+  muxlio apply <manifest.json> --server URL            Apply a declarative automation manifest
+  muxlio diff <manifest.json> --server URL             Preview declarative automation changes
   muxlio version                                      Print version info
 
 Options:
@@ -115,6 +119,8 @@ func main() {
 	tokenFileFlag := ""
 	workerTokenFlag := ""
 	workerTokenFileFlag := ""
+	bootstrapTokenFlag := ""
+	bootstrapTokenFileFlag := ""
 	var stateFilters []string
 	raw := os.Args[1:]
 	before, args := partitionArgs(raw)
@@ -164,6 +170,10 @@ func main() {
 				workerTokenFlag = val
 			case "worker-token-file":
 				workerTokenFileFlag = val
+			case "bootstrap-token":
+				bootstrapTokenFlag = val
+			case "bootstrap-token-file":
+				bootstrapTokenFileFlag = val
 			}
 			continue
 		}
@@ -252,6 +262,16 @@ func main() {
 			i++
 			if i < len(before) {
 				workerTokenFileFlag = before[i]
+			}
+		case "--bootstrap-token":
+			i++
+			if i < len(before) {
+				bootstrapTokenFlag = before[i]
+			}
+		case "--bootstrap-token-file":
+			i++
+			if i < len(before) {
+				bootstrapTokenFileFlag = before[i]
 			}
 		}
 	}
@@ -432,18 +452,29 @@ func main() {
 		workerArgs, workerCapacity = absorbFlagValue("capacity", workerArgs, workerCapacity)
 		workerArgs, workerTokenFlag = absorbFlagValue("worker-token", workerArgs, workerTokenFlag)
 		workerArgs, workerTokenFileFlag = absorbFlagValue("worker-token-file", workerArgs, workerTokenFileFlag)
+		workerArgs, bootstrapTokenFlag = absorbFlagValue("bootstrap-token", workerArgs, bootstrapTokenFlag)
+		workerArgs, bootstrapTokenFileFlag = absorbFlagValue("bootstrap-token-file", workerArgs, bootstrapTokenFileFlag)
 		workerArgs, adaptersDir = absorbFlagValue("adapters", workerArgs, adaptersDir)
 		workerArgs, dataDir = absorbFlagValue("data-dir", workerArgs, dataDir)
 		if len(workerArgs) > 0 && workerArgs[0] == "status" {
 			os.Exit(cmdWorkerStatus(dataDir, adaptersDir, jsonOut))
 		}
 		if len(workerArgs) < 1 || workerArgs[0] != "start" {
-			die("usage: muxlio worker start --coordinator URL --worker-id ID --workspace DIR [--capabilities name1,name2] [--worker-token TOKEN | --worker-token-file FILE]")
+			die("usage: muxlio worker start --coordinator URL --worker-id ID --workspace DIR [--capabilities name1,name2] [--worker-token TOKEN | --worker-token-file FILE | --bootstrap-token TOKEN | --bootstrap-token-file FILE]")
 		}
-		os.Exit(cmdWorkerStart(workerCoordinator, workerID, workerCapabilities, workerCapacity, adaptersDir, dataDir, workspace, addr, workerTokenFlag, workerTokenFileFlag))
+		os.Exit(cmdWorkerStart(workerCoordinator, workerID, workerCapabilities, workerCapacity, adaptersDir, dataDir, workspace, addr, workerTokenFlag, workerTokenFileFlag, bootstrapTokenFlag, bootstrapTokenFileFlag))
 
 	case "version":
 		fmt.Printf("muxlio %s (Plan IR v1.0)\n", CurrentVersion)
+
+	case "triggers", "schedules", "subscriptions":
+		os.Exit(cmdAutomations(cmd, forwardRemoteFlags(args[1:], serverFlag, tokenFlag, tokenFileFlag), dataDir, jsonOut))
+
+	case "deployments":
+		os.Exit(cmdDeployments(forwardRemoteFlags(args[1:], serverFlag, tokenFlag, tokenFileFlag), dataDir, jsonOut))
+
+	case "apply", "diff":
+		os.Exit(cmdDeployments(append([]string{cmd}, forwardRemoteFlags(args[1:], serverFlag, tokenFlag, tokenFileFlag)...), dataDir, jsonOut))
 
 	default:
 		fmt.Fprintf(os.Stderr, "error: unknown command %q\n", cmd)

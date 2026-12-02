@@ -2,6 +2,8 @@ package adapter
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -174,22 +176,79 @@ func ComposeRemotePrompt(req *Request) (string, error) {
 	return composePrompt(req, false)
 }
 
+// ComputeInputDigests returns deterministic SHA-256 digests of input ports so
+// resumed session turns can identify unchanged inputs without re-inlining them.
+func ComputeInputDigests(workDir string, inputs map[string]any) map[string]string {
+	if len(inputs) == 0 {
+		return nil
+	}
+	digests := make(map[string]string, len(inputs))
+	for _, name := range sortedInputNames(inputs) {
+		if name == "workspace" {
+			continue
+		}
+		val := inputs[name]
+		object, structured := val.(map[string]any)
+		_, artifact := object["mime"]
+		if artifact {
+			if d, ok := object["digest"].(string); ok && d != "" {
+				digests[name] = d
+				continue
+			}
+		}
+		if (!structured || artifact) && workDir != "" {
+			if content, ok := InputContent(workDir, val); ok {
+				sum := sha256.Sum256([]byte(content))
+				digests[name] = "sha256:" + hex.EncodeToString(sum[:])
+				continue
+			}
+		}
+		if encoded, err := json.Marshal(val); err == nil {
+			sum := sha256.Sum256(encoded)
+			digests[name] = "sha256:" + hex.EncodeToString(sum[:])
+		}
+	}
+	return digests
+}
+
 func composePrompt(req *Request, localFiles bool) (string, error) {
 	if req == nil {
 		return "", fmt.Errorf("request is required")
 	}
+	// Compute input digests before handoff rewrites oversized values into
+	// per-attempt scratch paths so digest comparison stays deterministic.
+	currentDigests := ComputeInputDigests(req.WorkDir, req.Inputs)
 	if err := materializeInputHandoff(req, localFiles); err != nil {
 		return "", err
 	}
 	var sb strings.Builder
 	sb.WriteString(req.Task)
-	if localFiles {
-		sb.WriteString("\n\nWorkspace rule: keep all generated notes, plans, and report files inside the run scratch directory at ")
-		sb.WriteString(req.WorkDir)
-		sb.WriteString(" using the exact absolute paths listed below; make intended source changes in the current repository working directory. Do not create incidental files there.")
+
+	isResume := req.Session != nil && req.Session.Mode == "resume"
+	if isResume {
+		sb.WriteString("\n\nSession continuation: continue from the established session context with these incremental instructions. Do not repeat unchanged prior analysis.")
 	}
 
-	if fv, ok := req.Inputs["feature"]; ok {
+	inputsToFormat := req.Inputs
+	var unchanged []string
+	if isResume && len(req.Session.PriorInputDigests) > 0 && len(req.Inputs) > 0 {
+		filtered := make(map[string]any, len(req.Inputs))
+		for _, name := range sortedInputNames(req.Inputs) {
+			if name == "workspace" {
+				continue
+			}
+			cur, hasCur := currentDigests[name]
+			prev, hasPrev := req.Session.PriorInputDigests[name]
+			if hasCur && hasPrev && cur != "" && cur == prev {
+				unchanged = append(unchanged, name)
+				continue
+			}
+			filtered[name] = req.Inputs[name]
+		}
+		inputsToFormat = filtered
+	}
+
+	if fv, ok := inputsToFormat["feature"]; ok {
 		featureText, err := formatFeature(req.WorkDir, fv, localFiles)
 		if err != nil {
 			return "", err
@@ -197,7 +256,17 @@ func composePrompt(req *Request, localFiles bool) (string, error) {
 		sb.WriteString(featureText)
 	}
 
-	sb.WriteString(FormatInputSections(req.WorkDir, req.Inputs))
+	sb.WriteString(FormatInputSections(req.WorkDir, inputsToFormat))
+	if len(unchanged) > 0 {
+		sb.WriteString("\n\nUnchanged inputs retained in session context: ")
+		sb.WriteString(strings.Join(unchanged, ", "))
+	}
+
+	if localFiles {
+		sb.WriteString("\n\nWorkspace rule: keep all generated notes, plans, and report files inside the run scratch directory at ")
+		sb.WriteString(req.WorkDir)
+		sb.WriteString(" using the exact absolute paths listed below; make intended source changes in the current repository working directory. Do not create incidental files there.")
+	}
 	sb.WriteString(DescribeOutputs(req, localFiles))
 	if req.NodeID != "" {
 		sb.WriteString(fmt.Sprintf("\n\nNode ID: %s", req.NodeID))

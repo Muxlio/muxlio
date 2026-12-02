@@ -70,6 +70,10 @@ func (s *S3) request(ctx context.Context, method, digest string, body io.Reader,
 	if err != nil {
 		return nil, err
 	}
+	return s.signedURLRequest(ctx, method, u, body, payloadHash, contentLength)
+}
+
+func (s *S3) signedURLRequest(ctx context.Context, method string, u *url.URL, body io.Reader, payloadHash string, contentLength int64) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
 	if err != nil {
 		return nil, err
@@ -127,19 +131,27 @@ func (s *S3) PresignedURL(ctx context.Context, method, digest string, expires ti
 	if expires > 7*24*time.Hour {
 		expires = 7 * 24 * time.Hour
 	}
-	now := time.Now().UTC()
-	date, stamp := now.Format("20060102"), now.Format("20060102T150405Z")
 	payloadHash := "UNSIGNED-PAYLOAD"
 	if method == http.MethodPut {
 		payloadHash = digest[7:]
 	}
+	return s.presignURL(u, method, payloadHash, expires), nil
+}
+
+func (s *S3) presignURL(u *url.URL, method, payloadHash string, expires time.Duration) string {
+	secs := int64(expires / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	now := time.Now().UTC()
+	date, stamp := now.Format("20060102"), now.Format("20060102T150405Z")
 	scope := date + "/" + s.config.Region + "/s3/aws4_request"
 	credential := s.config.AccessKey + "/" + scope
 	query := url.Values{}
 	query.Set("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
 	query.Set("X-Amz-Credential", credential)
 	query.Set("X-Amz-Date", stamp)
-	query.Set("X-Amz-Expires", strconv.FormatInt(int64(expires/time.Second), 10))
+	query.Set("X-Amz-Expires", strconv.FormatInt(secs, 10))
 	signedHeaders := "host"
 	if s.config.SessionToken != "" {
 		query.Set("X-Amz-Security-Token", s.config.SessionToken)
@@ -167,7 +179,7 @@ func (s *S3) PresignedURL(ctx context.Context, method, digest string, expires ti
 	sig := hex.EncodeToString(hmacSHA(signingKey, stringToSign))
 	query.Set("X-Amz-Signature", sig)
 	u.RawQuery = query.Encode()
-	return u.String(), nil
+	return u.String()
 }
 
 // PutStream stages the stream to determine its content digest before issuing a signed S3 PUT.

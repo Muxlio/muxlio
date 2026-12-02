@@ -10,7 +10,13 @@
 // The compiler validates and records the supported operations as the workflow
 // function runs with a recording context.
 
-import { computeDigest, assertNoLiteralCredentials, externalDependencies } from '@muxlio/sdk';
+import {
+  computeDigest,
+  assertNoLiteralCredentials,
+  externalDependencies,
+  assertValidSessionRequirements,
+  assertValidPlanSessionAffinity,
+} from '@muxlio/sdk';
 import type {
   Binding,
   ExecutorRequirements,
@@ -189,6 +195,7 @@ class RecordingContext {
   }
 
   execute(id: string, opts: ExecuteOpts): any {
+    assertValidSessionRequirements(opts);
     this.requiredExecutors.add(opts.executor);
     for (const fallback of opts.fallbackExecutors ?? []) {
       this.requiredExecutors.add(fallback);
@@ -216,6 +223,8 @@ class RecordingContext {
       requiredCapabilities: opts.requiredCapabilities,
       session: opts.session,
       sessionId: opts.sessionId,
+      sessionAffinity: opts.sessionAffinity,
+      sessionPolicy: opts.sessionPolicy,
       remoteTask: opts.remoteTask,
       workspaceMode: opts.workspaceMode,
       concurrencyKeys: opts.concurrencyKeys,
@@ -433,6 +442,7 @@ export async function defineAsyncWorkflow(
   };
 
   assertNoLiteralCredentials(plan);
+  assertValidPlanSessionAffinity(plan);
   plan.digest = computeDigest(plan);
   return { plan };
 }

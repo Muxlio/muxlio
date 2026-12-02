@@ -25,6 +25,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/muxlio/muxlio-core/internal/state"
 )
 
 // Configuration defaults and bounds. A trigger without explicit limits still
@@ -72,17 +74,34 @@ var (
 // is never serialized to API responses (json:"-"); the store retains it so the
 // delivery handler can verify signatures.
 type Trigger struct {
-	ID                   string          `json:"id"`
-	WorkflowDigest       string          `json:"workflowDigest"`
-	Secret               string          `json:"-"` // HMAC secret; never serialized
-	SignatureScheme      string          `json:"signatureScheme"`
-	SignatureHeader      string          `json:"signatureHeader"`
-	SignaturePrefix      string          `json:"signaturePrefix,omitempty"`
-	SignatureEncoding    string          `json:"signatureEncoding,omitempty"`
-	InputMapping         json.RawMessage `json:"inputMapping,omitempty"`
-	PayloadLimitBytes    int             `json:"payloadLimitBytes"`
-	DeduplicationSeconds int             `json:"deduplicationSeconds"`
-	Enabled              bool            `json:"enabled"`
+	ID                   string                        `json:"id"`
+	Revision             int64                         `json:"revision,omitempty"`
+	Archived             bool                          `json:"archived,omitempty"`
+	ArchivedAt           *time.Time                    `json:"archivedAt,omitempty"`
+	ManagedBy            string                        `json:"managedBy,omitempty"`
+	WorkflowID           string                        `json:"workflowId,omitempty"`
+	WorkflowDigest       string                        `json:"workflowDigest,omitempty"`
+	EffectivePlanDigest  string                        `json:"effectivePlanDigest,omitempty"`
+	WorkspaceID          string                        `json:"workspaceId,omitempty"`
+	EnvironmentProfile   string                        `json:"environmentProfile,omitempty"`
+	Backpressure         *state.AutomationBackpressure `json:"backpressure,omitempty"`
+	Secret               string                        `json:"-"` // HMAC secret; never serialized
+	PreviousSecret       string                        `json:"-"` // Optional bounded grace secret; never serialized
+	PreviousSecretUntil  *time.Time                    `json:"-"`
+	SignatureScheme      string                        `json:"signatureScheme"`
+	SignatureHeader      string                        `json:"signatureHeader"`
+	SignaturePrefix      string                        `json:"signaturePrefix,omitempty"`
+	SignatureEncoding    string                        `json:"signatureEncoding,omitempty"`
+	DedupMode            string                        `json:"dedupMode,omitempty"`
+	EventIDPointer       string                        `json:"eventIdPointer,omitempty"`
+	Filter               *WebhookFilter                `json:"filter,omitempty"`
+	Route                *RouteSpec                    `json:"route,omitempty"`
+	Correlation          *CorrelationSpec              `json:"correlation,omitempty"`
+	InputMapping         json.RawMessage               `json:"inputMapping,omitempty"`
+	PayloadLimitBytes    int                           `json:"payloadLimitBytes"`
+	DeduplicationSeconds int                           `json:"deduplicationSeconds"`
+	Enabled              bool                          `json:"enabled"`
+	Authority            *state.ExecutionAuthority     `json:"authority,omitempty"`
 }
 
 // Summary is a trigger without its secret, suitable for list/get responses.
@@ -92,13 +111,22 @@ type Summary = Trigger
 
 // Delivery records one inbound webhook decision for a trigger.
 type Delivery struct {
-	TriggerID      string    `json:"triggerId"`
-	IdempotencyKey string    `json:"idempotencyKey,omitempty"`
-	WorkflowDigest string    `json:"workflowDigest"`
-	RunID          string    `json:"runId,omitempty"`
-	State          string    `json:"state"`
-	Reason         string    `json:"reason,omitempty"`
-	Timestamp      time.Time `json:"timestamp"`
+	TriggerID             string    `json:"triggerId"`
+	Revision              int64     `json:"revision,omitempty"`
+	EventID               string    `json:"eventId,omitempty"`
+	IdempotencyKey        string    `json:"idempotencyKey,omitempty"`
+	WorkflowDigest        string    `json:"workflowDigest,omitempty"`
+	RunID                 string    `json:"runId,omitempty"`
+	RouteMode             string    `json:"routeMode,omitempty"`
+	CorrelationNamespace  string    `json:"correlationNamespace,omitempty"`
+	CorrelationKey        string    `json:"correlationKey,omitempty"`
+	CorrelationGeneration int64     `json:"correlationGeneration,omitempty"`
+	SignalName            string    `json:"signalName,omitempty"`
+	CollectionName        string    `json:"collectionName,omitempty"`
+	ItemID                string    `json:"itemId,omitempty"`
+	State                 string    `json:"state"`
+	Reason                string    `json:"reason,omitempty"`
+	Timestamp             time.Time `json:"timestamp"`
 }
 
 // WebhookDeliveryRequest carries the validated, pinned material the store needs
@@ -118,6 +146,7 @@ type WebhookDeliveryRequest struct {
 	// collapse inside the deduplication window even when the unsigned
 	// Idempotency-Key header changes. A reused key with a different digest conflicts.
 	BodyDigest string
+	Authority  *state.ExecutionAuthority
 }
 
 // WebhookDeliveryResult is the outcome of an atomic delivery. Duplicate is true
@@ -156,7 +185,8 @@ func (t *Trigger) Normalize() error {
 			return errors.New("muxlio: id must use letters, digits, - or _")
 		}
 	}
-	if t.WorkflowDigest == "" {
+	mode := t.EffectiveMode()
+	if (mode == RouteModeStart || mode == RouteModeStartOrSignal || mode == RouteModeStartOrAppend) && t.WorkflowDigest == "" {
 		return errors.New("muxlio: workflowDigest must reference a registered immutable workflow version")
 	}
 	if len([]byte(t.Secret)) < MinSecretBytes {
@@ -217,6 +247,12 @@ func (t *Trigger) Normalize() error {
 			return ErrInvalidMapping
 		}
 	}
+	if err := validateRoutingAndCorrelation(t); err != nil {
+		return err
+	}
+	if t.Revision <= 0 {
+		t.Revision = 1
+	}
 	return nil
 }
 
@@ -224,7 +260,13 @@ func (t *Trigger) Normalize() error {
 // value using the trigger's secret and signature configuration. Comparison is
 // constant-time. A disabled trigger rejects every delivery.
 func (t *Trigger) VerifySignature(body []byte, headerValue string) error {
-	if t == nil || !t.Enabled {
+	return t.VerifySignatureAt(body, headerValue, time.Now().UTC())
+}
+
+// VerifySignatureAt authenticates a raw webhook body at now, optionally
+// honoring an explicit bounded secret rotation grace window when configured.
+func (t *Trigger) VerifySignatureAt(body []byte, headerValue string, now time.Time) error {
+	if t == nil || !t.Enabled || t.Archived {
 		return ErrTriggerDisabled
 	}
 	if len([]byte(t.Secret)) < MinSecretBytes || t.SignatureScheme != SchemeHMACSHA256 {
@@ -256,10 +298,17 @@ func (t *Trigger) VerifySignature(body []byte, headerValue string) error {
 	}
 	mac := hmac.New(sha256.New, []byte(t.Secret))
 	mac.Write(body)
-	if subtle.ConstantTimeCompare(want, mac.Sum(nil)) != 1 {
-		return ErrSignatureMismatch
+	if subtle.ConstantTimeCompare(want, mac.Sum(nil)) == 1 {
+		return nil
 	}
-	return nil
+	if len([]byte(t.PreviousSecret)) >= MinSecretBytes && t.PreviousSecretUntil != nil && now.Before(*t.PreviousSecretUntil) {
+		prevMac := hmac.New(sha256.New, []byte(t.PreviousSecret))
+		prevMac.Write(body)
+		if subtle.ConstantTimeCompare(want, prevMac.Sum(nil)) == 1 {
+			return nil
+		}
+	}
+	return ErrSignatureMismatch
 }
 
 // MapInput maps the webhook payload to the run input using the trigger's input

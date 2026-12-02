@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/muxlio/muxlio-core/internal/api"
+	"github.com/muxlio/muxlio-core/internal/environments"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -34,8 +35,10 @@ type serviceConfig struct {
 	Addr                  string                            `json:"addr"`
 	Adapters              string                            `json:"adapters"`
 	UI                    string                            `json:"ui"`
-	Workspaces            workers.WorkspaceRegistry         `json:"workspaces,omitempty"`
-	Workspace             string                            `json:"workspace"`
+	Workspaces            workers.WorkspaceRegistry               `json:"workspaces,omitempty"`
+	EnvironmentProfiles   map[string]environments.RuntimeProfile `json:"environmentProfiles,omitempty"`
+	ProtectedProfiles     map[string]workers.ProtectedProfile    `json:"protectedProfiles,omitempty"`
+	Workspace             string                                  `json:"workspace"`
 	Capabilities          []string                          `json:"capabilities"`
 	Executors             map[string]workers.ExecutorConfig `json:"executors,omitempty"`
 	WorkerEnv             map[string]string                 `json:"workerEnv,omitempty"`
@@ -151,6 +154,12 @@ func validateServiceConfig(c serviceConfig) error {
 	}
 	if err := c.Workspaces.Validate(); err != nil {
 		return fmt.Errorf("workspaces: %w", err)
+	}
+	if err := environments.ValidateRuntimeProfiles(c.EnvironmentProfiles); err != nil {
+		return fmt.Errorf("environmentProfiles: %w", err)
+	}
+	if err := workers.ValidateProtectedProfiles(c.ProtectedProfiles); err != nil {
+		return fmt.Errorf("protectedProfiles: %w", err)
 	}
 	return nil
 }

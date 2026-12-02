@@ -114,8 +114,157 @@ func workload(name string, concurrency int, primary, secondary string) (*plan.Pl
 		}
 		nodes = append(nodes, command("verify", check, map[string]plan.Binding{"file": ref(source, "file")}, "{{file.path}}"))
 		return base(name, nodes, map[string]plan.Binding{"verification": ref("verify", "stdout")}), nil
+	case "session-oneshot-normal", "session-oneshot-stable-prefix", "session-native-reuse", "session-worker-restart", "session-long-compaction":
+		if primary == "" {
+			primary = "agent/codex"
+		}
+		if secondary == "" {
+			secondary = primary
+		}
+		return buildSessionIterativeWorkload(name, primary, secondary), nil
+	case "session-parallel-affinities":
+		if primary == "" {
+			primary = "agent/codex"
+		}
+		return buildSessionParallelWorkload(concurrency, primary), nil
 	}
 	return nil, fmt.Errorf("unknown workload %q", name)
+}
+
+func buildSessionIterativeWorkload(name, primary, secondary string) *plan.Plan {
+	irVersion := plan.CurrentIRVersion
+	var implAffinity, implPolicy, revAffinity, revPolicy string
+	stablePrefix := ""
+	switch name {
+	case "session-oneshot-normal":
+		implPolicy = plan.SessionPolicyFresh
+		revPolicy = plan.SessionPolicyFresh
+	case "session-oneshot-stable-prefix":
+		implPolicy = plan.SessionPolicyFresh
+		revPolicy = plan.SessionPolicyFresh
+		stablePrefix = "REFERENCE SPECIFICATION CONTEXT:\n" + string(raw(corpus)) + "\n\n"
+	default:
+		implAffinity = "implementer"
+		implPolicy = plan.SessionPolicyReuse
+		revAffinity = "reviewer"
+		revPolicy = plan.SessionPolicyReuse
+	}
+	rounds := 2
+	if name == "session-long-compaction" {
+		rounds = 4
+	}
+	var draftRetry *plan.RetryPolicy
+	if name == "session-worker-restart" {
+		draftRetry = &plan.RetryPolicy{Effect: "pure", MaxAttempts: 2}
+	}
+	maxIter := rounds
+	p := &plan.Plan{
+		IRVersion: irVersion,
+		Name:      "reference-" + name,
+		Root:      "root",
+		Subgraphs: map[string]plan.Subgraph{
+			"root": {
+				Nodes: []plan.Node{{
+					ID:            "iterate",
+					Kind:          plan.KindLoop,
+					InitState:     &plan.Expr{Op: "literal", Value: raw(map[string]any{"done": false, "round": 0})},
+					While:         &plan.Expr{Op: "not", Expr: &plan.Expr{Op: "field", Expr: &plan.Expr{Op: "state"}, Name: "done"}},
+					BodyRef:       "step_body",
+					StateRef:      "state",
+					MaxIterations: &maxIter,
+				}},
+				Output: map[string]plan.Binding{"state": ref("iterate", "result")},
+			},
+			"step_body": {
+				Nodes: []plan.Node{
+					{
+						ID:              "draft",
+						Kind:            plan.KindExecute,
+						Executor:        primary,
+						SessionAffinity: implAffinity,
+						SessionPolicy:   implPolicy,
+						Retry:           draftRetry,
+						Task:            stablePrefix + "Produce severity counts draft JSON for the supplied incident corpus.",
+						Inputs: map[string]plan.Binding{
+							"corpus": literal(corpus),
+							"state":  {Expr: &plan.Expr{Op: "state"}},
+						},
+						Outputs: map[string]plan.OutputDecl{"report": {Mime: "application/json"}},
+					},
+					{
+						ID:              "review",
+						Kind:            plan.KindExecute,
+						Executor:        secondary,
+						SessionAffinity: revAffinity,
+						SessionPolicy:   revPolicy,
+						Task:            stablePrefix + "Independently verify draft severity counts against the incident corpus and advance loop state.",
+						Inputs: map[string]plan.Binding{
+							"corpus": literal(corpus),
+							"draft":  ref("draft", "report"),
+							"state":  {Expr: &plan.Expr{Op: "state"}},
+						},
+						Outputs: map[string]plan.OutputDecl{"next": {Mime: "application/json"}},
+					},
+				},
+				Output: map[string]plan.Binding{"state": ref("review", "next")},
+			},
+		},
+	}
+	return p
+}
+
+func buildSessionParallelWorkload(concurrency int, primary string) *plan.Plan {
+	maxItems := 4
+	maxIter := 2
+	items := []string{"payments", "search", "identity", "storage"}
+	return &plan.Plan{
+		IRVersion: plan.CurrentIRVersion,
+		Name:      "reference-session-parallel-affinities",
+		Root:      "root",
+		Subgraphs: map[string]plan.Subgraph{
+			"root": {
+				Nodes: []plan.Node{{
+					ID:          "services",
+					Kind:        plan.KindMap,
+					Items:       &plan.Expr{Op: "literal", Value: raw(items)},
+					Key:         &plan.Expr{Op: "item"},
+					BodyRef:     "service_body",
+					Concurrency: &concurrency,
+					MaxItems:    &maxItems,
+				}},
+				Output: map[string]plan.Binding{"results": ref("services", "items")},
+			},
+			"service_body": {
+				Nodes: []plan.Node{{
+					ID:            "refine",
+					Kind:          plan.KindLoop,
+					InitState:     &plan.Expr{Op: "literal", Value: raw(map[string]any{"done": false, "round": 0})},
+					While:         &plan.Expr{Op: "not", Expr: &plan.Expr{Op: "field", Expr: &plan.Expr{Op: "state"}, Name: "done"}},
+					BodyRef:       "refine_turn",
+					StateRef:      "state",
+					MaxIterations: &maxIter,
+				}},
+				Output: map[string]plan.Binding{"summary": ref("refine", "result")},
+			},
+			"refine_turn": {
+				Nodes: []plan.Node{{
+					ID:              "analyze",
+					Kind:            plan.KindExecute,
+					Executor:        primary,
+					SessionAffinity: "analyst",
+					SessionPolicy:   plan.SessionPolicyReuse,
+					Task:            "Count incidents for the target service across iterative refinement turns.",
+					Inputs: map[string]plan.Binding{
+						"service": {Expr: &plan.Expr{Op: "item"}},
+						"corpus":  literal(corpus),
+						"state":   {Expr: &plan.Expr{Op: "state"}},
+					},
+					Outputs: map[string]plan.OutputDecl{"next": {Mime: "application/json"}},
+				}},
+				Output: map[string]plan.Binding{"state": ref("analyze", "next")},
+			},
+		},
+	}
 }
 
 const authorPrompt = `Author a runnable Muxlio Plan IR 1.0 workflow and write workflow.json. It must map over the root input array of strings, preserving order and all records, and expose the mapped records on a root output port named records. The engine unwraps single-port root and map-body outputs, so the run output is an array of the original strings. Only map and project node kinds are allowed, no executors. Use root="root", subgraphs object. Map: id="items", items={"op":"input"}, key={"op":"item"}, bodyRef="item", concurrency=2, maxItems=12. In the item subgraph use a project node id="copy", inputs={"record":{"expr":{"op":"item"}}}; subgraph output={"record":{"ref":{"node":"copy","port":"record"}}}. Root output={"records":{"ref":{"node":"items","port":"items"}}}. Include irVersion="1.0", name, root, subgraphs; omit digest. This is source generation: do not return a precomputed result.`

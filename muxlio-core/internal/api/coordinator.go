@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/muxlio/muxlio-core/internal/artifacts"
 	"github.com/muxlio/muxlio-core/internal/coordinatorlog"
 	"github.com/muxlio/muxlio-core/internal/diagnostic"
+	"github.com/muxlio/muxlio-core/internal/environments"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/telemetry"
 	"github.com/muxlio/muxlio-core/internal/workers"
@@ -23,6 +25,7 @@ const WorkerHeartbeatWindow = 90 * time.Second
 // dispatchStore is implemented by durable stores that support worker polling.
 type dispatchStore interface {
 	state.SessionQueueStore
+	GetRun(string) (*state.Run, error)
 	AssignmentRequest(string) ([]byte, error)
 	CancelAttemptWork(string) error
 	ExpireExecutingAttempt(string, time.Time) (bool, error)
@@ -51,16 +54,22 @@ type dispatchStore interface {
 type Coordinator struct {
 	// Serialize registration with heartbeat snapshots so a late heartbeat cannot
 	// restore a replaced process identity or overwrite its capacity.
-	workerMu   sync.Mutex
-	Workspaces workers.WorkspaceRegistry
-	Workspace  string
-	Context    context.Context
-	store      dispatchStore
-	Artifacts  artifacts.Driver
-	lease      time.Duration
-	heartbeat  time.Duration
-	epoch      int64
-	initErr    error
+	workerMu             sync.Mutex
+	dynamicWsMu          sync.RWMutex
+	dynamicWorkspaces    workers.WorkspaceRegistry
+	Workspaces           workers.WorkspaceRegistry
+	EnvironmentProfiles  map[string]environments.RuntimeProfile
+	EnvironmentManager   *environments.Manager
+	ProtectedProfiles    map[string]workers.ProtectedProfile
+	LiveAuthorityChecker func(string, *state.ExecutionAuthority) (*state.ExecutionAuthority, string, error)
+	Workspace            string
+	Context              context.Context
+	store                dispatchStore
+	Artifacts            artifacts.Driver
+	lease                time.Duration
+	heartbeat            time.Duration
+	epoch                int64
+	initErr              error
 }
 
 func NewCoordinator(store state.Store) *Coordinator {
@@ -70,6 +79,21 @@ func NewCoordinator(store state.Store) *Coordinator {
 		c.epoch, c.initErr = d.StartCoordinator()
 	}
 	return c
+}
+
+func (c *Coordinator) enrollmentStore() state.WorkerEnrollmentStore {
+	if c == nil || c.store == nil {
+		return nil
+	}
+	es, _ := c.store.(state.WorkerEnrollmentStore)
+	return es
+}
+
+type workerRevokedProtocolError struct{}
+
+func (workerRevokedProtocolError) Error() string { return "worker identity has been revoked" }
+func (workerRevokedProtocolError) ProtocolError() (int, string, string) {
+	return http.StatusUnauthorized, CodeWorkerRevoked, "worker identity has been revoked"
 }
 
 func (c *Coordinator) Register(req WorkerRegistration) (WorkerRegistrationResult, error) {
@@ -93,7 +117,14 @@ func (c *Coordinator) Register(req WorkerRegistration) (WorkerRegistrationResult
 		}
 		caps = append(caps, state.WorkerCapability{Name: capability.Name, Version: capability.Version, Contract: capability.Contract, Readiness: capability.Readiness})
 	}
-	if err := c.store.RegisterWorker(state.Worker{ID: req.WorkerID, InstanceID: req.InstanceID, Capacity: req.Capacity, Capabilities: caps, Labels: req.Labels, LastSeen: time.Now()}); err != nil {
+	w := state.Worker{ID: req.WorkerID, InstanceID: req.InstanceID, Capacity: req.Capacity, Capabilities: caps, Labels: req.Labels, LastSeen: time.Now()}
+	if req.authority != nil {
+		state.ConstrainWorkerByAuthority(&w, req.authority)
+	}
+	if err := c.store.RegisterWorker(w); err != nil {
+		if errors.Is(err, state.ErrEnrollmentRevoked) {
+			return WorkerRegistrationResult{}, workerRevokedProtocolError{}
+		}
 		return WorkerRegistrationResult{}, err
 	}
 	return WorkerRegistrationResult{CoordinatorEpoch: c.epoch, HeartbeatSeconds: 10}, nil
@@ -123,12 +154,20 @@ func (c *Coordinator) Heartbeat(workerID string, req WorkerHeartbeat) (WorkerHea
 				}
 				w.Capacity = *req.Capacity
 			}
+			if req.authority != nil {
+				state.ConstrainWorkerByAuthority(&w, req.authority)
+			} else if w.Authority != nil {
+				state.ConstrainWorkerByAuthority(&w, w.Authority)
+			}
 			w.Draining = req.Draining
 			w.LastSeen = time.Now()
 			if err := c.store.RenewWorkerLeases(workerID, req.Leases, w.LastSeen, w.LastSeen.Add(c.lease)); err != nil {
 				return WorkerHeartbeatResult{}, err
 			}
 			if err = c.store.RegisterWorker(w); err != nil {
+				if errors.Is(err, state.ErrEnrollmentRevoked) {
+					return WorkerHeartbeatResult{}, workerRevokedProtocolError{}
+				}
 				return WorkerHeartbeatResult{}, err
 			}
 			if err := c.acknowledgeLiveInputs(workerID, req.InputReceipts); err != nil {
@@ -223,10 +262,77 @@ func (c *Coordinator) NextAssignmentForInstance(workerID, instanceID string) (*W
 		return nil, err
 	}
 	var envelope workers.ExecuteRequest
-	if json.Unmarshal(d.Request, &envelope) == nil && envelope.QueuedAt != nil {
+	if err := contract.DecodeJSON(d.Request, &envelope); err != nil {
+		return nil, err
+	}
+	if err := c.checkDispatchAuthority(d.RunID, envelope); err != nil {
+		raw, marshallingErr := json.Marshal(workers.ExecuteResult{Error: err.Error()})
+		if marshallingErr != nil {
+			return nil, marshallingErr
+		}
+		assignment := state.Assignment{CoordinatorEpoch: c.epoch, RunID: d.RunID, ActivationID: d.ActivationID,
+			WorkerID: workerID, Generation: generation, AssignmentID: d.AssignmentID, AttemptID: d.AttemptID}
+		_, completeErr := c.store.CompleteWorkerAssignment(assignment, "failed", time.Now(), raw)
+		return nil, completeErr
+	}
+	if envelope.QueuedAt != nil {
 		telemetry.Duration(telemetry.Extract(context.Background(), envelope.TraceContext), "muxlio.queue.delay", time.Since(*envelope.QueuedAt), d.Executor)
 	}
 	return &WorkerAssignment{AssignmentID: d.AssignmentID, RunID: d.RunID, ActivationID: d.ActivationID, AttemptID: d.AttemptID, CoordinatorEpoch: c.epoch, Generation: generation, LeaseUntil: time.Now().Add(c.lease).UTC().Format(time.RFC3339), Request: json.RawMessage(d.Request)}, nil
+}
+
+func (c *Coordinator) checkDispatchAuthority(runID string, req workers.ExecuteRequest) error {
+	if req.AuthorizationRevision == "" && req.ProtectedProfileName == "" {
+		return nil
+	}
+	run, err := c.store.GetRun(runID)
+	if err != nil {
+		return err
+	}
+	if store, ok := c.store.(state.PrincipalAuthorityStore); ok {
+		identities := []string{run.CallerID}
+		if run.Authority != nil && run.Authority.GrantID != "" {
+			identities = append(identities, run.Authority.GrantID, "grant:"+run.Authority.GrantID)
+		}
+		for _, identity := range identities {
+			revoked, err := store.IsPrincipalRevoked(identity)
+			if err != nil {
+				return err
+			}
+			if revoked {
+				return state.ErrPrincipalRevoked
+			}
+		}
+	}
+	revision := run.AuthRevision
+	if c.LiveAuthorityChecker != nil {
+		_, liveRevision, err := c.LiveAuthorityChecker(run.CallerID, run.Authority)
+		if err != nil {
+			return err
+		}
+		if liveRevision != "" {
+			revision = liveRevision
+		}
+	}
+	if revision == "" && (run.Authority != nil || run.CallerID != "") {
+		revision = state.ComputeAuthRevision(run.CallerID, run.Authority == nil, run.Authority)
+	}
+	if req.AuthorizationRevision != revision {
+		return fmt.Errorf("%w: execution authority changed while queued", state.ErrAuthorityDenied)
+	}
+	if req.ProtectedProfileName != "" {
+		profile, exists := c.ProtectedProfiles[req.ProtectedProfileName]
+		if !exists || profile.Revision() != req.ProtectedProfileRevision {
+			return fmt.Errorf("%w: protected profile changed while queued", state.ErrAuthorityDenied)
+		}
+		if req.Action == "" && profile.Approval != nil && profile.Approval.Required &&
+			(req.ApprovalExpiresAt == nil || !time.Now().Before(*req.ApprovalExpiresAt)) {
+			return fmt.Errorf("%w: exact-input approval expired while queued", state.ErrAuthorityDenied)
+		}
+	} else if run.EnvironmentProfile != "" && c.EnvironmentManager != nil {
+		return c.EnvironmentManager.CheckEnvironmentLiveForDispatch(runID)
+	}
+	return nil
 }
 
 func (c *Coordinator) Complete(workerID string, req WorkerCompletion) error {
@@ -247,7 +353,26 @@ func (c *Coordinator) Complete(workerID string, req WorkerCompletion) error {
 	if err := req.RemoteAccounting.Validate(); err != nil {
 		return invalidCompletionError{message: "invalid remote completion accounting: " + err.Error()}
 	}
-	result := workers.ExecuteResult{OutputErrors: req.OutputErrors, AcknowledgedInputs: req.AcknowledgedInputs, Outputs: req.Outputs, Logs: req.Logs, Accounting: req.Accounting, RemoteAccounting: req.RemoteAccounting, Session: req.Session, SessionID: req.SessionID, Reconciliation: req.Reconciliation, RemoteTask: req.RemoteTask, ExecutionDurationMS: req.ExecutionDurationMS, WorkerStartedAt: req.WorkerStartedAt, Availability: req.Availability}
+	result := workers.ExecuteResult{OutputErrors: req.OutputErrors, AcknowledgedInputs: req.AcknowledgedInputs, Outputs: req.Outputs, Logs: req.Logs, Accounting: req.Accounting, RemoteAccounting: req.RemoteAccounting, Session: req.Session, SessionUnavailable: req.SessionUnavailable, TurnCompleted: req.TurnCompleted, FirstOutputAt: req.FirstOutputAt, SessionID: req.SessionID, Reconciliation: req.Reconciliation, RemoteTask: req.RemoteTask, ExecutionDurationMS: req.ExecutionDurationMS, WorkerStartedAt: req.WorkerStartedAt, Availability: req.Availability}
+	if result.Session != nil && (result.Session.OwnerWorker == "" || result.Session.OwnerEnvironment == "") {
+		cp := *result.Session
+		if cp.OwnerWorker == "" {
+			cp.OwnerWorker = workerID
+		}
+		if cp.OwnerEnvironment == "" {
+			if liveWorkers, lwErr := c.store.ListWorkers(time.Now().Add(-c.heartbeat)); lwErr == nil {
+				for _, w := range liveWorkers {
+					if w.ID == workerID {
+						if envLbl := w.Labels[workers.SessionEnvironmentLabel]; envLbl != "" {
+							cp.OwnerEnvironment = envLbl
+						}
+						break
+					}
+				}
+			}
+		}
+		result.Session = &cp
+	}
 	if req.Error != nil {
 		result.Error = req.Error.Message
 	}
@@ -260,6 +385,13 @@ func (c *Coordinator) Complete(workerID string, req WorkerCompletion) error {
 		result.Error = "worker assignment " + req.State
 	}
 	if req.State == "succeeded" {
+		if req.scopedWorker && c.Artifacts != nil {
+			if as, ok := c.store.(state.AssignmentArtifactStore); ok {
+				if err := as.VerifyAssignmentCommittedArtifacts(workerID, req.AssignmentID, req.Generation, collectOutputDigests(req.Outputs)); err != nil {
+					return invalidCompletionError{message: err.Error()}
+				}
+			}
+		}
 		if err := workers.VerifyOutputArtifacts(c.Artifacts, req.Outputs); err != nil {
 			return invalidCompletionError{message: err.Error()}
 		}
@@ -279,11 +411,22 @@ func (c *Coordinator) Complete(workerID string, req WorkerCompletion) error {
 	if req.State != "succeeded" && req.State != "failed" && req.State != "cancelled" {
 		return invalidCompletionError{message: "invalid worker completion state"}
 	}
-	if len(result.AcknowledgedInputs) > 0 {
-		persisted, err := c.assignmentRequest(req.AssignmentID)
+	if req.EvidenceOnly && (req.State != "failed" || !req.TurnCompleted || result.Session == nil ||
+		len(req.Outputs) != 0 || req.Accounting != nil || len(req.AcknowledgedInputs) != 0) {
+		return invalidCompletionError{message: "invalid recovered session evidence"}
+	}
+	var persisted *workers.ExecuteRequest
+	if result.Session != nil || result.SessionUnavailable || result.TurnCompleted || len(result.AcknowledgedInputs) > 0 {
+		persisted, err = c.assignmentRequest(req.AssignmentID)
 		if err != nil {
 			return err
 		}
+	}
+	if result.SessionUnavailable && (persisted == nil || persisted.Session == nil || persisted.Session.Mode != "create" ||
+		!persisted.Session.AllowStateless || result.Session != nil || result.TurnCompleted || result.SessionID != "" || len(result.AcknowledgedInputs) > 0) {
+		return invalidCompletionError{message: "stateless fallback does not match an optional session assignment"}
+	}
+	if len(result.AcknowledgedInputs) > 0 {
 		if persisted == nil || persisted.Session == nil || persisted.Session.Mode != "resume" || persisted.Session.Handle == nil {
 			return invalidCompletionError{message: "input acknowledgment requires a resumed session assignment"}
 		}
@@ -291,41 +434,45 @@ func (c *Coordinator) Complete(workerID string, req WorkerCompletion) error {
 			return invalidCompletionError{message: err.Error()}
 		}
 	}
-	// Persist the receipt before publishing a result to the interpreter. Recovery
-	// must never observe the result without the corresponding worker measurement.
-	// The store validates receipt identity even for late or revoked assignments.
+	var receipt *state.SessionTurnReceipt
+	if persisted != nil && persisted.Session != nil && persisted.SessionLogicalKey != "" && result.Session != nil {
+		if err := result.Session.Validate(); err != nil || result.Session.OwnerWorker != workerID ||
+			result.Session.Executor != persisted.Executor ||
+			(persisted.Session.Handle != nil && !result.Session.Equal(*persisted.Session.Handle)) {
+			return invalidCompletionError{message: "session completion does not match the assigned session"}
+		}
+		receipt = &state.SessionTurnReceipt{
+			AttemptID: req.AttemptID, RunID: req.RunID, ActivationID: req.ActivationID,
+			SessionGeneration: persisted.Session.Generation, TurnNumber: persisted.Session.TurnNumber,
+			Mode: persisted.Session.Mode, LogicalKey: persisted.SessionLogicalKey, AssignmentID: req.AssignmentID, AssignmentGeneration: req.Generation,
+			CoordinatorEpoch: req.CoordinatorEpoch, WorkerID: workerID, Executor: persisted.Executor,
+			Handle: result.Session, ProviderCompleted: result.TurnCompleted || req.State == "succeeded",
+			FirstOutputAt: result.FirstOutputAt, RecordedAt: time.Now().UTC(),
+		}
+	}
+	if req.EvidenceOnly && receipt == nil {
+		return invalidCompletionError{message: "recovered evidence requires an assigned managed session"}
+	}
 	if err := c.recordExecutionDuration(assignment, req.ExecutionDurationMS); err != nil {
 		return err
 	}
 	if req.CoordinatorEpoch != c.epoch {
-		known, err := c.store.LookupWorkerAssignment(workerID, req.AssignmentID)
-		if err != nil {
-			return err
-		}
-		if known == nil || known.RunID != req.RunID || known.ActivationID != req.ActivationID || known.AttemptID != req.AttemptID || (known.Generation != req.Generation && !(known.State == "uncertain" && known.Generation == req.Generation+1)) {
-			return staleAssignmentError{}
-		}
-		return c.recordDiagnosticCompletion(assignment, req.State, raw)
+		return c.reconcileWorkerSessionEvidence(assignment, req.State, raw, receipt)
 	}
 	ok, err := c.store.CompleteWorkerAssignment(assignment, req.State, time.Now(), raw)
 	if err != nil {
 		return err
 	}
 	if ok {
-		// The receipt is durable even if Execute's caller disconnected. Publish
-		// session delivery status before acknowledging this completion; retries
-		// repair an interruption between the two writes.
-		if result.Session != nil || len(result.AcknowledgedInputs) > 0 {
-			persisted, err := c.assignmentRequest(req.AssignmentID)
-			if err != nil {
-				return err
-			}
-			if persisted != nil {
-				return c.applySessionInputResult(*persisted, result)
-			}
+		if persisted != nil && (result.Session != nil || len(result.AcknowledgedInputs) > 0) {
+			return c.applySessionInputResult(*persisted, result)
 		}
 		return nil
 	}
+	if receipt != nil && receipt.ProviderCompleted {
+		return c.reconcileWorkerSessionEvidence(assignment, req.State, raw, receipt)
+	}
+
 	if req.State == "cancelled" {
 		// This receipt confirms executor return, separately from revocation intent.
 		// It makes no claim about completion or rollback of external effects.
@@ -344,6 +491,41 @@ func (c *Coordinator) Complete(workerID string, req WorkerCompletion) error {
 		return c.recordDiagnosticCompletion(assignment, req.State, raw)
 	}
 	return staleAssignmentError{}
+}
+
+// A fenced assignment can prove its conversation advanced. Its workflow
+// outputs and accounting still belong to the fenced dispatch and are not adopted.
+func (c *Coordinator) reconcileWorkerSessionEvidence(a state.Assignment, terminal string, raw []byte, receipt *state.SessionTurnReceipt) error {
+	known, err := c.store.LookupWorkerAssignment(a.WorkerID, a.AssignmentID)
+	if err != nil {
+		return err
+	}
+	if known == nil || known.RunID != a.RunID || known.ActivationID != a.ActivationID ||
+		known.AttemptID != a.AttemptID || known.CoordinatorEpoch != a.CoordinatorEpoch ||
+		(known.Generation != a.Generation && !(known.State == "uncertain" && known.Generation == a.Generation+1)) {
+		return staleAssignmentError{}
+	}
+	if receipt != nil && receipt.ProviderCompleted && known.State == "uncertain" {
+		if store, ok := c.store.(state.SessionBindingStore); ok {
+			bindings, err := store.ListSessionBindings(a.RunID)
+			if err != nil {
+				return err
+			}
+			for _, binding := range bindings {
+				if binding.LogicalKey != receipt.LogicalKey || binding.InFlightAttemptID != a.AttemptID || binding.Generation != receipt.SessionGeneration ||
+					binding.LastCommittedTurn+1 != receipt.TurnNumber ||
+					binding.InFlightAssignmentID != a.AssignmentID || binding.InFlightGeneration != a.Generation {
+					continue
+				}
+				receipt.LogicalKey = binding.LogicalKey
+				if err := store.RecordSessionTurnReceipt(*receipt); err != nil {
+					return err
+				}
+				break
+			}
+		}
+	}
+	return c.recordDiagnosticCompletion(a, terminal, raw)
 }
 
 func (c *Coordinator) recordExecutionDuration(a state.Assignment, duration *int64) error {
@@ -381,6 +563,13 @@ func (c *Coordinator) AppendWorkerLog(workerID string, req WorkerLogAppend) erro
 		ref := req.Snapshot
 		if c.Artifacts == nil || ref.Name == "" || len(ref.Name) > 256 || ref.Size < 0 || ref.Size > 4<<20 || len(ref.Mime) > 256 {
 			return errors.New("invalid artifact snapshot")
+		}
+		if req.scopedWorker {
+			if as, ok := c.store.(state.AssignmentArtifactStore); ok {
+				if err := as.VerifyAssignmentCommittedArtifacts(workerID, req.AssignmentID, req.Generation, []string{ref.Digest}); err != nil {
+					return invalidCompletionError{message: err.Error()}
+				}
+			}
 		}
 		stream, stored, err := c.Artifacts.GetStream(context.Background(), ref.Digest)
 		if err != nil {
@@ -617,6 +806,23 @@ func (c *Coordinator) Execute(req workers.ExecuteRequest) (workers.ExecuteResult
 		}
 		return result, true, err
 	}
+	readSessionEvidence := func() (workers.ExecuteResult, bool, error) {
+		session := guarded.Session
+		store, ok := c.store.(state.SessionBindingStore)
+		if !ok || session == nil || guarded.SessionLogicalKey == "" {
+			return workers.ExecuteResult{}, false, nil
+		}
+		receipt, err := store.GetSessionTurnReceipt(req.AttemptID)
+		if err != nil || receipt == nil || !receipt.ProviderCompleted || receipt.Handle == nil ||
+			receipt.RunID != req.RunID || receipt.ActivationID != req.ActivationID || receipt.LogicalKey != guarded.SessionLogicalKey ||
+			receipt.SessionGeneration != session.Generation || receipt.TurnNumber != session.TurnNumber {
+			return workers.ExecuteResult{}, false, err
+		}
+		return workers.ExecuteResult{
+			Session: receipt.Handle, TurnCompleted: true, FirstOutputAt: receipt.FirstOutputAt,
+			Error: "provider turn completed, but workflow outputs were unavailable during worker recovery",
+		}, true, nil
+	}
 	if r, found, err := read(); found || err != nil {
 		return r, err
 	}
@@ -627,6 +833,9 @@ func (c *Coordinator) Execute(req workers.ExecuteRequest) (workers.ExecuteResult
 		return workers.ExecuteResult{}, err
 	}
 	if uncertain && (req.Effect != "" || req.Session != nil) && req.Action != "reconcile" {
+		if r, found, err := readSessionEvidence(); found || err != nil {
+			return r, err
+		}
 		return workers.ExecuteResult{}, workers.UncertainExecutionError{}
 	}
 	// If the previous attempt has an uncertain or expired assignment, do NOT
@@ -634,7 +843,7 @@ func (c *Coordinator) Execute(req workers.ExecuteRequest) (workers.ExecuteResult
 	// effect. Instead, poll until the worker reconnects and delivers its result
 	// or the context is cancelled. This satisfies the durable-resume contract:
 	// the engine waits for reconciliation without replaying effectful work.
-	if (req.Action == "reconcile" || req.Session != nil) && !reattaching {
+	if (req.Action == "reconcile" || (req.Session != nil && req.Session.Mode == "create")) && !reattaching {
 		candidates, err := c.store.ListWorkers(time.Now().Add(-c.heartbeat))
 		if err != nil {
 			return workers.ExecuteResult{}, err
@@ -651,7 +860,7 @@ func (c *Coordinator) Execute(req workers.ExecuteRequest) (workers.ExecuteResult
 		}
 	}
 	if !uncertain {
-		if err := c.EnqueueDispatch(state.Dispatch{AssignmentID: req.AttemptID, RunID: req.RunID, ActivationID: req.ActivationID, AttemptID: req.AttemptID, Executor: req.Executor, Request: raw}); err != nil {
+		if err := c.EnqueueDispatch(state.Dispatch{AssignmentID: req.AttemptID, RunID: req.RunID, ActivationID: req.ActivationID, AttemptID: req.AttemptID, Executor: req.Executor, Request: raw, ArtifactInputCeiling: guarded.ArtifactInputCeiling}); err != nil {
 			return workers.ExecuteResult{}, err
 		}
 		persisted, err := c.assignmentRequest(req.AttemptID)
@@ -703,6 +912,9 @@ func (c *Coordinator) Execute(req workers.ExecuteRequest) (workers.ExecuteResult
 			}
 			if stillUncertain {
 				if (req.Effect != "" || req.Session != nil) && req.Action != "reconcile" {
+					if r, found, err := readSessionEvidence(); found || err != nil {
+						return r, err
+					}
 					return workers.ExecuteResult{}, workers.UncertainExecutionError{}
 				}
 				// Worker may already have run the step; wait for reconciliation.

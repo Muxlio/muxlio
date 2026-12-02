@@ -1,15 +1,22 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"strings"
+	"time"
+
+	"github.com/muxlio/muxlio-core/internal/state"
 )
 
 // Caller is the authenticated identity propagated to handlers via request
@@ -18,9 +25,17 @@ import (
 // AccessGrant sets Permissions to its granted scope; handlers enforce any
 // additional permissions required by the resource (e.g. an input request).
 type Caller struct {
-	ID          string
-	IsAdmin     bool
-	Permissions []string
+	ID                       string
+	GrantID                  string
+	ScopedGrant              bool
+	WorkerID                 string
+	WorkerAuthority          *state.WorkerAuthority
+	SubmissionAuthority      *state.ExecutionAuthority
+	TrustedWorker            bool
+	AssignmentArtifactScoped bool
+	StaticArtifactDigests    []string
+	IsAdmin                  bool
+	Permissions              []string
 }
 
 // HasPermission reports whether the caller holds the given permission. Admin
@@ -115,20 +130,103 @@ func WithAuth(handler http.Handler, clientToken, workerToken string, grants ...A
 		}
 		identity := fmt.Sprintf("credential:%x", sha256.Sum256([]byte(tok)))
 		loopback := requestFromLoopback(r)
+		enrollStore := enrollmentStoreFromHandler(handler)
+		revStore := principalAuthorityStoreFromHandler(handler)
+
+		// Single-use bootstrap redemption authenticates the bootstrap credential inside its handler.
+		if r.URL.Path == "/v1/workers/enroll/redeem" && r.Method == http.MethodPost {
+			downstream.ServeHTTP(w, withCaller(r, Caller{ID: "bootstrap-redeem"}))
+			return
+		}
+
 		if r.URL.Path == workspaceCatalogPath && tokenMatches(tok, workerToken) {
 			writeError(w, http.StatusForbidden, CodeUnauthorized, "worker token cannot access the workspace catalog")
 			return
 		}
 		for _, grant := range grants {
 			if tokenMatches(tok, grant.Token) {
+				if grant.WorkerID != "" && enrollStore != nil {
+					if revoked, revErr := enrollStore.IsWorkerRevoked(grant.WorkerID); revErr == nil && revoked {
+						writeError(w, http.StatusUnauthorized, CodeWorkerRevoked, "worker identity has been revoked")
+						return
+					}
+				}
+				if revStore != nil {
+					if revoked, revErr := revStore.IsPrincipalRevoked(identity); revErr == nil && revoked {
+						writeError(w, http.StatusUnauthorized, CodeAuthorityRevoked, "submitting principal has been revoked")
+						return
+					}
+					if grant.GrantID != "" {
+						if revoked, revErr := revStore.IsPrincipalRevoked("grant:" + grant.GrantID); revErr == nil && revoked {
+							writeError(w, http.StatusUnauthorized, CodeAuthorityRevoked, "access grant has been revoked")
+							return
+						}
+						if revoked, revErr := revStore.IsPrincipalRevoked(grant.GrantID); revErr == nil && revoked {
+							writeError(w, http.StatusUnauthorized, CodeAuthorityRevoked, "access grant has been revoked")
+							return
+						}
+					}
+				}
 				if grant.active() && ((r.URL.Path == "/v1/auth" && r.Method == http.MethodGet) || grant.authorize(r)) {
-					downstream.ServeHTTP(w, withCaller(r, Caller{ID: identity, Permissions: grant.Permissions}))
+					scopedArtifact := grant.WorkerID != "" && strings.HasPrefix(r.URL.Path, "/v1/artifacts/") && !grant.authorizeStaticArtifact(r)
+					var subAuth *state.ExecutionAuthority
+					if grant.SubmissionAuthority != nil {
+						norm := grant.SubmissionAuthority.Normalized()
+						if norm.GrantID == "" && grant.GrantID != "" {
+							norm.GrantID = grant.GrantID
+						}
+						subAuth = &norm
+					} else if grant.permits("submit") {
+						subAuth = &state.ExecutionAuthority{GrantID: grant.GrantID}
+					}
+					if subAuth != nil {
+						subAuth.AllowedArtifactDigests = grant.AuthorizedArtifactInputs()
+					}
+					downstream.ServeHTTP(w, withCaller(r, Caller{
+						ID:                       identity,
+						GrantID:                  grant.GrantID,
+						ScopedGrant:              true,
+						WorkerID:                 grant.WorkerID,
+						WorkerAuthority:          grant.Authority,
+						SubmissionAuthority:      subAuth,
+						AssignmentArtifactScoped: scopedArtifact,
+						StaticArtifactDigests:    append([]string(nil), grant.ArtifactDigests...),
+						Permissions:              grant.Permissions,
+					}))
 				} else {
 					writeError(w, http.StatusForbidden, CodeUnauthorized, "credential does not authorize this resource or operation")
 				}
 				return
 			}
 		}
+
+		if tok != "" && enrollStore != nil {
+			enrollment, authErr := enrollStore.AuthenticateEnrolledWorker(hashWorkerCredential(tok), time.Now())
+			if authErr == nil {
+				if authorizeEnrolledWorkerRequest(r, enrollment.WorkerID) {
+					authCopy := enrollment.Authority
+					downstream.ServeHTTP(w, withCaller(r, Caller{
+						ID:                       "worker:" + enrollment.WorkerID,
+						WorkerID:                 enrollment.WorkerID,
+						WorkerAuthority:          &authCopy,
+						AssignmentArtifactScoped: strings.HasPrefix(r.URL.Path, "/v1/artifacts/"),
+						Permissions:              []string{"worker"},
+					}))
+				} else {
+					writeError(w, http.StatusForbidden, CodeUnauthorized, "enrolled worker credential does not authorize this resource or operation")
+				}
+				return
+			}
+			if errors.Is(authErr, state.ErrEnrollmentRevoked) {
+				writeError(w, http.StatusUnauthorized, CodeWorkerRevoked, "worker identity has been revoked")
+				return
+			}
+			if errors.Is(authErr, state.ErrEnrollmentExpired) {
+				writeError(w, http.StatusUnauthorized, CodeUnauthorized, "worker credential has expired")
+				return
+			}
+		}
+
 		if clientToken == "" && workerToken == "" && len(grants) == 0 && loopback && LocalCredentialRequest(r) && tok == "" && r.URL.Path != workspaceCatalogPath {
 			downstream.ServeHTTP(w, withCaller(r, Caller{ID: "local-operator", IsAdmin: true}))
 			return
@@ -136,12 +234,22 @@ func WithAuth(handler http.Handler, clientToken, workerToken string, grants ...A
 		switch {
 		case isWorkerProtocolPath(r.URL.Path, r.Method):
 			if authorizeWorkerProtocol(tok, clientToken, workerToken, loopback) {
-				downstream.ServeHTTP(w, withCaller(r, Caller{IsAdmin: loopback && tokenMatches(tok, clientToken)}))
+				isAdmin := loopback && tokenMatches(tok, clientToken)
+				if !isAdmin && enrollStore != nil {
+					if pathWorkerID := workerIDFromProtocolPath(r.URL.Path); pathWorkerID != "" {
+						if revoked, revErr := enrollStore.IsWorkerRevoked(pathWorkerID); revErr == nil && revoked {
+							writeError(w, http.StatusUnauthorized, CodeWorkerRevoked, "worker identity has been revoked")
+							return
+						}
+					}
+				}
+				downstream.ServeHTTP(w, withCaller(r, Caller{ID: identity, IsAdmin: isAdmin, TrustedWorker: !isAdmin}))
 				return
 			}
 		case strings.HasPrefix(r.URL.Path, "/v1/artifacts/"):
 			if authorizeArtifacts(tok, clientToken, workerToken, r.Method, r.URL.Path) {
-				downstream.ServeHTTP(w, withCaller(r, Caller{IsAdmin: tokenMatches(tok, clientToken)}))
+				isAdmin := tokenMatches(tok, clientToken)
+				downstream.ServeHTTP(w, withCaller(r, Caller{ID: identity, IsAdmin: isAdmin, TrustedWorker: !isAdmin}))
 				return
 			}
 		default:
@@ -311,4 +419,65 @@ func requestAddress(host string) netip.Addr {
 		return netip.Addr{}
 	}
 	return addr.Unmap()
+}
+
+type enrollmentStoreProvider interface {
+	enrollmentStore() state.WorkerEnrollmentStore
+}
+
+func enrollmentStoreFromHandler(h http.Handler) state.WorkerEnrollmentStore {
+	if p, ok := h.(enrollmentStoreProvider); ok {
+		return p.enrollmentStore()
+	}
+	return nil
+}
+
+func workerIDFromProtocolPath(path string) string {
+	if path == "/v1/workers/register" || !strings.HasPrefix(path, "/v1/workers/") {
+		return ""
+	}
+	rest := strings.TrimPrefix(path, "/v1/workers/")
+	parts := strings.Split(rest, "/")
+	if len(parts) > 0 {
+		return parts[0]
+	}
+	return ""
+}
+
+func authorizeEnrolledWorkerRequest(r *http.Request, workerID string) bool {
+	if workerID == "" {
+		return false
+	}
+	if r.URL.Path == "/v1/auth" && r.Method == http.MethodGet {
+		return true
+	}
+	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/workers/") {
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/workers/"), "/")
+		if len(parts) == 3 && parts[1] == "credentials" && parts[2] == "renew" {
+			return parts[0] == workerID
+		}
+	}
+	if isWorkerProtocolPath(r.URL.Path, r.Method) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/workers/register" {
+			raw, err := io.ReadAll(io.LimitReader(r.Body, (4<<20)+1))
+			r.Body.Close()
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			var registration WorkerRegistration
+			return err == nil && len(raw) <= 4<<20 && json.Unmarshal(raw, &registration) == nil && registration.WorkerID == workerID
+		}
+		return workerIDFromProtocolPath(r.URL.Path) == workerID
+	}
+	if strings.HasPrefix(r.URL.Path, "/v1/artifacts/") && hasAssignmentArtifactScope(r) {
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/"), "/")
+		if len(parts) == 2 {
+			return r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodPut
+		}
+		if len(parts) == 3 && parts[2] == "transfer" {
+			return r.Method == http.MethodGet
+		}
+		if len(parts) == 3 && parts[2] == "finalize" {
+			return r.Method == http.MethodPost
+		}
+	}
+	return false
 }

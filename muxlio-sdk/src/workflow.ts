@@ -24,7 +24,7 @@
 
 import { z } from 'zod';
 import type { AppendableCollection, ExecutorRequirements, Binding, Expr, JSONSchema, OutputDecl, Plan, RetryPolicy, Subgraph } from './types.js';
-import { computeDigest, externalDependencies } from './builder.js';
+import { computeDigest, externalDependencies, assertValidSessionRequirements, assertValidPlanSessionAffinity } from './builder.js';
 import { assertNoLiteralCredentials } from './security.js';
 import { isAuthored } from './authored.js';
 
@@ -359,6 +359,7 @@ export function task<TOutputs extends TaskOutputSchema = {}>(
   def: TaskDefinition<TOutputs>,
 ): TaskDef<TOutputs>;
 export function task(def: TaskDefinition): TaskDef {
+  assertValidSessionRequirements(def);
   if (def.executor === 'command') {
     return { __isTaskDef: true, def: { ...def, outputs: { ...commandOutputs, ...def.outputs } } };
   }
@@ -767,6 +768,7 @@ function compileStepExecute<TOutputs extends TaskOutputSchema>(
   options: StepOptions | undefined,
 ): StepResult<TOutputs> {
   const def = taskDef.def;
+  assertValidSessionRequirements(def);
   state.requiredExecutors.add(def.executor);
   for (const fe of def.fallbackExecutors ?? []) state.requiredExecutors.add(fe);
 
@@ -808,6 +810,8 @@ function compileStepExecute<TOutputs extends TaskOutputSchema>(
     requiredCapabilities: def.requiredCapabilities,
     session: def.session,
     sessionId: def.sessionId,
+    sessionAffinity: def.sessionAffinity,
+    sessionPolicy: def.sessionPolicy,
     remoteTask: def.remoteTask,
     workspaceMode: def.workspaceMode,
     concurrencyKeys: def.concurrencyKeys,
@@ -1275,6 +1279,7 @@ function compileWorkflowPlan<TInput extends z.ZodTypeAny | JSONSchema>(
   };
 
   assertNoLiteralCredentials(plan);
+  assertValidPlanSessionAffinity(plan);
   plan.digest = computeDigest(plan);
 
   return plan;

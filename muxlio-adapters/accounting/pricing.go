@@ -169,6 +169,63 @@ func EstimateAPIEquivalent(c Catalog, q PriceRequest) (PriceResult, error) {
 	return PriceResult{Amount: amount, CatalogID: c.ID, RuleID: rule.RuleID}, nil
 }
 
+// CounterfactualComparison compares actual API-equivalent cost (including cache
+// write premiums and cache read discounts) against the same-token uncached
+// counterfactual at the identical pinned catalog and served model rule.
+type CounterfactualComparison struct {
+	ActualAPIEquivalent    contract.Amount `json:"actualApiEquivalent"`
+	UncachedCounterfactual contract.Amount `json:"uncachedCounterfactual"`
+	DeltaFromUncached      contract.Amount `json:"deltaFromUncached"`
+	CatalogID              string          `json:"catalogId"`
+	RuleID                 string          `json:"ruleId"`
+	PricingNote            string          `json:"pricingNote"`
+}
+
+// EstimateUncachedCounterfactual prices the exact same total input, output,
+// reasoning, and extra charges at the pinned model rule as if zero tokens were
+// cache-read or cache-written. All completeness and served-model checks still apply.
+func EstimateUncachedCounterfactual(c Catalog, q PriceRequest) (PriceResult, error) {
+	if _, err := EstimateAPIEquivalent(c, q); err != nil {
+		return PriceResult{}, err
+	}
+	zero := int64(0)
+	uncachedReq := q
+	uncachedReq.CacheRead = &zero
+	uncachedReq.CacheWrite = &zero
+	return EstimateAPIEquivalent(c, uncachedReq)
+}
+
+// CompareUncachedCounterfactual computes both actual API-equivalent cost and
+// the same-token uncached counterfactual at a pinned catalog rule.
+// DeltaFromUncached = ActualAPIEquivalent - UncachedCounterfactual (negative
+// indicates net discount from cache reads; positive indicates net premium from
+// cache writes). Never claim this represents subscription billing charges.
+func CompareUncachedCounterfactual(c Catalog, q PriceRequest) (CounterfactualComparison, error) {
+	actual, err := EstimateAPIEquivalent(c, q)
+	if err != nil {
+		return CounterfactualComparison{}, err
+	}
+	zero := int64(0)
+	uncachedReq := q
+	uncachedReq.CacheRead = &zero
+	uncachedReq.CacheWrite = &zero
+	uncached, err := EstimateAPIEquivalent(c, uncachedReq)
+	if err != nil {
+		return CounterfactualComparison{}, err
+	}
+	actualRat, _ := new(big.Rat).SetString(string(actual.Amount))
+	uncachedRat, _ := new(big.Rat).SetString(string(uncached.Amount))
+	delta := roundHalfEven18(new(big.Rat).Sub(actualRat, uncachedRat))
+	return CounterfactualComparison{
+		ActualAPIEquivalent:    actual.Amount,
+		UncachedCounterfactual: uncached.Amount,
+		DeltaFromUncached:      delta,
+		CatalogID:              actual.CatalogID,
+		RuleID:                 actual.RuleID,
+		PricingNote:            "API-equivalent counterfactual at pinned catalog rates; does not represent subscription billing charges.",
+	}, nil
+}
+
 func roundHalfEven18(value *big.Rat) contract.Amount {
 	negative := value.Sign() < 0
 	if negative {

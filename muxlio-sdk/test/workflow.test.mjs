@@ -257,3 +257,65 @@ test('unknown step output port fails at compile time', () => {
     }).plan;
   }, /not declared on step/);
 });
+
+test('sessionAffinity and sessionPolicy compile to IR 1.0 and reject conflicts or ambiguous order', () => {
+  const implement = task({
+    executor: 'agent/any',
+    sessionAffinity: 'implementer',
+    outputs: { notes: z.string() },
+  });
+  const fix = task({
+    executor: 'agent/any',
+    sessionAffinity: 'implementer',
+    sessionPolicy: 'required',
+    outputs: { notes: z.string() },
+  });
+  const review = task({
+    executor: 'agent/any',
+    sessionPolicy: 'fresh',
+    outputs: { ok: z.boolean() },
+  });
+
+  const { plan } = workflow('session-affinity-ordered', {
+    build: ({ step }) => {
+      const impl = step('implement', implement, {});
+      const rev = step('review', review, { notes: impl.notes });
+      step('fix', fix, { notes: impl.notes }, { after: rev });
+    },
+  });
+  assert.equal(plan.irVersion, '1.0');
+  const nodes = plan.subgraphs.root.nodes;
+  assert.equal(nodes[0].sessionAffinity, 'implementer');
+  assert.equal(nodes[1].sessionPolicy, 'fresh');
+  assert.equal(nodes[2].sessionAffinity, 'implementer');
+  assert.equal(nodes[2].sessionPolicy, 'required');
+
+  // Ambiguous unordered sibling steps sharing sessionAffinity must be rejected.
+  assert.throws(() => {
+    workflow('unordered-affinity', {
+      build: ({ step }) => {
+        step('first', implement, {});
+        step('second', fix, {});
+      },
+    }).plan;
+  }, /ambiguous execution order/);
+
+  // Explicit legacy session and automatic sessionAffinity cannot be combined.
+  assert.throws(() => {
+    task({
+      executor: 'agent/codex',
+      sessionAffinity: 'implementer',
+      session: { mode: 'create' },
+    });
+  }, /cannot be combined/);
+
+  // sessionAffinity + fresh is contradictory.
+  assert.throws(() => {
+    task({
+      executor: 'agent/codex',
+      sessionAffinity: 'implementer',
+      sessionPolicy: 'fresh',
+    });
+  }, /cannot be combined with sessionPolicy "fresh"/);
+});
+

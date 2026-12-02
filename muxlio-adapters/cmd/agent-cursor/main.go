@@ -73,8 +73,18 @@ func main() {
 	if err != nil {
 		adapter.Fail("agent-cursor: %v", err)
 	}
+	var sessionRunnerVersion string
 	args, err := adapter.AuthorizeRunner(req, cli, func(p *contract.AuthorizationPolicy, version string) ([]string, error) {
-		return invocationArgs(p, version, model, req.WorkDir, prompt)
+		sessionRunnerVersion = version
+		resumeID, err := adapter.NativeResumeID(req, version)
+		if err != nil {
+			return nil, err
+		}
+		args, err := invocationArgs(p, version, model, req.WorkDir, prompt)
+		if err != nil {
+			return nil, err
+		}
+		return sessionInvocationArgs(args, resumeID), nil
 	})
 	if err != nil {
 		adapter.Fail("agent-cursor: %v", err)
@@ -100,6 +110,8 @@ func main() {
 	usageSequence := 0
 	conversationID := ""
 	conversationConflict := false
+	nativeID := ""
+	var sessionErr error
 	accountingRecorder := adapter.NewTokenRecorder("cursor-stream")
 	if model != "" {
 		_ = accountingRecorder.ReportModel(model, "requested", "adapter-params")
@@ -107,6 +119,7 @@ func main() {
 	var stdoutDiagnostics adapter.BoundedBuffer
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+stream:
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		_, _ = stdoutDiagnostics.Write(line)
@@ -125,6 +138,11 @@ func main() {
 		switch eventType {
 		case "system":
 			if id := cursorConversation(event); id != "" {
+				sessionErr = adapter.ObserveNativeSessionID(req, &nativeID, id)
+				if sessionErr != nil {
+					_ = cmd.Process.Kill()
+					break stream
+				}
 				if conversationID != "" && conversationID != id {
 					conversationConflict = true
 				}
@@ -185,13 +203,19 @@ func main() {
 	}
 	waitErr := cmd.Wait()
 	finishedAt := time.Now().UTC()
-	session := contract.AccountingSession{ID: conversationID, Provider: "cursor", Source: "cursor-init", Version: version, StartedAt: startedAt.Format(time.RFC3339Nano), FinishedAt: finishedAt.Format(time.RFC3339Nano), Principal: billing.principal(), Isolated: !conversationConflict}
+	freshConversation := req.Session == nil || req.Session.Mode == "create"
+	session := contract.AccountingSession{ID: conversationID, Provider: "cursor", Source: "cursor-init", Version: version, StartedAt: startedAt.Format(time.RFC3339Nano), FinishedAt: finishedAt.Format(time.RFC3339Nano), Principal: billing.principal(), Isolated: freshConversation && !conversationConflict}
 	costKey := contract.AccountingKey{Kind: "cost", Currency: "USD", Basis: "provider-metered"}
 	if conversationID != "" && !conversationConflict {
 		if err := accountingRecorder.ReportSession(session); err != nil {
 			_ = accountingRecorder.SetCoverage(costKey, "unknown", "conversation-identity-invalid")
 		} else {
-			recoverCursorCosts(accountingRecorder, billing, session)
+			// Conversation-level totals cannot be attributed to a resumed turn.
+			if freshConversation {
+				recoverCursorCosts(accountingRecorder, billing, session)
+			} else {
+				_ = accountingRecorder.SetCoverage(costKey, "unknown", "conversation-cost-not-turn-scoped")
+			}
 		}
 	} else {
 		_ = accountingRecorder.SetCoverage(costKey, "unknown", "conversation-identity-unavailable")
@@ -203,6 +227,10 @@ func main() {
 		resp := adapter.Response{Error: message, Logs: diagnostics.String(), Accounting: finalAccounting}
 		resp.Availability = adapter.ClassifyAuthenticationFailure(message, diagnostics.String()+"\n"+stdoutDiagnostics.String())
 		_ = adapter.WriteResponse(resp)
+	}
+	if sessionErr != nil {
+		fail("agent-cursor: %v", sessionErr)
+		return
 	}
 	if readErr != nil {
 		fail("agent-cursor: reading stream: %v", readErr)
@@ -221,6 +249,12 @@ func main() {
 		return
 	}
 
+	handle, err := adapter.NativeSessionResult(req, sessionRunnerVersion, nativeID)
+	if err != nil {
+		fail("agent-cursor: %v", err)
+		return
+	}
+
 	// Collect declared outputs. Scalar ports (no file path) are returned as
 	// parsed JSON values; file-artifact ports as {mime, path, data} maps.
 	outputs, missing, outputErrors := adapter.CollectOutputs(req)
@@ -229,7 +263,7 @@ func main() {
 	if len(missing) > 0 {
 		errMsg = fmt.Sprintf("agent-cursor did not write expected output files: %s", strings.Join(missing, ", "))
 	}
-	_ = adapter.WriteResponse(adapter.Response{Outputs: outputs, OutputErrors: outputErrors, Error: errMsg, Logs: diagnostics.String(), Accounting: finalAccounting})
+	_ = adapter.WriteResponse(adapter.Response{Outputs: outputs, OutputErrors: outputErrors, Error: errMsg, Logs: diagnostics.String(), Accounting: finalAccounting, Session: handle, TurnCompleted: handle != nil})
 }
 
 func assistantText(raw json.RawMessage) []string {

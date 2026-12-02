@@ -74,9 +74,9 @@ func TestFailures(t *testing.T) {
 		"wrong id":                  `{"jsonrpc":"2.0","id":20,"result":{}}`,
 		"invalid envelope":          `{"jsonrpc":"2.0","id":1,"result":{},"error":{}}`,
 		"string ID differs from numeric request ID": `{"jsonrpc":"2.0","id":"1","result":{"protocolVersion":1,"agentCapabilities":{}}}`,
-		"malformed":                 `{broken}`,
-		"empty":                     "",
-		"oversized":                 strings.Repeat("x", (4<<20)+1),
+		"malformed": `{broken}`,
+		"empty":     "",
+		"oversized": strings.Repeat("x", (4<<20)+1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			var requests bytes.Buffer
@@ -186,7 +186,7 @@ func TestModelSelectedFromPendingConfigOptionUpdate(t *testing.T) {
 // JSON numbers may use equivalent encodings on the wire.
 func TestResponseIDFormats(t *testing.T) {
 	for name, completeLine := range map[string]string{
-		"float":  `{"jsonrpc":"2.0","id":3.0,"result":{"stopReason":"end_turn"}}`,
+		"float": `{"jsonrpc":"2.0","id":3.0,"result":{"stopReason":"end_turn"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			stream := initialized + "\n" + sessionCreated + "\n" + completeLine + "\n"
@@ -210,5 +210,65 @@ func TestCapabilityExtensions(t *testing.T) {
 	}
 	if !bytes.Contains(client.Capabilities["promptCapabilities"], []byte(`"vendor/feature"`)) {
 		t.Fatal("capability extension metadata lost")
+	}
+}
+
+func TestPersistentSessionLoadRoutesReplaySeparately(t *testing.T) {
+	historical := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old"}}}}`
+	live := strings.ReplaceAll(historical, "old", "new")
+	for _, tc := range []struct {
+		name      string
+		init      string
+		load      string
+		wantError string
+	}{
+		{"load exact ID", initialized, `{"jsonrpc":"2.0","id":2,"result":{}}`, ""},
+		{"unsupported", strings.ReplaceAll(initialized, `"loadSession":true`, `"loadSession":false`), "", "does not advertise session loading"},
+		{"wrong identity", initialized, `{"jsonrpc":"2.0","id":2,"result":{"sessionId":"other"}}`, "different session ID"},
+		{"missing state", initialized, `{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"unknown session"}}`, "unknown session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sent bytes.Buffer
+			stream := strings.Join([]string{tc.init, historical, tc.load, live, complete}, "\n") + "\n"
+			client := New(strings.NewReader(stream), &sent)
+			var replayed, current []string
+			client.ReplayedUpdate = func(update json.RawMessage) error { replayed = append(replayed, string(update)); return nil }
+			client.Update = func(update json.RawMessage) error { current = append(current, string(update)); return nil }
+			err := client.ExecutePersistent(context.Background(), "/workspace", "next turn", "session")
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) || strings.Contains(sent.String(), "session/prompt") {
+					t.Fatalf("failed resume sent a prompt: %v, %s", err, sent.String())
+				}
+				return
+			}
+			if err != nil || len(replayed) != 1 || !strings.Contains(replayed[0], "old") ||
+				len(current) != 1 || !strings.Contains(current[0], "new") {
+				t.Fatalf("load did not separate historical updates from the new turn: %v %v %v", err, replayed, current)
+			}
+			requests := sent.String()
+			if !strings.Contains(requests, `"method":"session/load"`) || !strings.Contains(requests, `"sessionId":"session"`) ||
+				strings.Contains(requests, "session/new") {
+				t.Fatalf("wrong ACP session request: %s", requests)
+			}
+		})
+	}
+}
+
+func TestOptionalSessionExecutesOnceWithoutLoadCapability(t *testing.T) {
+	init := strings.ReplaceAll(initialized, `"loadSession":true`, `"loadSession":false`)
+	for _, optional := range []bool{false, true} {
+		var sent bytes.Buffer
+		client := New(strings.NewReader(strings.Join([]string{init, sessionCreated, complete}, "\n")+"\n"), &sent)
+		if !optional {
+			err := client.ExecutePersistent(context.Background(), "/workspace", "task", "")
+			if err == nil || strings.Contains(sent.String(), "session/prompt") {
+				t.Fatalf("required session reached prompt without loading support: %v, %s", err, &sent)
+			}
+			continue
+		}
+		err := client.ExecuteOptionalSession(context.Background(), "/workspace", "task")
+		if err != nil || !client.SessionUnavailable || strings.Count(sent.String(), "session/prompt") != 1 || strings.Contains(sent.String(), "session/load") {
+			t.Fatalf("optional create did not execute one stateless prompt: %v, %s", err, &sent)
+		}
 	}
 }
