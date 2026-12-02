@@ -48,7 +48,7 @@ func TestRPCSubprocessProtocol(t *testing.T) {
 			ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 			defer stop()
 			cmd := fixtureCommand(t, tc.mode)
-			result := runPiRPC(ctx, cmd, "synthetic prompt")
+			result := runPiRPC(ctx, cmd, "synthetic prompt", nil)
 			if result.err != nil {
 				if tc.wantError == "" || !strings.Contains(result.err.Error(), tc.wantError) {
 					t.Fatalf("unexpected RPC failure: %v\n%s", result.err, result.diagnostics)
@@ -100,7 +100,7 @@ func TestRPCSubprocessInterruption(t *testing.T) {
 				prompt = strings.Repeat("x", 2<<20)
 			}
 			started := time.Now()
-			result := runPiRPC(ctx, cmd, prompt)
+			result := runPiRPC(ctx, cmd, prompt, nil)
 			if result.err == nil || time.Since(started) > 3*time.Second || cmd.ProcessState == nil {
 				t.Fatalf("interrupted child was not promptly reaped: %+v", result)
 			}

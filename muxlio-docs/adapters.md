@@ -114,7 +114,7 @@ not reported (missing usage stays nil; reported zero is zero).
 | Artifacts / outputs | Yes (`artifacts`) | Yes | Yes (bounded; no URI fetch) | Yes |
 | Live progress / streaming | Yes (`progress`); provider-dependent | Yes (session updates in logs) | Yes (`progress`); optional `stream: true` + resubscribe | Yes (command output previews) |
 | Mid-run cancel | No (`cancel` not advertised) | Yes (`session/cancel`) | No remote cancel; local stop only | Yes (signal child) |
-| Durable sessions | Yes (`session` v2 on `agent/codex` and `agent/claude`); No on `cursor`, `kiro`, `antigravity` | No (ACP session IDs are not Muxlio checkpoints) | No | No |
+| Durable sessions | Yes (`session` v2 on `agent/codex`, `agent/claude`, and opt-in `agent/pi`); No on `cursor`, `kiro`, `antigravity` | No (ACP session IDs are not Muxlio checkpoints) | No | No |
 | Interactive permissions | Provider-defined | Denied explicitly | N/A (remote agent) | N/A |
 | Remote task handoff | No | No | Yes (`remoteTask`) | No |
 | Reconcile / idempotency | No reconcile; no `idempotencyKey` | No | Reconcile yes; idempotency keys **not** advertised | No |

@@ -8,9 +8,12 @@
     "progress": true,
     "usage": false,
     "cancel": false,
-    "session": false,
+    "session": true,
     "remoteTask": false,
     "typedResult": false
+  },
+  "capabilityVersions": {
+    "session": "2"
   },
   "requiresHostExecution": true,
   "probeVersion": "1"

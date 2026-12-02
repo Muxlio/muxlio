@@ -41,7 +41,7 @@ func decodePiParams(raw json.RawMessage) (piParams, error) {
 	return p, nil
 }
 
-func invocationArgs(auth *contract.AuthorizationPolicy, raw json.RawMessage) ([]string, error) {
+func invocationArgs(auth *contract.AuthorizationPolicy, raw json.RawMessage, session *contract.SessionRequest, sessionCtx *piSessionContext) ([]string, error) {
 	p, err := decodePiParams(raw)
 	if err != nil {
 		return nil, err
@@ -65,7 +65,29 @@ func invocationArgs(auth *contract.AuthorizationPolicy, raw json.RawMessage) ([]
 	if auth != nil && auth.Mode == "trusted" && auth.WorkspaceWrite {
 		projectApproval = "--approve"
 	}
-	args := []string{"--mode", "rpc", "--no-session", "--offline", projectApproval}
+	args := []string{"--mode", "rpc", "--offline", projectApproval}
+	if session == nil {
+		args = append(args, "--no-session")
+	} else {
+		if sessionCtx == nil || sessionCtx.sessionsDir == "" {
+			return nil, fmt.Errorf("persistent Pi session unavailable")
+		}
+		args = append(args, "--session-dir", sessionCtx.sessionsDir)
+		switch session.Mode {
+		case "create":
+			if sessionCtx.allocSessionID == "" {
+				return nil, fmt.Errorf("persistent Pi session create missing session identity")
+			}
+			args = append(args, "--session-id", sessionCtx.allocSessionID)
+		case "resume":
+			if sessionCtx.priorMeta == nil || sessionCtx.priorMeta.SessionID == "" {
+				return nil, fmt.Errorf("resume requires persisted Pi session metadata")
+			}
+			args = append(args, "--session-id", sessionCtx.priorMeta.SessionID)
+		default:
+			return nil, fmt.Errorf("unsupported Pi session mode %q", session.Mode)
+		}
+	}
 	for _, option := range []struct{ flag, value string }{
 		{"--provider", p.Provider},
 		{"--model", p.Model},

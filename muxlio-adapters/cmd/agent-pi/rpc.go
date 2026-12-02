@@ -18,12 +18,13 @@ import (
 )
 
 const (
-	promptID        = "muxlio-prompt"
-	stateID         = "muxlio-state"
-	abortID         = "muxlio-abort"
-	maxFrameBytes   = 4 << 20
-	shutdownGrace   = 250 * time.Millisecond
-	diagnosticLimit = 4096
+	promptID         = "muxlio-prompt"
+	stateID          = "muxlio-state"
+	finalStateID     = "muxlio-final-state"
+	abortID          = "muxlio-abort"
+	maxFrameBytes    = 4 << 20
+	shutdownGrace    = 250 * time.Millisecond
+	diagnosticLimit  = 4096
 )
 
 type rpcCommand struct {
@@ -45,6 +46,8 @@ type rpcRecord struct {
 			ID       string `json:"id"`
 			Name     string `json:"name"`
 		} `json:"model"`
+		SessionFile string `json:"sessionFile"`
+		SessionID   string `json:"sessionId"`
 	} `json:"data"`
 	ParentToolCallID string       `json:"parentToolCallId"`
 	ToolCallID       string       `json:"toolCallId"`
@@ -87,13 +90,16 @@ type rpcRun struct {
 	accepted, active, ended, settled, retry bool
 	abortSent, abortReplied, streamed       bool
 	stateObserved, promptStarted            bool
+	finalState                              bool
 	beginPrompt                             func()
 	tools                                   map[string]bool
 	terminal                                rpcMessage
 	configuredModel, servedModel            string
+	observedSessionID, observedSessionFile    string
 	firstOutputAt                           *time.Time
 	diagnostics                             diagnosticTail
 	availability                            *contract.Availability
+	sessionCtx                              *piSessionContext
 }
 
 func (r *rpcRun) progress(text string, assistant bool) {
@@ -111,12 +117,60 @@ func (r *rpcRun) progress(text string, assistant bool) {
 	}
 }
 
+func (r *rpcRun) observeSession(id, file string) {
+	if id != "" {
+		if r.observedSessionID != "" && r.observedSessionID != id {
+			return
+		}
+		r.observedSessionID = id
+	}
+	if file != "" {
+		r.observedSessionFile = file
+	}
+}
+
+func (r *rpcRun) expectedSessionID() string {
+	if r.sessionCtx == nil {
+		return ""
+	}
+	if r.sessionCtx.priorMeta != nil {
+		return r.sessionCtx.priorMeta.SessionID
+	}
+	return r.sessionCtx.allocSessionID
+}
+
+func (r *rpcRun) validateObservedSession() error {
+	if r.sessionCtx == nil {
+		return nil
+	}
+	want := r.expectedSessionID()
+	if want == "" {
+		return errors.New("Pi session identity unavailable")
+	}
+	if r.observedSessionID == "" {
+		return errors.New("Pi did not report a session identifier")
+	}
+	if r.observedSessionID != want {
+		return fmt.Errorf("Pi reported session %q (expected %q)", r.observedSessionID, want)
+	}
+	if r.observedSessionFile != "" && !isPiPathWithin(r.sessionCtx.sessionsDir, r.observedSessionFile) {
+		return errors.New("Pi reported a session file outside authorized storage")
+	}
+	return nil
+}
+
 func (r *rpcRun) response(record rpcRecord) error {
 	if record.Success == nil {
 		return errors.New("Pi RPC reply lacks a success flag")
 	}
 	switch {
-	case record.ID == stateID && record.Command == "get_state" && !r.stateObserved:
+	case (record.ID == stateID || record.ID == finalStateID) && record.Command == "get_state":
+		if record.ID == stateID && r.stateObserved {
+			return errors.New("unexpected or duplicate Pi RPC reply")
+		}
+		if record.ID == finalStateID && r.finalState {
+			return errors.New("unexpected or duplicate Pi RPC reply")
+		}
 		if !*record.Success {
 			return errors.New("Pi rejected a state observation request")
 		}
@@ -125,18 +179,39 @@ func (r *rpcRun) response(record rpcRecord) error {
 			if record.Data.Model.Name != "" && record.Data.Model.Name != record.Data.Model.ID {
 				r.servedModel = record.Data.Model.Name
 			}
-			r.diagnostics.add("Pi configured model " + r.configuredModel)
-			if r.servedModel != "" {
-				r.diagnostics.add("Pi model name evidence present")
+			if record.ID == stateID {
+				r.diagnostics.add("Pi configured model " + r.configuredModel)
+				if r.servedModel != "" {
+					r.diagnostics.add("Pi model name evidence present")
+				}
 			}
-		} else {
+		} else if record.ID == stateID {
 			r.diagnostics.add("Pi did not report a configured model")
 		}
-		r.stateObserved = true
-		if !r.promptStarted && r.beginPrompt != nil {
-			r.beginPrompt()
-			r.promptStarted = true
+		r.observeSession(record.Data.SessionID, record.Data.SessionFile)
+		if record.ID == stateID {
+			r.stateObserved = true
+		} else {
+			r.finalState = true
 		}
+		if r.sessionCtx == nil {
+			if record.ID == stateID && !r.promptStarted && r.beginPrompt != nil {
+				r.promptStarted = true
+				r.beginPrompt()
+			}
+			return nil
+		}
+		if err := r.validateObservedSession(); err != nil {
+			return err
+		}
+		if record.ID == finalStateID {
+			return nil
+		}
+		if !r.promptStarted && r.beginPrompt != nil {
+			r.promptStarted = true
+			r.beginPrompt()
+		}
+		return nil
 	case record.ID == promptID && record.Command == "prompt" && !r.accepted:
 		if !*record.Success {
 			r.availability = piAvailability(record.Error)
@@ -282,11 +357,14 @@ func (r *rpcRun) finish() (string, error) {
 }
 
 type rpcResult struct {
-	text          string
-	err           error
-	firstOutputAt *time.Time
-	diagnostics   string
-	availability  *contract.Availability
+	text                string
+	err                 error
+	firstOutputAt       *time.Time
+	diagnostics         string
+	availability        *contract.Availability
+	observedSessionID   string
+	observedSessionFile string
+	completed           bool
 }
 
 type rpcFrame struct {
@@ -324,7 +402,7 @@ func sendCommand(stdin io.Writer, command rpcCommand) <-chan error {
 	return done
 }
 
-func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string) rpcResult {
+func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string, sessionCtx *piSessionContext) rpcResult {
 	if err := ctx.Err(); err != nil {
 		return rpcResult{err: err}
 	}
@@ -358,7 +436,7 @@ func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string) rpcResult {
 	go func() { wait <- cmd.Wait() }()
 
 	write := sendCommand(stdin, rpcCommand{ID: stateID, Type: "get_state"})
-	run := rpcRun{tools: make(map[string]bool)}
+	run := rpcRun{tools: make(map[string]bool), sessionCtx: sessionCtx}
 	run.beginPrompt = func() {
 		write = sendCommand(stdin, rpcCommand{ID: promptID, Type: "prompt", Message: &prompt})
 	}
@@ -413,7 +491,10 @@ func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string) rpcResult {
 			if runErr == nil {
 				runErr = run.handle(frame.line)
 			}
-			if runErr != nil || run.abortReplied || (!interrupted && run.accepted && run.settled) {
+			idle := run.accepted && run.settled
+			if sessionCtx != nil && idle && !run.finalState && runErr == nil {
+				write = sendCommand(stdin, rpcCommand{ID: finalStateID, Type: "get_state"})
+			} else if runErr != nil || run.abortReplied || (!interrupted && idle && (sessionCtx == nil || run.finalState)) {
 				closeInput()
 			}
 		case waitErr = <-wait:
@@ -445,8 +526,12 @@ func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string) rpcResult {
 		}
 	}
 	var text string
+	completed := false
 	if runErr == nil {
 		text, runErr = run.finish()
+		if runErr == nil {
+			completed = true
+		}
 	}
 	if runErr == nil && waitErr != nil {
 		runErr = fmt.Errorf("Pi RPC subprocess exited unsuccessfully: %w", waitErr)
@@ -454,8 +539,12 @@ func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string) rpcResult {
 	if runErr != nil && ctx.Err() == nil && run.availability == nil {
 		run.availability = piAvailability(string(stderr.data))
 	}
-	return rpcResult{text: text, err: runErr, firstOutputAt: run.firstOutputAt,
-		diagnostics: string(run.diagnostics), availability: run.availability}
+	return rpcResult{
+		text: text, err: runErr, firstOutputAt: run.firstOutputAt,
+		diagnostics: string(run.diagnostics), availability: run.availability,
+		observedSessionID: run.observedSessionID, observedSessionFile: run.observedSessionFile,
+		completed: completed,
+	}
 }
 
 // Persist only adapter-authored summaries. Neither tool payloads nor raw

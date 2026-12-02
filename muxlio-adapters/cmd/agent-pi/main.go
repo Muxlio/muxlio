@@ -46,10 +46,6 @@ func execute(ctx context.Context, req *adapter.Request) adapter.Response {
 		adapter.AppendLogChunk("stderr", summary)
 		return fail(err)
 	}
-	args, err := invocationArgs(req.Authorization, req.Params)
-	if err != nil {
-		return fail(err)
-	}
 	workDir, err := adapter.WorkingDir(req)
 	if err != nil {
 		return fail(err)
@@ -68,12 +64,25 @@ func execute(ctx context.Context, req *adapter.Request) adapter.Response {
 	if err != nil {
 		return fail(fmt.Errorf("Pi runner executable is missing from the worker PATH"))
 	}
-	args, err = adapter.AuthorizeRunner(req, binary, func(_ *contract.AuthorizationPolicy, version string) ([]string, error) {
+	var runnerVersion string
+	args, err := adapter.AuthorizeRunner(req, binary, func(_ *contract.AuthorizationPolicy, version string) ([]string, error) {
+		runnerVersion = version
 		if version != supportedVersion {
 			return nil, fmt.Errorf("Pi RPC requires Pi %s", supportedVersion)
 		}
-		return args, nil
+		return invocationArgs(req.Authorization, req.Params, nil, nil)
 	})
+	if err != nil {
+		return fail(err)
+	}
+	if runnerVersion == "" {
+		runnerVersion = adapter.CommandCheck(contract.ProbeVersion, binary, "--version").Version
+	}
+	sessionCtx, err := preparePiSession(req, workDir, runnerVersion, req.ExecutorVersion)
+	if err != nil {
+		return fail(err)
+	}
+	args, err = invocationArgs(req.Authorization, req.Params, req.Session, sessionCtx)
 	if err != nil {
 		return fail(err)
 	}
@@ -84,7 +93,10 @@ func execute(ctx context.Context, req *adapter.Request) adapter.Response {
 	cmd := exec.Command(binary, args...)
 	cmd.Dir = workDir
 	cmd.Env = adapter.CleanEnvForChild()
-	result := runPiRPC(ctx, cmd, prompt)
+	if sessionCtx != nil {
+		cmd.Env = piChildEnv(cmd.Env, sessionCtx.stateRoot)
+	}
+	result := runPiRPC(ctx, cmd, prompt, sessionCtx)
 	if result.err != nil {
 		resp := fail(result.err)
 		resp.Logs = result.diagnostics
@@ -102,8 +114,32 @@ func execute(ctx context.Context, req *adapter.Request) adapter.Response {
 		sort.Strings(missing)
 		message = "agent-pi: Pi did not write expected output files: " + strings.Join(missing, ", ")
 	}
+	turnCompleted := result.completed
+	sessionHandle, sessionErr := finalizePiSession(sessionCtx, req, result.observedSessionID, result.observedSessionFile, turnCompleted, "")
+	if sessionErr != "" {
+		if message == "" {
+			message = sessionErr
+		} else {
+			message = message + "; " + sessionErr
+		}
+		if req.Session != nil {
+			turnCompleted = false
+			sessionHandle = nil
+		}
+	}
+	if req.Session != nil && turnCompleted && sessionHandle == nil {
+		message = appendPiFailure(message, "Pi completed without a durable session handle")
+		turnCompleted = false
+	}
 	return adapter.Response{
 		Outputs: outputs, OutputErrors: outputErrors, Error: message, Logs: result.diagnostics,
-		TurnCompleted: true, FirstOutputAt: result.firstOutputAt,
+		TurnCompleted: turnCompleted, Session: sessionHandle, FirstOutputAt: result.firstOutputAt,
 	}
+}
+
+func appendPiFailure(existing, extra string) string {
+	if existing == "" {
+		return extra
+	}
+	return existing + "; " + extra
 }

@@ -47,14 +47,16 @@ project-local overrides that require trust. Pi tools, extensions, compaction,
 and context limits follow the operator's Pi configuration; Muxlio does not add
 bridges or installers.
 
-Invocation always includes `--offline` (no catalog refresh), `--no-session`
-(ephemeral run), and RPC mode. The adapter sends `get_state` before the prompt
-and records configured model identity in diagnostics when Pi reports it. A
-display `name` is evidence of provider-reported labeling, not proof of weights.
+Invocation always includes `--offline` (no catalog refresh) and RPC mode. One-shot
+requests add `--no-session` for an in-memory run. Session v2 requests store native
+Pi session files under an operator-authorized directory (`MUXLIO_PI_SESSION_DIR`,
+`PI_CODING_AGENT_SESSION_DIR`, or `~/.muxlio/pi-sessions` via `agentHome`)
+outside per-attempt scratch. The adapter passes `--session-dir` and `--session-id`,
+sends `get_state` before and after a settled prompt, and records configured model
+identity in diagnostics when Pi reports it. A display `name` is evidence of
+provider-reported labeling, not proof of weights.
 
 ## Limitations
-
-- No durable Muxlio `session` capability (manifest `session: false`).
 - No token usage (`usage: false`).
 - No mid-run cancel over RPC.
 - Prompt or tool filtering is not an OS security boundary.

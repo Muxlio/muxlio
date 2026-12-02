@@ -13,17 +13,17 @@ import (
 
 func TestInvocationArgsPinRPCMode(t *testing.T) {
 	auth := fixtureAuthorization()
-	args, err := invocationArgs(auth, nil)
+	args, err := invocationArgs(auth, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"--mode", "rpc", "--no-session", "--offline", "--approve"}
+	want := []string{"--mode", "rpc", "--offline", "--approve", "--no-session"}
 	if !reflect.DeepEqual(args, want) {
 		t.Fatalf("args = %v, want %v", args, want)
 	}
 	raw, _ := json.Marshal(map[string]string{"provider": "anthropic", "model": "claude-sonnet"})
 	auth.AllowedModels = []string{"anthropic/claude-sonnet"}
-	args, err = invocationArgs(auth, raw)
+	args, err = invocationArgs(auth, raw, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,11 +35,11 @@ func TestInvocationArgsPinRPCMode(t *testing.T) {
 func TestInvocationRejectsUnauthorizedModelSelection(t *testing.T) {
 	auth := fixtureAuthorization()
 	raw, _ := json.Marshal(map[string]string{"model": "claude-sonnet"})
-	if _, err := invocationArgs(auth, raw); err == nil || !strings.Contains(err.Error(), "not authorized") {
+	if _, err := invocationArgs(auth, raw, nil, nil); err == nil || !strings.Contains(err.Error(), "not authorized") {
 		t.Fatalf("unauthorized model accepted: %v", err)
 	}
 	auth.AllowedModels = []string{"openai/gpt-4"}
-	if _, err := invocationArgs(auth, raw); err == nil || !strings.Contains(err.Error(), "denied") {
+	if _, err := invocationArgs(auth, raw, nil, nil); err == nil || !strings.Contains(err.Error(), "denied") {
 		t.Fatalf("denied model accepted: %v", err)
 	}
 }
@@ -58,7 +58,7 @@ func TestInvocationRejectsRunnerOverrideAndIsolation(t *testing.T) {
 		json.RawMessage(`{"configDir":"/tmp"}`),
 	}
 	for _, params := range cases {
-		if _, err := invocationArgs(auth, params); err == nil {
+		if _, err := invocationArgs(auth, params, nil, nil); err == nil {
 			t.Fatalf("accepted %+v", params)
 		}
 	}
@@ -69,11 +69,11 @@ func TestInvocationProjectTrustFollowsPolicy(t *testing.T) {
 		Mode: "trusted", AllowedTools: []string{"*"}, AllowedCommands: []string{"*"},
 		WorkspaceWrite: false, Network: "allowed", Isolation: "native",
 	}
-	args, err := invocationArgs(restricted, nil)
+	args, err := invocationArgs(restricted, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(args, []string{"--mode", "rpc", "--no-session", "--offline", "--no-approve"}) {
+	if !reflect.DeepEqual(args, []string{"--mode", "rpc", "--offline", "--no-approve", "--no-session"}) {
 		t.Fatalf("project trust: %v", args)
 	}
 }
