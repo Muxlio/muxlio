@@ -39,6 +39,9 @@ type Fixture struct {
 	Script          func(stream, stderr string, code int, scratch string) string
 	CancelScript    string
 	CancelReadyText string
+	// StrictRunnerVersion skips unpinned-runner acceptance when the adapter pins a
+	// qualified provider release.
+	StrictRunnerVersion bool
 }
 
 // Run builds each adapter and exercises the same baseline lifecycle. The only
@@ -89,17 +92,19 @@ func Run(t *testing.T, moduleRoot string, fixtures []Fixture) {
 						t.Fatal("denied attempt has no inspectable policy summary")
 					}
 				})
-				t.Run("unpinned_runner_build_accepted", func(t *testing.T) {
-					changed := f
-					changed.RunnerVersion = "999.0.0"
-					resp, progress := invoke(t, bin, changed, f.SuccessStream, "", 0, false, nil)
-					if resp.Error != "" {
-						t.Fatalf("unpinned build rejected: %+v", resp)
-					}
-					if !strings.Contains(progress, f.Authorization.Summary()) {
-						t.Fatal("execution has no inspectable policy summary")
-					}
-				})
+				if !f.StrictRunnerVersion {
+					t.Run("unpinned_runner_build_accepted", func(t *testing.T) {
+						changed := f
+						changed.RunnerVersion = "999.0.0"
+						resp, progress := invoke(t, bin, changed, f.SuccessStream, "", 0, false, nil)
+						if resp.Error != "" {
+							t.Fatalf("unpinned build rejected: %+v", resp)
+						}
+						if !strings.Contains(progress, f.Authorization.Summary()) {
+							t.Fatal("execution has no inspectable policy summary")
+						}
+					})
+				}
 				t.Run("explicit_runner_pin_mismatch_denied", func(t *testing.T) {
 					changed := f
 					changed.RunnerVersion = "999.0.0"

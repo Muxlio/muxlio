@@ -13,19 +13,19 @@ func TestBundledAdapterBasenamesRoundTrip(t *testing.T) {
 	for _, base := range bundledAdapterBasenames() {
 		got := adapterNameToCapability(base)
 		found := false
-		for _, cap := range BundledExecutorCapabilities {
+		for _, cap := range bundledAdapterCapabilities() {
 			if cap == got {
 				found = true
 				break
 			}
 		}
 		if !found {
-			t.Fatalf("adapter basename %q maps to %q, not in BundledExecutorCapabilities", base, got)
+			t.Fatalf("adapter basename %q maps to %q, not in bundledAdapterCapabilities()", base, got)
 		}
 	}
-	if len(bundledAdapterBasenames()) != len(BundledExecutorCapabilities) {
+	if len(bundledAdapterBasenames()) != len(bundledAdapterCapabilities()) {
 		t.Fatalf("adapter basenames count %d != capabilities count %d",
-			len(bundledAdapterBasenames()), len(BundledExecutorCapabilities))
+			len(bundledAdapterBasenames()), len(bundledAdapterCapabilities()))
 	}
 }
 
@@ -70,7 +70,7 @@ func TestDiscoverCapabilitiesMatchesBundledSet(t *testing.T) {
 		got[i] = c.Name
 	}
 	sort.Strings(got)
-	want := append([]string(nil), BundledExecutorCapabilities...)
+	want := bundledAdapterCapabilities()
 	sort.Strings(want)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("discoverCapabilities = %v, want %v", got, want)

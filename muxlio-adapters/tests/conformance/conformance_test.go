@@ -12,6 +12,7 @@ import (
 var bundledAdapters = []conformancetest.Fixture{
 	a2aFixture(),
 	acpFixture(),
+	piFixture(),
 	{
 		Authorization: trustedFixturePolicy(), RunnerVersion: "2.1.319",
 		Executor: "agent/claude",

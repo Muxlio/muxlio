@@ -282,6 +282,9 @@ func TestInitDefaultsAllowBundledExecutorsAndPreserveUserPolicies(t *testing.T) 
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		t.Fatal(err)
 	}
+	if _, configured := cfg.Executors["agent/pi"]; configured || slices.Contains(cfg.Capabilities, "agent/pi") {
+		t.Fatal("init enabled an opt-in executor")
+	}
 	for _, capability := range BundledExecutorCapabilities {
 		c := cfg.Executors[capability]
 		if !c.ExplicitlyAllowed() || c.Authorization == nil {
@@ -305,6 +308,7 @@ func TestInitDefaultsAllowBundledExecutorsAndPreserveUserPolicies(t *testing.T) 
 		BundledExecutorCapabilities[0]: json.RawMessage(`{"allow":false,"authorization":{"mode":"restricted","network":"none","isolation":"required"},"env":{"EXAMPLE":"value"},"timeoutSeconds":120,"custom":true}`),
 		BundledExecutorCapabilities[1]: json.RawMessage(`{"allow":false,"authorization":null}`),
 		BundledExecutorCapabilities[2]: json.RawMessage(`null`),
+		"agent/pi":                     json.RawMessage(`{"allow":true,"timeoutSeconds":120}`),
 		"custom/tool":                  json.RawMessage(`{"allow":false,"custom":"keep"}`),
 	}
 	config["executors"], _ = json.Marshal(executors)

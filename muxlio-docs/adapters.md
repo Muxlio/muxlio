@@ -19,7 +19,7 @@ service reference.
 ### Native CLI adapters (recommended when a provider CLI is installed)
 
 Shipped executors: `agent/antigravity`, `agent/claude`, `agent/codex`,
-`agent/cursor`, and `agent/kiro`.
+`agent/cursor`, `agent/kiro`, and opt-in `agent/pi`.
 
 Each adapter runs that vendor's installed CLI in the attempt workspace. Setup is
 the same as using the CLI directly: install it, sign in, and include the
@@ -32,6 +32,12 @@ tokens.
 
 Use a native adapter when you want provider-specific behavior (models, tools,
 billing) without implementing a protocol yourself.
+
+`agent/pi` is shipped with releases but **not** enabled by `muxlio init`. Enable
+it explicitly in `executors` with operator authorization and host execution
+(`allow: true`). The adapter speaks Pi **RPC v1.0.0** over JSONL with
+`progress` and `artifacts`; it requires trusted native execution and does not
+install or download Pi.
 
 ### Generic local agents — Agent Client Protocol (ACP)
 

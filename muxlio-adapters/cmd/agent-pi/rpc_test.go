@@ -1,0 +1,256 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const promptReply = `{"type":"response","id":"muxlio-prompt","command":"prompt","success":true,"data":{"disposition":"started"}}`
+const start = `{"type":"agent_start"}`
+const settled = `{"type":"agent_settled"}`
+const complete = `{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"OK"}]}],"willRetry":false}`
+
+func TestRPCSubprocessProtocol(t *testing.T) {
+	cases := []struct {
+		mode, wantText, wantError string
+	}{
+		{"recovery", "Recovered\u2028OK", ""},
+		{"intermediate-retry", "OK", ""},
+		{"late-acceptance", "OK", ""},
+		{"rejected", "", "rejected the prompt"},
+		{"handled", "", "did not start a run"},
+		{"missing-settlement", "", "without an accepted and settled prompt"},
+		{"missing-acceptance", "", "without an accepted and settled prompt"},
+		{"failed", "", "stop reason: error"},
+		{"truncated", "", "stop reason: length"},
+		{"invalid-id", "", "unexpected or duplicate"},
+		{"duplicate", "", "unexpected or duplicate"},
+		{"wrong-command", "", "unexpected or duplicate"},
+		{"out-of-order", "", "out-of-order"},
+		{"tool-out-of-order", "", "unexpected Pi tool call ID"},
+		{"malformed", "", "malformed Pi RPC frame"},
+		{"oversized", "", "exceeds 4 MiB"},
+		{"unterminated", "", "missing its newline"},
+		{"unclean-exit", "", "exited unsuccessfully"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.mode, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stop()
+			cmd := fixtureCommand(t, tc.mode)
+			result := runPiRPC(ctx, cmd, "synthetic prompt")
+			if result.err != nil {
+				if tc.wantError == "" || !strings.Contains(result.err.Error(), tc.wantError) {
+					t.Fatalf("unexpected RPC failure: %v\n%s", result.err, result.diagnostics)
+				}
+			} else if tc.wantError != "" || tc.wantText != result.text {
+				t.Fatalf("result = %+v, want text %q or error %q", result, tc.wantText, tc.wantError)
+			}
+			if cmd.ProcessState == nil {
+				t.Fatal("Pi child was not reaped")
+			}
+			if strings.Contains(result.diagnostics, "PRIVATE_") || len(result.diagnostics) > diagnosticLimit {
+				t.Fatalf("unsafe diagnostics: %q", result.diagnostics)
+			}
+			if tc.mode == "recovery" && (result.firstOutputAt == nil || !strings.Contains(result.diagnostics, "stderr (content omitted)")) {
+				t.Fatalf("missing progress timestamp or stderr summary: %+v", result)
+			}
+		})
+	}
+}
+
+func TestRPCSubprocessInterruption(t *testing.T) {
+	for _, mode := range []string{"cancel", "timeout", "blocked-stdin", "unresponsive-abort", "hung-after-settlement"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if mode == "timeout" {
+				ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+			}
+			cmd := fixtureCommand(t, mode)
+			ready := filepath.Join(cmd.Dir, "ready")
+			if mode == "cancel" || mode == "unresponsive-abort" {
+				go func() {
+					for ctx.Err() == nil {
+						if _, err := os.Stat(ready); err == nil {
+							cancel()
+							return
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				}()
+			}
+			if mode == "blocked-stdin" {
+				ctx, cancel = context.WithTimeout(t.Context(), 150*time.Millisecond)
+				defer cancel()
+			}
+			prompt := "synthetic prompt"
+			if mode == "blocked-stdin" {
+				prompt = strings.Repeat("x", 2<<20)
+			}
+			started := time.Now()
+			result := runPiRPC(ctx, cmd, prompt)
+			if result.err == nil || time.Since(started) > 3*time.Second || cmd.ProcessState == nil {
+				t.Fatalf("interrupted child was not promptly reaped: %+v", result)
+			}
+			if mode == "hung-after-settlement" {
+				if !strings.Contains(result.err.Error(), "shutdown timed out") {
+					t.Fatal(result.err)
+				}
+			} else if !errors.Is(result.err, ctx.Err()) || ctx.Err() == nil {
+				t.Fatalf("interrupted child returned %v", result.err)
+			}
+			if mode == "cancel" || mode == "timeout" {
+				raw, err := os.ReadFile(filepath.Join(cmd.Dir, "abort"))
+				if err != nil || string(raw) != abortID || !strings.Contains(result.diagnostics, "acknowledged abort") {
+					t.Fatalf("abort was not observed and correlated: %s %v (%s)", raw, err, result.diagnostics)
+				}
+			}
+		})
+	}
+}
+
+func fixtureCommand(t *testing.T, mode string) *exec.Cmd {
+	t.Helper()
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture, err := filepath.Abs("testdata/pi-1.0.0-recovery.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(binary, "-test.run=^TestPiFixtureProcess$", "--", mode, fixture)
+	cmd.Dir = t.TempDir()
+	return cmd
+}
+
+func TestPiFixtureProcess(t *testing.T) {
+	if len(os.Args) < 5 || os.Args[2] != "--" {
+		return
+	}
+	mode, fixture := os.Args[3], os.Args[4]
+	if mode == "blocked-stdin" {
+		time.Sleep(time.Minute)
+		os.Exit(2)
+	}
+	input := bufio.NewReader(os.Stdin)
+	read := func() rpcCommand {
+		var command rpcCommand
+		line, err := input.ReadBytes('\n')
+		if err != nil || json.Unmarshal(line, &command) != nil {
+			os.Exit(3)
+		}
+		return command
+	}
+	write := func(lines ...string) {
+		for _, line := range lines {
+			fmt.Fprintln(os.Stdout, line)
+		}
+	}
+	prompt := read()
+	if prompt.ID != promptID || prompt.Type != "prompt" || prompt.Message == nil {
+		os.Exit(4)
+	}
+	switch mode {
+	case "recovery", "adapter":
+		if mode == "adapter" {
+			checkAdapterFixture(*prompt.Message)
+		}
+		f, err := os.Open(fixture)
+		if err != nil {
+			os.Exit(5)
+		}
+		_, _ = io.Copy(os.Stdout, f)
+		_ = f.Close()
+		fmt.Fprintln(os.Stderr, strings.Repeat("x", 12000)+"PRIVATE_STDERR_SECRET")
+	case "intermediate-retry":
+		write(promptReply, start,
+			`{"type":"agent_end","messages":[],"willRetry":true}`,
+			start, complete, settled)
+	case "late-acceptance":
+		write(start, complete, settled, promptReply)
+	case "rejected":
+		write(`{"type":"response","id":"muxlio-prompt","command":"prompt","success":false,"error":"PRIVATE_REJECTION"}`)
+	case "handled":
+		write(strings.Replace(promptReply, "started", "handled", 1))
+	case "missing-settlement":
+		write(promptReply, start, complete, `{"type":"completed"}`)
+		os.Exit(0)
+	case "missing-acceptance":
+		write(start, complete, settled)
+		os.Exit(0)
+	case "failed", "truncated":
+		reason := "error"
+		if mode == "truncated" {
+			reason = "length"
+		}
+		write(promptReply, start, strings.Replace(complete, `"stop"`, fmt.Sprintf("%q", reason), 1), settled)
+	case "invalid-id":
+		write(strings.Replace(promptReply, promptID, "another-id", 1))
+	case "duplicate":
+		write(promptReply, start, complete, settled, promptReply)
+	case "wrong-command":
+		write(strings.Replace(promptReply, `"command":"prompt"`, `"command":"abort"`, 1))
+	case "out-of-order":
+		write(promptReply, settled, start, complete)
+	case "tool-out-of-order":
+		write(promptReply, start, `{"type":"tool_execution_end","toolCallId":"missing"}`)
+	case "malformed":
+		write("{PRIVATE_MALFORMED")
+	case "oversized":
+		_, _ = io.WriteString(os.Stdout, strings.Repeat("x", maxFrameBytes))
+	case "unterminated":
+		_, _ = io.WriteString(os.Stdout, promptReply)
+		os.Exit(0)
+	case "unclean-exit":
+		write(promptReply, start, complete, settled)
+		os.Exit(6)
+	case "cancel", "timeout", "unresponsive-abort":
+		write(promptReply, start)
+		_ = os.WriteFile("ready", nil, 0o600)
+		if mode == "unresponsive-abort" {
+			time.Sleep(time.Minute)
+			os.Exit(7)
+		}
+		abort := read()
+		if abort.Type != "abort" || abort.ID != abortID {
+			os.Exit(8)
+		}
+		_ = os.WriteFile("abort", []byte(abort.ID), 0o600)
+		write(`{"type":"response","id":"muxlio-abort","command":"abort","success":true}`)
+	case "hung-after-settlement":
+		write(promptReply, start, complete, settled)
+		time.Sleep(time.Minute)
+		os.Exit(9)
+	default:
+		os.Exit(10)
+	}
+	_, _ = io.Copy(io.Discard, input)
+	os.Exit(0)
+}
+
+func checkAdapterFixture(prompt string) {
+	if os.Getenv("MUXLIO_LOG_FD") != "" || !strings.Contains(prompt, shellPrompt) ||
+		!strings.Contains(prompt, "fixture input") {
+		os.Exit(11)
+	}
+	wd, err := os.Getwd()
+	if err != nil || filepath.Base(wd) != "authorized-workspace" {
+		os.Exit(12)
+	}
+	if err := os.WriteFile(os.Getenv("PI_FIXTURE_ARTIFACT"), []byte("declared artifact"), 0o600); err != nil {
+		os.Exit(13)
+	}
+}

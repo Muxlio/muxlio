@@ -78,6 +78,16 @@ exit 1
 		if allowed, err := executor.CanExecute("command"); err != nil || allowed {
 			t.Fatalf("release did not install the host-authorization descriptor: allowed=%v error=%v", allowed, err)
 		}
+		pi, err := executor.Descriptor("agent/pi")
+		if err != nil || pi.Executor != "agent/pi" || !pi.RequiresHostExecution {
+			t.Fatalf("release did not install Pi descriptor: %+v, %v", pi, err)
+		}
+		if allowed, err := executor.CanExecute("agent/pi"); err != nil || allowed {
+			t.Fatalf("release enabled Pi: allowed=%v error=%v", allowed, err)
+		}
+		if _, exists := executor.Executors["agent/pi"]; exists {
+			t.Fatal("Pi should require explicit executor configuration")
+		}
 		for _, path := range []string{custom} {
 			content, err := os.ReadFile(path)
 			if err != nil || string(content) != "preserve existing content\n" {
@@ -102,6 +112,9 @@ exit 1
 		if len(migrated.Capabilities) != 2 || migrated.Capabilities[0] != "agent/antigravity" || migrated.Capabilities[1] != "custom/tool" || migrated.Token != "preserve-existing-token" || !migrated.Custom["keep"] {
 			t.Fatalf("upgrade lost configuration: %+v", migrated)
 		}
+		if _, exists := migrated.Executors["agent/pi"]; exists {
+			t.Fatal("upgrade added a Pi executor policy")
+		}
 		if permission, ok := migrated.Executors["agent/antigravity"]; !ok || permission.Allow {
 			t.Fatal("upgrade lost executor deny permission")
 		}
@@ -113,7 +126,7 @@ exit 1
 		for _, capability := range capabilities {
 			found[capability.Name] = true
 		}
-		for _, name := range append(append([]string(nil), BundledExecutorCapabilities...), "custom/tool") {
+		for _, name := range append(bundledAdapterCapabilities(), "custom/tool") {
 			if !found[name] {
 				t.Errorf("installed adapter not discoverable: %s", name)
 			}

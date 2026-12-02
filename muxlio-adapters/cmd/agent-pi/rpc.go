@@ -1,0 +1,464 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/muxlio/muxlio-adapters/adapter"
+	"github.com/muxlio/muxlio-adapters/contract"
+)
+
+const (
+	promptID        = "muxlio-prompt"
+	abortID         = "muxlio-abort"
+	maxFrameBytes   = 4 << 20
+	shutdownGrace   = 250 * time.Millisecond
+	diagnosticLimit = 4096
+)
+
+type rpcCommand struct {
+	ID      string  `json:"id"`
+	Type    string  `json:"type"`
+	Message *string `json:"message,omitempty"`
+}
+
+type rpcRecord struct {
+	Type    string `json:"type"`
+	ID      string `json:"id"`
+	Command string `json:"command"`
+	Success *bool  `json:"success"`
+	Error   string `json:"error"`
+	Data    struct {
+		Disposition string `json:"disposition"`
+	} `json:"data"`
+	ParentToolCallID string       `json:"parentToolCallId"`
+	ToolCallID       string       `json:"toolCallId"`
+	IsError          bool         `json:"isError"`
+	Method           string       `json:"method"`
+	WillRetry        *bool        `json:"willRetry"`
+	Message          rpcMessage   `json:"message"`
+	Messages         []rpcMessage `json:"messages"`
+	Update           struct {
+		Type  string `json:"type"`
+		Delta string `json:"delta"`
+	} `json:"assistantMessageEvent"`
+}
+
+type rpcMessage struct {
+	Role       string          `json:"role"`
+	StopReason string          `json:"stopReason"`
+	Error      string          `json:"errorMessage"`
+	Content    json.RawMessage `json:"content"`
+}
+
+func (m rpcMessage) text() (string, error) {
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if len(m.Content) == 0 || json.Unmarshal(m.Content, &blocks) != nil || blocks == nil {
+		return "", errors.New("invalid Pi assistant content")
+	}
+	var text strings.Builder
+	for _, block := range blocks {
+		if block.Type == "text" {
+			text.WriteString(block.Text)
+		}
+	}
+	return text.String(), nil
+}
+
+type rpcRun struct {
+	accepted, active, ended, settled, retry bool
+	abortSent, abortReplied, streamed       bool
+	tools                                   map[string]bool
+	terminal                                rpcMessage
+	firstOutputAt                           *time.Time
+	diagnostics                             diagnosticTail
+	availability                            *contract.Availability
+}
+
+func (r *rpcRun) progress(text string, assistant bool) {
+	if text == "" {
+		return
+	}
+	if r.firstOutputAt == nil {
+		now := time.Now().UTC()
+		r.firstOutputAt = &now
+	}
+	if assistant {
+		adapter.AppendStreamText(text)
+	} else {
+		adapter.AppendLogChunk("stdout", text)
+	}
+}
+
+func (r *rpcRun) response(record rpcRecord) error {
+	if record.Success == nil {
+		return errors.New("Pi RPC reply lacks a success flag")
+	}
+	switch {
+	case record.ID == promptID && record.Command == "prompt" && !r.accepted:
+		if !*record.Success {
+			r.availability = piAvailability(record.Error)
+			return errors.New("Pi rejected the prompt")
+		}
+		if record.Data.Disposition != "started" {
+			return errors.New("Pi did not start a run for the prompt")
+		}
+		r.accepted = true
+		r.diagnostics.add("prompt accepted")
+	case record.ID == abortID && record.Command == "abort" && r.abortSent && !r.abortReplied:
+		r.abortReplied = true
+		if *record.Success {
+			r.diagnostics.add("Pi acknowledged abort")
+		} else {
+			r.diagnostics.add("Pi rejected abort")
+		}
+	default:
+		return errors.New("unexpected or duplicate Pi RPC reply")
+	}
+	return nil
+}
+
+func (r *rpcRun) handle(line []byte) error {
+	var header struct {
+		Type string `json:"type"`
+	}
+	if !utf8.Valid(line) || json.Unmarshal(line, &header) != nil || header.Type == "" {
+		return errors.New("malformed Pi RPC frame")
+	}
+	switch header.Type {
+	case "response", "agent_start", "agent_end", "agent_settled", "message_start",
+		"message_update", "message_end", "tool_execution_start", "tool_execution_update",
+		"tool_execution_end", "auto_retry_start", "auto_retry_end", "compaction_start",
+		"compaction_end", "extension_ui_request":
+	default:
+		return nil
+	}
+	var record rpcRecord
+	if json.Unmarshal(line, &record) != nil {
+		return errors.New("malformed Pi RPC event")
+	}
+	if record.Type == "response" {
+		return r.response(record)
+	}
+	// Nested tool calls do not participate in the top-level tool lifecycle.
+	if record.ParentToolCallID != "" {
+		return nil
+	}
+	switch record.Type {
+	case "agent_start":
+		if r.active || r.settled {
+			return errors.New("out-of-order Pi agent_start")
+		}
+		r.active, r.ended, r.streamed, r.retry = true, false, false, false
+		r.terminal = rpcMessage{}
+	case "agent_end":
+		if !r.active || record.WillRetry == nil || len(r.tools) != 0 {
+			return errors.New("invalid or out-of-order Pi agent_end")
+		}
+		r.active, r.ended, r.retry = false, true, *record.WillRetry
+		for i := len(record.Messages) - 1; i >= 0; i-- {
+			if record.Messages[i].Role == "assistant" {
+				r.terminal = record.Messages[i]
+				break
+			}
+		}
+	case "agent_settled":
+		if !r.ended || r.settled || r.retry {
+			return errors.New("out-of-order Pi agent_settled")
+		}
+		r.settled = true
+	case "message_start", "message_update", "message_end":
+		if !r.active {
+			return errors.New("out-of-order Pi message event")
+		}
+		if record.Type == "message_start" && record.Message.Role == "assistant" {
+			r.streamed = false
+		}
+		if record.Type == "message_update" && record.Update.Type == "text_delta" && record.Update.Delta != "" {
+			r.streamed = true
+			r.progress(record.Update.Delta, true)
+		}
+		if record.Type == "message_end" && record.Message.Role == "assistant" && !r.streamed {
+			text, err := record.Message.text()
+			if err != nil {
+				return err
+			}
+			r.progress(text, true)
+		}
+	case "tool_execution_start", "tool_execution_update", "tool_execution_end":
+		return r.toolEvent(record)
+	case "auto_retry_start", "auto_retry_end", "compaction_start", "compaction_end":
+		r.progress("Pi "+record.Type, false)
+	case "extension_ui_request":
+		return errors.New("Pi requested interactive extension input")
+	default:
+		return nil
+	}
+	// Record only known event types. Pi payloads can contain arbitrary data.
+	r.diagnostics.add(record.Type)
+	return nil
+}
+
+func (r *rpcRun) toolEvent(record rpcRecord) error {
+	if !r.active || record.ToolCallID == "" {
+		return errors.New("out-of-order Pi tool event")
+	}
+	starting := record.Type == "tool_execution_start"
+	if r.tools[record.ToolCallID] == starting {
+		return errors.New("unexpected Pi tool call ID")
+	}
+	switch record.Type {
+	case "tool_execution_start":
+		r.tools[record.ToolCallID] = true
+		r.progress("Pi tool started", false)
+	case "tool_execution_end":
+		delete(r.tools, record.ToolCallID)
+		if record.IsError {
+			r.progress("Pi tool reported an error", false)
+		} else {
+			r.progress("Pi tool finished", false)
+		}
+	}
+	r.diagnostics.add(record.Type)
+	return nil
+}
+
+func (r *rpcRun) finish() (string, error) {
+	if !r.accepted || !r.settled {
+		return "", errors.New("Pi exited without an accepted and settled prompt")
+	}
+	if r.terminal.StopReason != "stop" || r.terminal.Error != "" {
+		r.availability = piAvailability(r.terminal.Error)
+		switch r.terminal.StopReason {
+		case "error", "aborted", "length", "toolUse", "deferred":
+			return "", fmt.Errorf("Pi terminal assistant stop reason: %s", r.terminal.StopReason)
+		default:
+			return "", errors.New("Pi did not report a successful terminal assistant message")
+		}
+	}
+	return r.terminal.text()
+}
+
+type rpcResult struct {
+	text          string
+	err           error
+	firstOutputAt *time.Time
+	diagnostics   string
+	availability  *contract.Availability
+}
+
+type rpcFrame struct {
+	line []byte
+	err  error
+}
+
+func readFrames(ctx context.Context, stdout io.Reader, frames chan<- rpcFrame) {
+	defer close(frames)
+	reader := bufio.NewReaderSize(stdout, maxFrameBytes)
+	for {
+		line, err := reader.ReadSlice('\n')
+		switch {
+		case err == bufio.ErrBufferFull:
+			err = errors.New("Pi RPC frame exceeds 4 MiB")
+		case err == io.EOF && len(line) != 0:
+			err = errors.New("Pi RPC frame is missing its newline")
+		case err != nil && err != io.EOF:
+			err = errors.New("cannot read Pi RPC stdout")
+		}
+		select {
+		case frames <- rpcFrame{line: append([]byte(nil), line...), err: err}:
+		case <-ctx.Done():
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func sendCommand(stdin io.Writer, command rpcCommand) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- json.NewEncoder(stdin).Encode(command) }()
+	return done
+}
+
+func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string) rpcResult {
+	if err := ctx.Err(); err != nil {
+		return rpcResult{err: err}
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return rpcResult{err: errors.New("cannot open Pi RPC stdin")}
+	}
+	defer stdin.Close()
+	// Own stdout independently of Wait so an early child exit cannot discard
+	// buffered RPC records. Leave Pi in the worker's supervised process group.
+	stdout, childStdout, err := os.Pipe()
+	if err != nil {
+		return rpcResult{err: errors.New("cannot open Pi RPC stdout")}
+	}
+	defer stdout.Close()
+	cmd.Stdout = childStdout
+	var stderr stderrTail
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = shutdownGrace
+	err = cmd.Start()
+	_ = childStdout.Close()
+	if err != nil {
+		return rpcResult{err: errors.New("cannot start the Pi RPC subprocess")}
+	}
+
+	readerCtx, stopReading := context.WithCancel(context.Background())
+	defer stopReading()
+	frames := make(chan rpcFrame)
+	go readFrames(readerCtx, stdout, frames)
+	wait := make(chan error, 1)
+	go func() { wait <- cmd.Wait() }()
+
+	write := sendCommand(stdin, rpcCommand{ID: promptID, Type: "prompt", Message: &prompt})
+	run := rpcRun{tools: make(map[string]bool)}
+	cancelSignal := ctx.Done()
+	interrupted := false
+	var deadline <-chan time.Time
+	var waitErr, runErr error
+
+	// Stdin EOF asks Pi to shut down. Keep reading until EOF and require a
+	// clean process exit, including when a duplicate reply follows settlement.
+	closeInput := func() {
+		_ = stdin.Close()
+		if deadline == nil {
+			deadline = time.After(shutdownGrace)
+		}
+	}
+	sendAbort := func() {
+		run.abortSent = true
+		write = sendCommand(stdin, rpcCommand{ID: abortID, Type: "abort"})
+	}
+	for wait != nil || frames != nil {
+		select {
+		case <-cancelSignal:
+			cancelSignal = nil
+			interrupted = true
+			deadline = time.After(shutdownGrace)
+			if write == nil && wait != nil && !(run.accepted && run.settled) {
+				sendAbort()
+			}
+		case err := <-write:
+			write = nil
+			if interrupted {
+				if err != nil || wait == nil {
+					closeInput()
+				} else if !run.abortSent && !(run.accepted && run.settled) {
+					sendAbort()
+				}
+			} else if err != nil && runErr == nil {
+				runErr = errors.New("could not write the prompt to Pi")
+				closeInput()
+			}
+		case frame, ok := <-frames:
+			if !ok || frame.err == io.EOF {
+				frames = nil
+				closeInput()
+				continue
+			}
+			if runErr != nil {
+				continue
+			}
+			runErr = frame.err
+			if runErr == nil {
+				runErr = run.handle(frame.line)
+			}
+			if runErr != nil || run.abortReplied || (!interrupted && run.accepted && run.settled) {
+				closeInput()
+			}
+		case waitErr = <-wait:
+			wait = nil
+			closeInput()
+		case <-deadline:
+			// A descendant may still hold stdout. The worker reaps the
+			// process group after the adapter exits.
+			_ = stdin.Close()
+			_ = stdout.Close()
+			frames = nil
+			if wait != nil {
+				_ = cmd.Process.Kill()
+				<-wait
+				wait = nil
+			}
+			if runErr == nil {
+				runErr = errors.New("Pi RPC shutdown timed out")
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		runErr = fmt.Errorf("Pi attempt interrupted: %w", ctx.Err())
+	}
+	if stderr.total != 0 {
+		run.diagnostics.add(fmt.Sprintf("Pi wrote %d bytes to stderr (content omitted)", stderr.total))
+		if tail := adapter.Redact(string(stderr.data)); tail != "" {
+			adapter.AppendLogChunk("stderr", tail)
+		}
+	}
+	var text string
+	if runErr == nil {
+		text, runErr = run.finish()
+	}
+	if runErr == nil && waitErr != nil {
+		runErr = fmt.Errorf("Pi RPC subprocess exited unsuccessfully: %w", waitErr)
+	}
+	if runErr != nil && ctx.Err() == nil && run.availability == nil {
+		run.availability = piAvailability(string(stderr.data))
+	}
+	return rpcResult{text: text, err: runErr, firstOutputAt: run.firstOutputAt,
+		diagnostics: string(run.diagnostics), availability: run.availability}
+}
+
+// Persist only adapter-authored summaries. Neither tool payloads nor raw
+// runner errors are safe diagnostics, even after redacting known secrets.
+type diagnosticTail string
+
+func (d *diagnosticTail) add(message string) {
+	tail := string(*d) + message + "\n"
+	if len(tail) > diagnosticLimit {
+		tail = tail[len(tail)-diagnosticLimit:]
+	}
+	*d = diagnosticTail(tail)
+}
+
+type stderrTail struct {
+	data  []byte
+	total int64
+}
+
+func (b *stderrTail) Write(p []byte) (int, error) {
+	n := len(p)
+	b.total += int64(n)
+	if n >= diagnosticLimit {
+		b.data = append(b.data[:0], p[n-diagnosticLimit:]...)
+	} else {
+		if overflow := len(b.data) + n - diagnosticLimit; overflow > 0 {
+			b.data = b.data[:copy(b.data, b.data[overflow:])]
+		}
+		b.data = append(b.data, p...)
+	}
+	return n, nil
+}
+
+func piAvailability(text string) *contract.Availability {
+	if strings.Contains(strings.ToLower(text), "no api key found") {
+		return adapter.AuthenticationFailed("provider authentication failed")
+	}
+	return adapter.ClassifyAuthenticationFailure("", text)
+}

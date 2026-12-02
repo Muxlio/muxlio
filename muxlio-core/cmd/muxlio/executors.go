@@ -1,10 +1,12 @@
 package main
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
-// BundledExecutorCapabilities is the default coordinator capability set shipped
-// with muxlio. It must stay aligned with adapter binaries under
-// libexec/muxlio/adapters (see bundledAdapterBasenames).
+// BundledExecutorCapabilities lists the executors enabled by init by default.
+// Each must ship under libexec/muxlio/adapters.
 var BundledExecutorCapabilities = []string{
 	"agent/a2a",
 	"agent/acp",
@@ -16,9 +18,17 @@ var BundledExecutorCapabilities = []string{
 	"command",
 }
 
+// These adapters ship with the product and require explicit operator opt-in.
+var optInExecutorCapabilities = []string{"agent/pi"}
+
+func bundledAdapterCapabilities() []string {
+	return slices.Concat(BundledExecutorCapabilities, optInExecutorCapabilities)
+}
+
 func bundledAdapterBasenames() []string {
-	out := make([]string, len(BundledExecutorCapabilities))
-	for i, cap := range BundledExecutorCapabilities {
+	capabilities := bundledAdapterCapabilities()
+	out := make([]string, len(capabilities))
+	for i, cap := range capabilities {
 		out[i] = strings.ReplaceAll(cap, "/", "-")
 	}
 	return out

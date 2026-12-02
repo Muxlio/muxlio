@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,23 @@ import (
 	"github.com/muxlio/muxlio-adapters/adapter"
 	"github.com/muxlio/muxlio-adapters/contract"
 )
+
+// sessionTestWorkspace roots authorized workspaces for session slugs that mirror
+// Claude's on-disk layout. t.TempDir() can sit under a very deep TMPDIR (Muxlio
+// recipe runs), and encoded project paths would exceed filesystem limits.
+func sessionTestWorkspace(t *testing.T) string {
+	t.Helper()
+	base := "/tmp"
+	if runtime.GOOS == "windows" {
+		base = os.TempDir()
+	}
+	dir, err := os.MkdirTemp(base, "muxlio-claude-sess-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
 
 func runClaudeSessionRequest(t *testing.T, bin, fakeCLI, claudeConfigDir string, req adapter.Request) adapter.Response {
 	t.Helper()
@@ -54,7 +72,7 @@ func writeFakeSessionClaude(t *testing.T, dir, version, body string) string {
 
 func TestClaudePersistentSessionCreateAndResumeLifecycle(t *testing.T) {
 	bin := buildAgentClaude(t)
-	workspace := t.TempDir()
+	workspace := sessionTestWorkspace(t)
 	resolvedWorkspace, _ := filepath.EvalSymlinks(workspace)
 	if resolvedWorkspace == "" {
 		resolvedWorkspace = workspace
@@ -163,7 +181,7 @@ fi
 
 func TestClaudeSessionFailureModes(t *testing.T) {
 	bin := buildAgentClaude(t)
-	workspace := t.TempDir()
+	workspace := sessionTestWorkspace(t)
 	resolvedWorkspace, _ := filepath.EvalSymlinks(workspace)
 	if resolvedWorkspace == "" {
 		resolvedWorkspace = workspace
@@ -205,7 +223,7 @@ func TestClaudeSessionFailureModes(t *testing.T) {
 	})
 
 	t.Run("wrong_project_dir_rejected_before_dispatch", func(t *testing.T) {
-		otherWorkspace := t.TempDir()
+		otherWorkspace := sessionTestWorkspace(t)
 		resolvedOther, _ := filepath.EvalSymlinks(otherWorkspace)
 		otherSlug := encodeClaudeProjectSlug(resolvedOther)
 		otherProjDir := filepath.Join(claudeDir, "projects", otherSlug)

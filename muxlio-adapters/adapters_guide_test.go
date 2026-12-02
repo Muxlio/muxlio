@@ -57,7 +57,7 @@ func TestAdaptersGuideMatchesBundledManifests(t *testing.T) {
 
 	bundled := []string{
 		"agent-a2a", "agent-acp", "agent-antigravity", "agent-claude",
-		"agent-codex", "agent-cursor", "agent-kiro", "command",
+		"agent-codex", "agent-cursor", "agent-kiro", "agent-pi", "command",
 	}
 	for _, base := range bundled {
 		path := filepath.Join(root, "muxlio-adapters", "cmd", base, "adapter.json")

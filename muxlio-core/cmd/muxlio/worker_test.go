@@ -21,6 +21,7 @@ func TestAdapterNameToCapability(t *testing.T) {
 		{"agent-antigravity", "agent/antigravity"},
 		{"command", "command"},
 		{"agent-kiro", "agent/kiro"},
+		{"agent-pi", "agent/pi"},
 		{"standalone", "standalone"}, // no dash → unchanged
 	}
 	for _, c := range cases {
