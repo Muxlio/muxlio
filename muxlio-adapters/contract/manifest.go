@@ -189,8 +189,15 @@ func (m *AdapterManifest) Check(executor, executorVersion, contractVersion strin
 	if executorVersion != "" && executorVersion != m.ExecutorVersion {
 		return fmt.Errorf("executor %q version %q unavailable (adapter %q)", executor, executorVersion, m.ExecutorVersion)
 	}
-	if contractVersion != "" && (contractVersion != Version || m.ContractVersion != contractVersion) {
-		return fmt.Errorf("executor %q does not support contract version %q", executor, contractVersion)
+	if contractVersion != "" {
+		if contractVersion != Version {
+			return fmt.Errorf("executor %q does not support contract version %q", executor, contractVersion)
+		}
+		// Omitted manifest contractVersion means the current protocol; only an
+		// explicit mismatch on the descriptor rejects the pin.
+		if m.ContractVersion != "" && m.ContractVersion != contractVersion {
+			return fmt.Errorf("executor %q does not support contract version %q", executor, contractVersion)
+		}
 	}
 	for name, version := range required {
 		if !m.Supports(name) {

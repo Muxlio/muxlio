@@ -326,6 +326,25 @@ func TestRequestCheckArtifactsCapability(t *testing.T) {
 // TestCompatibilityCheckedBeforeDispatch verifies that Check rejects mismatched
 // contract and executor versions before any invocation can proceed.
 // This mirrors the coordinator's pre-dispatch validation.
+func TestOmittedManifestContractVersionMatchesPinnedCurrentProtocol(t *testing.T) {
+	m := &AdapterManifest{
+		Executor:     "agent/test",
+		Capabilities: map[string]bool{CapabilityProgress: true},
+	}
+	req := Request{
+		Executor:             "agent/test",
+		ContractVersion:      Version,
+		RequiredCapabilities: map[string]string{CapabilityProgress: Version},
+	}
+	if err := req.Check(m); err != nil {
+		t.Fatalf("descriptor without contractVersion must satisfy current protocol pin: %v", err)
+	}
+	m.ContractVersion = "99"
+	if err := req.Check(m); err == nil {
+		t.Fatal("explicit incompatible contract version must still fail")
+	}
+}
+
 func TestCompatibilityCheckedBeforeDispatch(t *testing.T) {
 	m := &AdapterManifest{
 		ManifestVersion: ManifestVersion,
