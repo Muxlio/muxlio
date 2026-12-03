@@ -178,7 +178,10 @@ export interface BuildContext {
 const SESSION_AFFINITY_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 export function assertValidSessionRequirements(opts: ExecutorRequirements & { params?: unknown }): void {
-  const { sessionAffinity, sessionPolicy, session, sessionId, remoteTask, params } = opts;
+  const { sessionAffinity, sessionPolicy, session, remoteTask, params } = opts;
+  if ('sessionId' in opts || (params !== null && typeof params === 'object' && 'sessionId' in params)) {
+    throw new Error('muxlio: sessionId is unsupported; use a structured session request');
+  }
   if (sessionAffinity !== undefined && !SESSION_AFFINITY_RE.test(sessionAffinity)) {
     throw new Error(
       `muxlio: invalid sessionAffinity '${sessionAffinity}'; use 1..128 ASCII letters, digits, '.', '_', ':', or '-' starting with an alphanumeric character`,
@@ -195,18 +198,9 @@ export function assertValidSessionRequirements(opts: ExecutorRequirements & { pa
   if (sessionAffinity !== undefined && sessionPolicy === 'fresh') {
     throw new Error('muxlio: sessionAffinity cannot be combined with sessionPolicy "fresh"');
   }
-  const paramSessionId =
-    params !== null && typeof params === 'object' && !Array.isArray(params)
-      ? (params as Record<string, unknown>)['sessionId']
-      : undefined;
-  const hasExplicitLegacy =
-    session !== undefined ||
-    (sessionId !== undefined && sessionId !== '') ||
-    remoteTask !== undefined ||
-    (typeof paramSessionId === 'string' && paramSessionId !== '');
-  if ((sessionAffinity !== undefined || sessionPolicy !== undefined) && hasExplicitLegacy) {
+  if ((sessionAffinity !== undefined || sessionPolicy !== undefined) && (session !== undefined || remoteTask !== undefined)) {
     throw new Error(
-      'muxlio: sessionAffinity and sessionPolicy cannot be combined with explicit session, sessionId, or remoteTask',
+      'muxlio: sessionAffinity and sessionPolicy cannot be combined with an explicit session or remoteTask',
     );
   }
 }
@@ -470,7 +464,6 @@ class IRBuilder implements BuildContext {
       contractVersion: opts.contractVersion,
       requiredCapabilities: opts.requiredCapabilities,
       session: opts.session,
-      sessionId: opts.sessionId,
       sessionAffinity: opts.sessionAffinity,
       sessionPolicy: opts.sessionPolicy,
       remoteTask: opts.remoteTask,

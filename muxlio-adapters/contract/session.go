@@ -21,10 +21,6 @@ type SessionHandle struct {
 	Recoverable      bool      `json:"recoverable"`
 }
 
-// SessionVersion requires the structured session protocol, including strict
-// resume and runner-version verification, rather than legacy bare IDs.
-const SessionVersion = "2"
-
 type SessionRequest struct {
 	// AllowStateless lets an optional create execute a fresh turn if the
 	// provider cannot offer persistence.
@@ -53,17 +49,17 @@ func (s *SessionHandle) Validate() error {
 }
 
 func (r *Request) CheckSession() error {
+	if len(r.Params) > 0 {
+		var params map[string]json.RawMessage
+		if err := json.Unmarshal(r.Params, &params); err != nil {
+			return fmt.Errorf("invalid execute params: %w", err)
+		}
+		if _, exists := params["sessionId"]; exists {
+			return fmt.Errorf("params.sessionId is unsupported; use a structured session request")
+		}
+	}
 	if r.Session == nil {
 		return nil
-	}
-	var legacy struct {
-		SessionID string `json:"sessionId"`
-	}
-	if len(r.Params) > 0 {
-		_ = json.Unmarshal(r.Params, &legacy)
-	}
-	if r.SessionID != "" || legacy.SessionID != "" {
-		return fmt.Errorf("session cannot be combined with legacy sessionId")
 	}
 	s := r.Session
 	if _, required := r.RequiredCapabilities[CapabilitySession]; s.AllowStateless && (s.Mode != "create" || required) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/muxlio/muxlio-adapters/contract"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -156,7 +157,7 @@ func selectAnyDispatch(tx *sql.Tx, cfg state.AdmissionConfig, d state.Dispatch, 
 			}
 			sessionCapable := false
 			for _, cap := range worker.Capabilities {
-				if cap.Name == name && workers.ManifestSupportsSessionV2(cap.Contract) {
+				if cap.Name == name && cap.Contract.Supports(contract.CapabilitySession) {
 					sessionCapable = true
 					break
 				}

@@ -33,21 +33,62 @@ func (s *Store) CancelAttemptWork(attemptID string) error {
 	return tx.Commit()
 }
 
-// ExpireQueuedAttempt serializes the queue timeout with admission. Once claimed,
-// only execution timeout or the run deadline applies.
+// FenceLostAttempt retires a lost assignment and saves the interruption in the
+// same transaction. The saved result lets a restarted coordinator finish the
+// old attempt without reusing its dispatch identity.
+func (s *Store) FenceLostAttempt(attemptID string, epoch int64, result []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return errors.New("store closed")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := checkCoordinatorEpoch(tx, epoch); err != nil {
+		return err
+	}
+	var lost bool
+	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM assignments a JOIN dispatches d ON a.attempt_id=d.attempt_id
+		WHERE a.attempt_id=? AND a.state='uncertain' AND d.state='uncertain'
+		AND NOT EXISTS (SELECT 1 FROM session_turn_receipts WHERE attempt_id=a.attempt_id AND provider_completed=1))`, attemptID).Scan(&lost); err != nil || !lost {
+		return err
+	}
+	if err := prepareArtifactFenceTx(tx, "", attemptID, time.Now()); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE assignments SET state='cancelled',generation=generation+1 WHERE attempt_id=?`, attemptID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE dispatches SET state='completed' WHERE attempt_id=? AND state='uncertain'`, attemptID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO worker_results(attempt_id,result_json) VALUES(?,?)`, attemptID, result); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ExpireQueuedAttempt serializes the queue timeout with admission and reports
+// an expiry already recorded by an earlier coordinator.
 func (s *Store) ExpireQueuedAttempt(attemptID string, now time.Time) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return false, errors.New("store closed")
 	}
-	var raw string
-	err := s.db.QueryRow(`SELECT request_json FROM dispatches WHERE attempt_id=? AND state IN ('pending','cancelled')`, attemptID).Scan(&raw)
+	var raw, dispatchState string
+	err := s.db.QueryRow(`SELECT request_json,state FROM dispatches WHERE attempt_id=? AND state IN ('pending','queue_expired')`, attemptID).Scan(&raw, &dispatchState)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if dispatchState == "queue_expired" {
+		return true, nil
 	}
 	var req workers.ExecuteRequest
 	if err := decodePersistedValue(raw, &req); err != nil {
@@ -56,7 +97,7 @@ func (s *Store) ExpireQueuedAttempt(attemptID string, now time.Time) (bool, erro
 	if req.ExecutionDeadline != nil || req.QueueDeadline == nil || now.Before(*req.QueueDeadline) {
 		return false, nil
 	}
-	res, err := s.db.Exec(`UPDATE dispatches SET state='cancelled' WHERE attempt_id=? AND state='pending'`, attemptID)
+	res, err := s.db.Exec(`UPDATE dispatches SET state='queue_expired' WHERE attempt_id=? AND state='pending'`, attemptID)
 	if err != nil {
 		return false, err
 	}

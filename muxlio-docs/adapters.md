@@ -56,13 +56,13 @@ executor-facing contract.
 | Protocol | Pi RPC JSONL with runner `1.0.0` or `1.7.0` |
 | Setup | Opt-in `executors.agent/pi.allow: true`; operator provides `pi` and configuration |
 | `artifacts`, `progress`, `usage` | Supported |
-| `session` v2 | Supported (persistent Pi files under operator session dir) |
+| `session` | Supported (persistent Pi files under operator session dir) |
 | `cancel`, `remoteTask`, `typedResult` | Unsupported (explicit errors) |
 | Accounting | Canonical tokens when Pi reports usage; cost unknown |
 | Probe | Checks the binary, version, bounded local JSON syntax, and session path permissions. Effective configuration and provider/model availability remain unverified. |
 | Availability | The qualified Pi v1.0.0 missing-credential rejection can block a worker's default Pi binding. Quota classification is unavailable. |
 
-For session v2, give the worker persistent state via `PI_CODING_AGENT_SESSION_DIR`, `MUXLIO_PI_SESSION_DIR`, or its persistent home. Set `sessionConfigRevision` when changing the operator configuration used by existing sessions.
+For persistent sessions, give the worker persistent state via `PI_CODING_AGENT_SESSION_DIR`, `MUXLIO_PI_SESSION_DIR`, or its persistent home. Set `sessionConfigRevision` when changing the operator configuration used by existing sessions.
 
 In an ordinary SDK workflow's `build` callback, an execute step can use the operator's default Pi configuration:
 

@@ -12,6 +12,11 @@ import (
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
 
+func canReplayUnconfirmedEffect(req workers.ExecuteRequest) bool {
+	return req.Effect == "pure" || req.Effect == "none" ||
+		(req.IdempotencyKey != "" && (req.Effect == "idempotency-key" || req.Effect == "idempotent-with-key"))
+}
+
 // reconcileEffect holds uncertainty durably before asking an adapter. A missing
 // or inconclusive answer never authorizes another external operation.
 func (e *Engine) reconcileEffect(req workers.ExecuteRequest, a state.ExecutionAttempt, node *Node) (workers.ExecuteResult, bool, error) {

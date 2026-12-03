@@ -55,7 +55,7 @@ func (e *Engine) ForkRun(sourceID string, input json.RawMessage, reuse []string)
 
 func reusableNode(n *Node) bool {
 	// Sessions and remote tasks mutate state even when the prompt is labelled pure.
-	return n.Retry != nil && n.Retry.Effect == "pure" && n.Session == nil && n.SessionID == "" && n.RemoteTask == nil && len(n.RequiredCapabilities) == 0 && len(n.ConcurrencyKeys) == 0 && (n.WorkspaceMode == "" || n.WorkspaceMode == "empty")
+	return n.Retry != nil && n.Retry.Effect == "pure" && n.Session == nil && n.RemoteTask == nil && len(n.RequiredCapabilities) == 0 && len(n.ConcurrencyKeys) == 0 && (n.WorkspaceMode == "" || n.WorkspaceMode == "empty")
 }
 
 // fingerprint includes all resolved dependencies, including ordering dependencies,

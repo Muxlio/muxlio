@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"github.com/muxlio/muxlio-adapters/contract"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
+	"github.com/muxlio/muxlio-core/internal/testaccounting"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
 
@@ -221,7 +223,7 @@ func TestAgentAnyPrefersSessionCapableAndPinsExecutorAcrossResume(t *testing.T) 
 	}
 }
 
-func TestCompletedTurnOutputValidationFailureCommitsHandleAndUncertainFences(t *testing.T) {
+func TestFailedSessionTurnsPreserveReceiptsAndRunRetryCreatesSession(t *testing.T) {
 	store, err := sqlite.Open(filepath.Join(t.TempDir(), "fencing.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -272,8 +274,7 @@ func TestCompletedTurnOutputValidationFailureCommitsHandleAndUncertainFences(t *
 		t.Fatalf("expected ProviderCompleted=true OutputValidated=false receipt, got %+v", receiptsVal)
 	}
 
-	// Part 2: Interrupted turn without confirmed completion -> fences binding in uncertain,
-	// blocks subsequent execution until operator ResetSessionBinding advances generation!
+	// An interrupted turn preserves its evidence until the failed run is retried.
 	fakeUncertain := workers.NewFake().WithSessionSupport("agent/codex")
 	failOnce := true
 	fakeUncertain.WithHandler(func(req workers.ExecuteRequest) (workers.ExecuteResult, error) {
@@ -307,33 +308,21 @@ func TestCompletedTurnOutputValidationFailureCommitsHandleAndUncertainFences(t *
 		t.Fatalf("expected uncertain fenced session binding, got %+v", bindingsUnc)
 	}
 
-	// Retry WITHOUT operator session reset must refuse automatic replay!
 	if err := engineUncertain.Retry(runUnc); err != nil {
 		t.Fatal(err)
 	}
 	failOnce = false
-	retryErr := engineUncertain.Run(runUnc)
-	if retryErr == nil || !strings.Contains(retryErr.Error(), "unconfirmed turn") {
-		t.Fatalf("expected MUXLIO_SESSION_UNCERTAIN fence before operator reset, got: %v", retryErr)
-	}
-
-	// Operator explicitly resets the session -> Generation advances to 2 -> Retry succeeds!
-	resetBinding, err := store.ResetSessionBinding(runUnc, bindingsUnc[0].LogicalKey, "operator_verified_clean", "admin")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resetBinding.Generation != 2 || len(resetBinding.InvalidatedGenerations) != 1 {
-		t.Fatalf("expected generation 2 with invalidation provenance, got %+v", resetBinding)
-	}
-	if err := engineUncertain.Retry(runUnc); err != nil {
-		t.Fatal(err)
-	}
 	if err := engineUncertain.Run(runUnc); err != nil {
-		t.Fatalf("expected clean generation 2 execution after operator reset, got: %v", err)
+		t.Fatalf("run retry should create a new conversation: %v", err)
 	}
-	finalBindings, _ := store.ListSessionBindings(runUnc)
-	if finalBindings[0].Generation != 2 || finalBindings[0].State != state.SessionBindingActive || finalBindings[0].Handle.ID != "gen2-handle" {
-		t.Fatalf("unexpected final binding after reset: %+v", finalBindings[0])
+	finalBindings, err := store.ListSessionBindings(runUnc)
+	if err != nil || len(finalBindings) != 1 {
+		t.Fatalf("expected one session binding: %+v, %v", finalBindings, err)
+	}
+	binding := finalBindings[0]
+	if binding.Generation != 2 || binding.State != state.SessionBindingActive || binding.Handle == nil || binding.Handle.ID != "gen2-handle" ||
+		len(binding.InvalidatedGenerations) != 1 || binding.InvalidatedGenerations[0].LastAttemptID != bindingsUnc[0].InFlightAttemptID {
+		t.Fatalf("unexpected binding after run retry: %+v", binding)
 	}
 }
 
@@ -394,5 +383,287 @@ func TestManagedSessionReuseFallsBackWithoutContinuity(t *testing.T) {
 				t.Fatalf("expected one successful stateless turn: %+v, %v", receipts, err)
 			}
 		})
+	}
+}
+
+func TestManagedSessionRetrySelectsAnotherAgent(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		result     workers.ExecuteResult
+		err        error
+		fallback   bool
+		required   bool
+		unresolved bool
+	}{
+		{name: "returned failure", result: workers.ExecuteResult{Error: "execution failed"}},
+		{name: "execution error", err: errors.New("execution failed")},
+		{name: "invalid output", result: workers.ExecuteResult{Outputs: map[string]any{"out": 42}}},
+		{name: "queue timeout", err: workers.QueueTimeoutError{}},
+		{name: "pre-launch reconciliation", result: workers.ExecuteResult{Error: "local session state missing"}},
+		{name: "execution timeout", err: context.DeadlineExceeded},
+		{name: "configured fallback", result: workers.ExecuteResult{Error: "execution failed"}, fallback: true},
+		{name: "required continuity", result: workers.ExecuteResult{Error: "execution failed"}, required: true},
+		{name: "unresolved execution", err: workers.UncertainExecutionError{}, unresolved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := state.New()
+			p := &Plan{IRVersion: CurrentIRVersion, Name: "session-retry", Root: "main",
+				Subgraphs: map[string]Subgraph{"main": {Nodes: []Node{
+					{ID: "start", Kind: KindExecute, Executor: "agent/any", SessionAffinity: "shared",
+						Outputs: map[string]OutputDecl{"out": {Mime: "application/json"}}},
+					{ID: "next", Kind: KindExecute, Executor: "agent/any", SessionAffinity: "shared",
+						Retry:   &RetryPolicy{Effect: "pure", MaxAttempts: 2},
+						Inputs:  map[string]Binding{"prior": {Ref: &ValueRef{Node: "start", Port: "out"}}},
+						Outputs: map[string]OutputDecl{"out": {Mime: "application/json", Schema: json.RawMessage(`{"type":"string"}`)}}},
+					{ID: "finish", Kind: KindExecute, Executor: "agent/any", SessionAffinity: "shared",
+						Inputs: map[string]Binding{"prior": {Ref: &ValueRef{Node: "next", Port: "out"}}}},
+				}}}}
+			nodes := p.Subgraphs["main"].Nodes
+			if tc.name == "pre-launch reconciliation" {
+				nodes[1].Retry.Effect = "reconcile"
+			}
+			if tc.fallback {
+				nodes[1].Executor = "agent/a"
+				nodes[1].FallbackExecutors = []string{"agent/b"}
+			}
+			if tc.required {
+				for i := range nodes {
+					nodes[i].SessionPolicy = SessionPolicyRequired
+				}
+			}
+			fake := workers.NewFake().WithSessionSupport("agent/a", "agent/b").
+				ByExecutor("agent/a", workers.ExecuteResult{}).ByExecutor("agent/b", workers.ExecuteResult{})
+			fake.WithHandler(func(req workers.ExecuteRequest) (workers.ExecuteResult, error) {
+				if req.NodeID == "next" && req.Executor == "agent/a" {
+					result := tc.result
+					started := time.Now()
+					switch tc.name {
+					case "invalid output":
+						result.Session, result.TurnCompleted = req.Session.Handle, true
+					case "queue timeout", "pre-launch reconciliation":
+					default:
+						result.WorkerStartedAt = &started
+					}
+					return result, tc.err
+				}
+				handle := req.Session.Handle
+				if handle == nil {
+					handle = &contract.SessionHandle{ID: req.Executor, Executor: req.Executor, RunnerVersion: "1",
+						OwnerWorker: req.Executor, OwnerEnvironment: "env", ExpiresAt: time.Now().Add(time.Hour)}
+				}
+				result := workers.ExecuteResult{Session: handle, TurnCompleted: true}
+				if req.NodeID != "finish" {
+					result.Outputs = map[string]any{"out": "value"}
+				}
+				return result, nil
+			})
+			engine := NewEngineWithStore(p, fake, store)
+			runID, err := engine.CreateRun(json.RawMessage(`{}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = engine.Run(runID)
+			calls := fake.Calls()
+			if tc.required || tc.unresolved {
+				if err == nil || len(calls) != 2 {
+					t.Fatalf("expected the run to stop after the failed turn: calls=%+v, err=%v", calls, err)
+				}
+				if tc.unresolved {
+					attempts, err := store.ListExecutionAttempts(runID, calls[1].ActivationID)
+					if err != nil || len(attempts) != 1 || attempts[0].State != "awaiting_reconciliation" {
+						t.Fatalf("expected an execution awaiting reconciliation: %+v, %v", attempts, err)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("automatic retry failed: %v", err)
+			}
+			if len(calls) != 4 {
+				t.Fatalf("expected four calls, got %+v", calls)
+			}
+			failed, retry, next := calls[1], calls[2], calls[3]
+			if failed.Executor != "agent/a" || failed.Session.Mode != "resume" || failed.Session.Generation != 1 {
+				t.Fatalf("expected the original conversation on the first attempt: %+v", failed)
+			}
+			if retry.Executor != "agent/b" || retry.AttemptID == failed.AttemptID || retry.Session.Mode != "create" ||
+				retry.Session.Handle != nil || retry.Session.Generation != 2 || retry.Session.TurnNumber != 1 ||
+				len(retry.Session.PriorInputDigests) != 0 || retry.Inputs["prior"] != "value" {
+				t.Fatalf("expected a fresh session with the original workflow inputs: %+v", retry)
+			}
+			if next.Executor != "agent/b" || next.Session.Mode != "resume" || next.Session.Generation != 2 || next.Session.TurnNumber != 2 {
+				t.Fatalf("expected subsequent turns to reuse the replacement session: %+v", next)
+			}
+			receipt, err := store.GetSessionTurnReceipt(failed.AttemptID)
+			if err != nil || receipt == nil || receipt.SessionGeneration != 1 ||
+				receipt.ProviderCompleted != (tc.name == "invalid output") || receipt.NotStarted != (tc.name == "queue timeout" || tc.name == "pre-launch reconciliation") {
+				t.Fatalf("unexpected failed turn receipt: %+v, %v", receipt, err)
+			}
+		})
+	}
+}
+
+func TestManagedSessionReattachesPrelaunchFailureAfterBindingCommit(t *testing.T) {
+	store := state.New()
+	node := Node{ID: "step", Kind: KindExecute, Executor: "agent/example", SessionAffinity: "shared",
+		Retry: &RetryPolicy{Effect: "pure", MaxAttempts: 2}}
+	p := &Plan{IRVersion: CurrentIRVersion, Name: "session-recovery", Root: "main",
+		Subgraphs: map[string]Subgraph{"main": {Nodes: []Node{node}}}}
+	e := NewEngineWithStore(p, workers.NewFake().WithSessionSupport(node.Executor), store)
+	runID, err := e.CreateRun(json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := workers.ExecuteRequest{Executor: node.Executor, Effect: "pure"}
+	ms, err := e.prepareManagedSession(runID, "main", &node, nil, &req, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actID := activationID(runID, nil, node.ID)
+	attemptID := logicalAttemptID(actID, 1)
+	ms.binding.State = state.SessionBindingActive
+	ms.binding.LastCommittedTurn = 1
+	ms.binding.LastAttemptID = "previous-turn"
+	ms.binding.SelectedExecutor = node.Executor
+	ms.binding.Handle = &contract.SessionHandle{ID: "old-session", Executor: node.Executor, RunnerVersion: "1",
+		OwnerWorker: "worker", OwnerEnvironment: "env", ExpiresAt: time.Now().Add(time.Hour)}
+	ms.mode, ms.turnNumber = "resume", 2
+	if err := e.markManagedSessionInFlight(ms, attemptID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordExecutionAttempt(state.ExecutionAttempt{ID: attemptID, RunID: runID, ActivationID: actID,
+		RetryNumber: 1, Executor: node.Executor, State: "queued", Effect: "pure"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.finalizeManagedSessionAttempt(ms, runID, actID, attemptID, node.Executor,
+		workers.ExecuteResult{Error: "local session state missing"}, nil, false, false, "local session state missing"); err != nil {
+		t.Fatal(err)
+	}
+	e.executor = queuedSessionProbe{}
+	req = workers.ExecuteRequest{Executor: node.Executor, Effect: "pure"}
+	recovered, err := e.prepareManagedSession(runID, "main", &node, nil, &req, nil)
+	if err != nil {
+		t.Fatalf("durable pre-launch failure should be recoverable: %v", err)
+	}
+	if recovered.committedAttemptID != attemptID || req.Session.Mode != "resume" || req.Session.Generation != 1 {
+		t.Fatalf("expected to reattach the completed dispatch: %+v, %+v", recovered, req.Session)
+	}
+	if err := e.markManagedSessionInFlight(recovered, attemptID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordExecutionAttempt(state.ExecutionAttempt{ID: attemptID, RunID: runID, ActivationID: actID,
+		RetryNumber: 1, Executor: node.Executor, State: "failed", Effect: "pure", FinishedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	e.executor = workers.NewFake().WithSessionSupport(node.Executor)
+	req = workers.ExecuteRequest{Executor: node.Executor, Effect: "pure"}
+	retry, err := e.prepareManagedSession(runID, "main", &node, nil, &req, nil)
+	if err != nil || retry.mode != "create" || req.Session.Generation != 2 || req.Session.Handle != nil {
+		t.Fatalf("expected a fresh session after recording the recovered failure: %+v, %v", req.Session, err)
+	}
+}
+
+type queuedSessionBudgetExecutor struct {
+	queuedSessionProbe
+	ids []string
+}
+
+func (q *queuedSessionBudgetExecutor) SupportsSession(string) bool { return true }
+
+func (q *queuedSessionBudgetExecutor) ExecuteQueued(req workers.ExecuteRequest) (workers.ExecuteResult, error) {
+	q.ids = append(q.ids, req.AttemptID)
+	if len(q.ids) == 1 {
+		started := time.Now()
+		return workers.ExecuteResult{Error: "recovered worker failure", WorkerStartedAt: &started}, nil
+	}
+	return workers.ExecuteResult{Session: &contract.SessionHandle{
+		ID: "extra", Executor: req.Executor, RunnerVersion: "1", OwnerWorker: "worker", OwnerEnvironment: "env",
+		ExpiresAt: time.Now().Add(time.Hour),
+	}, TurnCompleted: true}, nil
+}
+
+func TestReattachPreservesManagedSessionAttemptBudget(t *testing.T) {
+	store := state.New()
+	node := Node{ID: "step", Kind: KindExecute, Executor: "agent/example", SessionAffinity: "shared",
+		Retry: &RetryPolicy{Effect: "pure", MaxAttempts: 2}}
+	p := &Plan{IRVersion: CurrentIRVersion, Name: "session-budget", Root: "main",
+		Subgraphs: map[string]Subgraph{"main": {Nodes: []Node{node}}}}
+	q := &queuedSessionBudgetExecutor{}
+	e := NewEngineWithStore(p, q, store)
+	runID, err := e.CreateRun(json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	actID := activationID(runID, nil, node.ID)
+	for i, status := range []string{"failed", "queued"} {
+		if err := store.RecordExecutionAttempt(state.ExecutionAttempt{
+			ID: logicalAttemptID(actID, i+1), RunID: runID, ActivationID: actID, RetryNumber: i + 1,
+			Executor: node.Executor, Effect: "pure", State: status,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := workers.ExecuteRequest{Executor: node.Executor, Effect: "pure"}
+	ms, err := e.prepareManagedSession(runID, "main", &node, nil, &req, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.markManagedSessionInFlight(ms, logicalAttemptID(actID, 2)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.executeExecute(runID, &node, nil, &EvalContext{subgraph: "main"})
+	if err == nil || len(q.ids) != 1 || q.ids[0] != logicalAttemptID(actID, 2) {
+		t.Fatalf("recovered second attempt should exhaust the original budget: attempts=%v, err=%v", q.ids, err)
+	}
+}
+
+type lateSessionAccountingExecutor struct {
+	retryStarted chan struct{}
+	recorded     chan error
+	done         chan struct{}
+}
+
+func (q *lateSessionAccountingExecutor) SupportsSession(string) bool { return true }
+
+func (q *lateSessionAccountingExecutor) Execute(req workers.ExecuteRequest) (workers.ExecuteResult, error) {
+	if strings.HasSuffix(req.AttemptID, "-attempt-1") {
+		select {
+		case <-q.retryStarted:
+		case <-q.done:
+			return workers.ExecuteResult{}, nil
+		}
+		q.recorded <- req.AccountingSink.Append(*testaccounting.Tokens(11, 0, 0))
+		return workers.ExecuteResult{}, nil
+	}
+	close(q.retryStarted)
+	if err := <-q.recorded; err != nil {
+		return workers.ExecuteResult{}, err
+	}
+	return workers.ExecuteResult{Session: &contract.SessionHandle{
+		ID: "replacement", Executor: req.Executor, RunnerVersion: "1", OwnerWorker: "worker", OwnerEnvironment: "env",
+		ExpiresAt: time.Now().Add(time.Hour),
+	}, TurnCompleted: true}, nil
+}
+
+func TestLateAccountingStaysWithTimedOutAttempt(t *testing.T) {
+	store := state.New()
+	seconds := 0.3
+	node := Node{ID: "step", Kind: KindExecute, Executor: "agent/example", SessionAffinity: "shared",
+		TimeoutSeconds: &seconds, Retry: &RetryPolicy{Effect: "pure", MaxAttempts: 2}}
+	p := &Plan{IRVersion: CurrentIRVersion, Name: "late-accounting", Root: "main",
+		Subgraphs: map[string]Subgraph{"main": {Nodes: []Node{node}}}}
+	q := &lateSessionAccountingExecutor{retryStarted: make(chan struct{}), recorded: make(chan error, 1), done: make(chan struct{})}
+	defer close(q.done)
+	e := NewEngineWithStore(p, q, store)
+	runID, err := e.CreateRun(json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Run(runID); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := store.ListExecutionAttempts(runID, activationID(runID, nil, node.ID))
+	if err != nil || len(attempts) != 2 || attempts[0].Accounting == nil || attempts[1].Accounting != nil {
+		t.Fatalf("late usage must stay with first attempt: %+v, %v", attempts, err)
 	}
 }

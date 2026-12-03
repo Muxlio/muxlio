@@ -116,7 +116,7 @@ func sessionExecutor(t *testing.T) *ScriptExecutor {
 	if err != nil {
 		t.Fatal(err)
 	}
-	script := writeManifest(t, dir, "test", adapterManifest{Executor: "test", ExecutorVersion: "1", CapabilityVersions: map[string]string{contract.CapabilitySession: contract.SessionVersion}, Capabilities: map[string]bool{contract.CapabilitySession: true}})
+	script := writeManifest(t, dir, "test", adapterManifest{Executor: "test", ExecutorVersion: "1", Capabilities: map[string]bool{contract.CapabilitySession: true}})
 	body := fmt.Sprintf("#!/bin/sh\nexec '%s' -test.run=TestSessionAdapterProcess -- muxlio-session-fixture\n", strings.ReplaceAll(binary, "'", "'\\''"))
 	if err := os.WriteFile(script, []byte(body), 0700); err != nil {
 		t.Fatal(err)
@@ -234,7 +234,7 @@ func TestSessionMissingStateAndFalseContinuityFailClosed(t *testing.T) {
 			case "expired":
 				handle.ExpiresAt = time.Now().Add(-time.Minute)
 			case "adapter-version":
-				raw, _ := json.Marshal(adapterManifest{Executor: "test", ExecutorVersion: "2", CapabilityVersions: map[string]string{contract.CapabilitySession: contract.SessionVersion}, Capabilities: map[string]bool{contract.CapabilitySession: true}})
+				raw, _ := json.Marshal(adapterManifest{Executor: "test", ExecutorVersion: "2", Capabilities: map[string]bool{contract.CapabilitySession: true}})
 				_ = os.WriteFile(s.scriptPath("test")+".json", raw, 0600)
 			default:
 				req.Task = scenario
@@ -492,5 +492,22 @@ func TestSessionWorkerAcceptsOnlyOptionalStatelessFallback(t *testing.T) {
 	result, err = s.Execute(req)
 	if err != nil || result.Error == "" || result.SessionUnavailable {
 		t.Fatalf("required create accepted a fallback: %+v, %v", result, err)
+	}
+}
+
+func TestOptionalSessionExecutesStatelessAdapter(t *testing.T) {
+	s := sessionExecutor(t)
+	if err := os.WriteFile(s.scriptPath("test")+".json", []byte(`{"executor":"test","executorVersion":"1"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	req := ExecuteRequest{Executor: "test", AttemptID: "optional", Session: &contract.SessionRequest{Mode: "create", AllowStateless: true}}
+	result, err := s.Execute(req)
+	if err != nil || result.Error != "" || !result.SessionUnavailable || result.Session != nil || result.WorkerStartedAt == nil {
+		t.Fatalf("optional create must run without a session: %+v, %v", result, err)
+	}
+	req.RequiredCapabilities = map[string]string{contract.CapabilitySession: ""}
+	result, err = s.Execute(req)
+	if err == nil || result.SessionUnavailable || result.WorkerStartedAt != nil {
+		t.Fatalf("explicit session requirement must prevent stateless execution: %+v, %v", result, err)
 	}
 }

@@ -12,8 +12,5 @@
     "remoteTask": false,
     "typedResult": false
   },
-  "capabilityVersions": {
-    "session": "2"
-  },
   "probeVersion": "1"
 }

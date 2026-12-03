@@ -25,7 +25,7 @@ func TestLostSessionReportsUncertaintyWhenOwnerIsOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := NewCoordinator(store)
-	manifest := &contract.AdapterManifest{Executor: "test", Capabilities: map[string]bool{contract.CapabilitySession: true}, CapabilityVersions: map[string]string{contract.CapabilitySession: contract.SessionVersion}}
+	manifest := &contract.AdapterManifest{Executor: "test", Capabilities: map[string]bool{contract.CapabilitySession: true}}
 	worker := state.Worker{ID: "owner", Capacity: 1, LastSeen: time.Now(), Capabilities: []state.WorkerCapability{{Name: "test", Contract: manifest}}, Labels: map[string]string{workers.SessionEnvironmentLabel: "env"}}
 	if err := store.RegisterWorker(worker); err != nil {
 		t.Fatal(err)
@@ -49,6 +49,54 @@ func TestLostSessionReportsUncertaintyWhenOwnerIsOffline(t *testing.T) {
 	var uncertain workers.UncertainExecutionError
 	if !errors.As(err, &uncertain) {
 		t.Fatalf("lost session must require explicit resolution, got %v", err)
+	}
+}
+
+func TestSessionExpirationDistinguishesAdmissionFromExecution(t *testing.T) {
+	for _, claimed := range []bool{false, true} {
+		name := "queued"
+		if claimed {
+			name = "claimed"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := newSQLiteStoreForPreflight(t)
+			if err := store.CreateRun(&state.Run{ID: "run"}); err != nil {
+				t.Fatal(err)
+			}
+			c := NewCoordinator(store)
+			capability := readyCapability("test", "1")
+			capability.Contract = &contract.AdapterManifest{Capabilities: map[string]bool{contract.CapabilitySession: true}}
+			registerWorker(t, store, "worker", []state.WorkerCapability{capability}, map[string]string{workers.SessionEnvironmentLabel: "env"})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			req := workers.ExecuteRequest{Context: ctx, RunID: "run", ActivationID: "act", AttemptID: "attempt", Executor: "test",
+				Session: &contract.SessionRequest{Mode: "resume", Handle: &contract.SessionHandle{
+					ID: "session", Executor: "test", RunnerVersion: "1", OwnerWorker: "worker", OwnerEnvironment: "env",
+					ExpiresAt: time.Now().Add(time.Second),
+				}},
+			}
+			raw, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.EnqueueDispatch(state.Dispatch{AssignmentID: req.AttemptID, RunID: req.RunID, ActivationID: req.ActivationID,
+				AttemptID: req.AttemptID, Executor: req.Executor, Request: raw}); err != nil {
+				t.Fatal(err)
+			}
+			if claimed {
+				if assignment, err := c.NextAssignmentForInstance("worker", "worker-inst"); err != nil || assignment == nil {
+					t.Fatalf("claim: %+v, %v", assignment, err)
+				}
+			}
+			result, err := c.Execute(req)
+			if claimed {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("claimed turn must report an execution interruption: %+v, %v", result, err)
+				}
+			} else if err != nil || result.Error != "session expired before admission" {
+				t.Fatalf("unclaimed turn must report a pre-launch failure: %+v, %v", result, err)
+			}
+		})
 	}
 }
 
@@ -179,7 +227,7 @@ func TestDispatchReturnsDurableResultAndRenewsLease(t *testing.T) {
 	}
 	session := &contract.SessionHandle{ID: "opaque", Executor: "test", RunnerVersion: "runner-1", OwnerWorker: "worker", OwnerEnvironment: "env", ExpiresAt: time.Now().Add(time.Hour).UTC(), Recoverable: true}
 
-	err = c.Complete("worker", WorkerCompletion{AssignmentID: a.AssignmentID, RunID: a.RunID, ActivationID: a.ActivationID, AttemptID: a.AttemptID, CoordinatorEpoch: a.CoordinatorEpoch, Generation: a.Generation, State: "succeeded", Outputs: map[string]any{"answer": "ok"}, Logs: "worker logs", Session: session, SessionID: "session", RemoteTask: &contract.RemoteTaskReference{ID: "task", URL: "https://example.test/task"}, Accounting: testaccounting.Tokens(9, 4, 2)})
+	err = c.Complete("worker", WorkerCompletion{AssignmentID: a.AssignmentID, RunID: a.RunID, ActivationID: a.ActivationID, AttemptID: a.AttemptID, CoordinatorEpoch: a.CoordinatorEpoch, Generation: a.Generation, State: "succeeded", Outputs: map[string]any{"answer": "ok"}, Logs: "worker logs", Session: session, RemoteTask: &contract.RemoteTaskReference{ID: "task", URL: "https://example.test/task"}, Accounting: testaccounting.Tokens(9, 4, 2)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +236,7 @@ func TestDispatchReturnsDurableResultAndRenewsLease(t *testing.T) {
 		if err := <-errs; err != nil {
 			t.Fatal(err)
 		}
-		if result.Session == nil || *result.Session != *session || result.SessionID != "session" || result.RemoteTask == nil || result.RemoteTask.ID != "task" || result.RemoteTask.URL != "https://example.test/task" || result.Outputs["answer"] != "ok" || result.Logs != "worker logs" || result.Accounting == nil || testaccounting.TokenValue(result.Accounting, "input") != 9 || testaccounting.TokenValue(result.Accounting, "output") != 4 || testaccounting.TokenValue(result.Accounting, "cached") != 2 {
+		if result.Session == nil || *result.Session != *session || result.RemoteTask == nil || result.RemoteTask.ID != "task" || result.RemoteTask.URL != "https://example.test/task" || result.Outputs["answer"] != "ok" || result.Logs != "worker logs" || result.Accounting == nil || testaccounting.TokenValue(result.Accounting, "input") != 9 || testaccounting.TokenValue(result.Accounting, "output") != 4 || testaccounting.TokenValue(result.Accounting, "cached") != 2 {
 			t.Fatalf("lost completion: %#v", result)
 		}
 	case <-time.After(3 * time.Second):

@@ -229,7 +229,7 @@ func TestSessionInputDeliveryThroughWorker(t *testing.T) {
 			defer cancel()
 			server := httptest.NewServer(WithAuth(NewRouter(s, nil, NewWorkerProtocolHandler(c)), "admin", "worker"))
 			defer server.Close()
-			manifest := &contract.AdapterManifest{Executor: "test", Capabilities: map[string]bool{contract.CapabilitySession: true, contract.CapabilitySessionInput: true, contract.CapabilityLiveInput: live}, CapabilityVersions: map[string]string{contract.CapabilitySession: contract.SessionVersion}}
+			manifest := &contract.AdapterManifest{Executor: "test", Capabilities: map[string]bool{contract.CapabilitySession: true, contract.CapabilitySessionInput: true, contract.CapabilityLiveInput: live}}
 			handle := &contract.SessionHandle{ID: "s", Executor: "test", RunnerVersion: "1", OwnerWorker: "worker", OwnerEnvironment: "env", ExpiresAt: time.Now().Add(time.Hour)}
 			fixture := &inputDeliveryExecutor{handle: handle, started: make(chan workers.ExecuteRequest, 4), release: make(chan struct{})}
 			stopped := make(chan error, 1)

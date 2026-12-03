@@ -95,7 +95,14 @@ func TestResolveSessionLogicalKeyIsolationAndReuse(t *testing.T) {
 }
 
 func TestValidateSessionAffinities(t *testing.T) {
-	t.Run("rejects conflict with explicit session handle or legacy sessionId", func(t *testing.T) {
+	t.Run("rejects a bare session ID in plan JSON", func(t *testing.T) {
+		var p Plan
+		err := json.Unmarshal([]byte(`{"subgraphs":{"root":{"nodes":[{"id":"step","kind":"execute","executor":"agent/example","sessionId":"bare-id"}]}}}`), &p)
+		if err == nil {
+			t.Fatal("plan decoder accepted a bare session ID")
+		}
+	})
+	t.Run("rejects conflict with an explicit session handle", func(t *testing.T) {
 		p := &Plan{
 			IRVersion: CurrentIRVersion,
 			Name:      "conflict",
@@ -114,7 +121,7 @@ func TestValidateSessionAffinities(t *testing.T) {
 						Kind:          KindExecute,
 						Executor:      "agent/codex",
 						SessionPolicy: SessionPolicyReuse,
-						SessionID:     "legacy-123",
+						Session:       &contract.SessionRequest{Mode: "create"},
 					},
 				}},
 			},

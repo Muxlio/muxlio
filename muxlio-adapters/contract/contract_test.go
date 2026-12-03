@@ -87,7 +87,7 @@ func TestExactOptionalRevisions(t *testing.T) {
 }
 
 func TestImplicitRequirementsDoNotMutateCaller(t *testing.T) {
-	r := Request{Executor: "test", SessionID: "existing", RequiredCapabilities: map[string]string{CapabilityProgress: Version}}
+	r := Request{Executor: "test", Session: &SessionRequest{Mode: "create"}, RequiredCapabilities: map[string]string{CapabilityProgress: Version}}
 	err := r.Check(&AdapterManifest{Capabilities: map[string]bool{CapabilityProgress: true}})
 	if err == nil || !strings.Contains(err.Error(), CapabilitySession) {
 		t.Fatalf("session silently emulated: %v", err)
@@ -98,13 +98,11 @@ func TestImplicitRequirementsDoNotMutateCaller(t *testing.T) {
 }
 
 func TestImplicitRequirementsPreserveExplicitRevisions(t *testing.T) {
-	for _, capability := range []string{CapabilitySession, CapabilityRemoteTask, CapabilityArtifacts} {
+	for _, capability := range []string{CapabilityRemoteTask, CapabilityArtifacts} {
 		t.Run(capability, func(t *testing.T) {
 			m := &AdapterManifest{Capabilities: map[string]bool{capability: true}}
 			r := Request{Executor: "test", RequiredCapabilities: map[string]string{capability: "99"}}
 			switch capability {
-			case CapabilitySession:
-				r.SessionID = "existing"
 			case CapabilityRemoteTask:
 				r.RemoteTask = &RemoteTaskReference{ID: "existing"}
 			case CapabilityArtifacts:
@@ -259,14 +257,13 @@ func TestRequestCheckUsageCapability(t *testing.T) {
 	}
 }
 
-// TestRequestCheckSessionCapability verifies that SessionID in the request
-// implicitly requires the session capability, and is not emulated when absent.
+// TestRequestCheckSessionCapability verifies that a structured session request
+// requires the session capability.
 func TestRequestCheckSessionCapability(t *testing.T) {
 	without := &AdapterManifest{Executor: "test"}
 	with := &AdapterManifest{Executor: "test", Capabilities: map[string]bool{CapabilitySession: true}}
 
-	// Implicit via SessionID field.
-	req := Request{Executor: "test", SessionID: "sess-1"}
+	req := Request{Executor: "test", Session: &SessionRequest{Mode: "create"}}
 	err := req.Check(without)
 	if err == nil {
 		t.Error("session implicitly emulated without capability")
@@ -279,14 +276,6 @@ func TestRequestCheckSessionCapability(t *testing.T) {
 		t.Errorf("session rejected when declared: %v", err)
 	}
 
-	// Implicit via legacy params.sessionId.
-	legacyReq := Request{Executor: "test", Params: json.RawMessage(`{"sessionId":"existing"}`)}
-	if err := legacyReq.Check(without); err == nil {
-		t.Error("legacy params.sessionId implicitly emulated")
-	}
-	if err := legacyReq.Check(with); err != nil {
-		t.Errorf("legacy params.sessionId rejected when declared: %v", err)
-	}
 }
 
 // TestRequestCheckRemoteTaskCapability verifies that RemoteTask in the request

@@ -33,13 +33,15 @@ type ExecuteRequest struct {
 	Session                  *contract.SessionRequest      `json:"session,omitempty"`
 	SessionLogicalKey        string                        `json:"sessionLogicalKey,omitempty"`
 	AuthorizedArtifactInputs []string                      `json:"authorizedArtifactInputs,omitempty"`
-	SessionID                string                        `json:"sessionId,omitempty"`
 	RemoteTask               *contract.RemoteTaskReference `json:"remoteTask,omitempty"`
 	// ArtifactInputCeiling narrows pinned artifact authority before dispatch.
 	ArtifactInputCeiling *[]string `json:"-"`
 	// LifetimeContext is the hosting coordinator lifetime. Its cancellation
 	// suspends durable dispatch for recovery instead of revoking workflow intent.
 	LifetimeContext context.Context `json:"-"`
+	// FenceOnWorkerLoss lets the coordinator retire a lost assignment before a
+	// new attempt creates its own conversation.
+	FenceOnWorkerLoss bool `json:"-"`
 	// AvailabilityTrial records which cooldown a claimed assignment can clear.
 	AvailabilityTrial   *time.Time `json:"availabilityTrial,omitempty"`
 	ExecutionDeadline   *time.Time `json:"executionDeadline,omitempty"`
@@ -115,7 +117,7 @@ type ExecutionPolicy struct {
 // copy safe to pass to an executor. A required policy must name the selected
 // executor and every secret being propagated.
 func GuardRequest(req ExecuteRequest) (ExecuteRequest, error) {
-	if err := (&contract.Request{Executor: req.Executor, Session: req.Session, SessionID: req.SessionID, Params: req.Params}).CheckSession(); err != nil {
+	if err := (&contract.Request{Executor: req.Executor, Session: req.Session, Params: req.Params}).CheckSession(); err != nil {
 		return ExecuteRequest{}, err
 	}
 	var configErr error
@@ -214,7 +216,7 @@ func NewFake() *FakeExecutor {
 	}
 }
 
-// WithSessionSupport enables session v2 simulation on FakeExecutor for the
+// WithSessionSupport enables persistent session simulation on FakeExecutor for the
 // specified executors (or all executors when none are named).
 func (f *FakeExecutor) WithSessionSupport(executors ...string) *FakeExecutor {
 	f.mu.Lock()
@@ -237,8 +239,8 @@ func (f *FakeExecutor) WithHandler(fn func(ExecuteRequest) (ExecuteResult, error
 	return f
 }
 
-// SupportsSessionV2 reports whether FakeExecutor simulates persistent sessions for executor.
-func (f *FakeExecutor) SupportsSessionV2(executor string) bool {
+// SupportsSession reports whether FakeExecutor simulates persistent sessions for executor.
+func (f *FakeExecutor) SupportsSession(executor string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.sessionsEnabled || f.sessionExecutors[executor] || f.sessionExecutors["*"] {

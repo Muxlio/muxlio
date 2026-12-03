@@ -222,7 +222,6 @@ class RecordingContext {
       contractVersion: opts.contractVersion,
       requiredCapabilities: opts.requiredCapabilities,
       session: opts.session,
-      sessionId: opts.sessionId,
       sessionAffinity: opts.sessionAffinity,
       sessionPolicy: opts.sessionPolicy,
       remoteTask: opts.remoteTask,

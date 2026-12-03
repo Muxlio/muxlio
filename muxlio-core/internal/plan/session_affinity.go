@@ -81,18 +81,6 @@ func LoopSubgraphs(p *Plan) map[string]bool {
 	return reachable
 }
 
-func hasParamSessionID(raw json.RawMessage) bool {
-	if len(raw) == 0 {
-		return false
-	}
-	var params map[string]any
-	if json.Unmarshal(raw, &params) != nil {
-		return false
-	}
-	id, ok := params["sessionId"].(string)
-	return ok && id != ""
-}
-
 // EffectiveSessionSpec resolves whether automatic session continuity applies to node.
 // Plans reuse conversations for explicit sessionAffinity, explicit reuse/required
 // policies, and repeated activations of loop-reachable agent execute nodes.
@@ -100,7 +88,7 @@ func EffectiveSessionSpec(p *Plan, sgName string, node *Node, loopReachable map[
 	if node == nil || node.Kind != KindExecute || p == nil || p.IRVersion == "" {
 		return SessionAffinitySpec{}
 	}
-	if node.Session != nil || node.SessionID != "" || node.RemoteTask != nil || hasParamSessionID(node.Params) {
+	if node.Session != nil || node.RemoteTask != nil {
 		return SessionAffinitySpec{}
 	}
 	if node.SessionPolicy == SessionPolicyFresh {
@@ -337,15 +325,15 @@ func validateSessionAffinities(p *Plan) []ValidationError {
 					Fix:      `Set sessionPolicy to "reuse", "required", or "fresh", or omit it.`,
 				})
 			}
-			hasExplicitLegacy := node.Session != nil || node.SessionID != "" || node.RemoteTask != nil || hasParamSessionID(node.Params)
-			if (node.SessionAffinity != "" || node.SessionPolicy != "") && hasExplicitLegacy {
+			hasExplicitSessionOrRemoteTask := node.Session != nil || node.RemoteTask != nil
+			if (node.SessionAffinity != "" || node.SessionPolicy != "") && hasExplicitSessionOrRemoteTask {
 				errs = append(errs, ValidationError{
 					Code:     "MUXLIO_SESSION_CONFLICT",
 					Severity: "error",
 					Phase:    "plan",
 					Subgraph: sgName,
 					NodeID:   node.ID,
-					Message:  "automatic sessionAffinity/sessionPolicy cannot be combined with explicit session, sessionId, or remoteTask",
+					Message:  "automatic sessionAffinity/sessionPolicy cannot be combined with an explicit session or remoteTask",
 					Fix:      "Use either automatic sessionAffinity/sessionPolicy or an explicit session/remoteTask request, not both.",
 				})
 			}

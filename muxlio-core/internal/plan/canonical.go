@@ -3,6 +3,7 @@ package plan
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"sort"
 	"strconv"
@@ -13,6 +14,22 @@ import (
 // Preserve the compiler's JSON representation (including optional zero values)
 // while it matches the typed plan. A changed typed plan never reuses stale bytes.
 type planJSON Plan
+
+func (n *Node) UnmarshalJSON(data []byte) error {
+	type nodeJSON Node
+	var decoded struct {
+		nodeJSON
+		UnsupportedSessionID json.RawMessage `json:"sessionId"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if len(decoded.UnsupportedSessionID) != 0 {
+		return fmt.Errorf("node %q: sessionId is unsupported; use a structured session request", decoded.ID)
+	}
+	*n = Node(decoded.nodeJSON)
+	return nil
+}
 
 func (p *Plan) UnmarshalJSON(data []byte) error {
 	var v planJSON

@@ -25,7 +25,7 @@ func TestExplainDispatchPreservesEnvironmentEvidence(t *testing.T) {
 }
 
 func TestExplainWorkerDispatchSessionOwnership(t *testing.T) {
-	caps := []state.WorkerCapability{{Name: "test", Contract: &contract.AdapterManifest{Capabilities: map[string]bool{contract.CapabilitySession: true}, CapabilityVersions: map[string]string{contract.CapabilitySession: contract.SessionVersion}}}}
+	caps := []state.WorkerCapability{{Name: "test", Contract: &contract.AdapterManifest{Capabilities: map[string]bool{contract.CapabilitySession: true}}}}
 	req := ExecuteRequest{Executor: "test", Session: &contract.SessionRequest{Mode: "resume", Handle: &contract.SessionHandle{ID: "session", Executor: "test", RunnerVersion: "1.0.0", OwnerWorker: "owner", OwnerEnvironment: "env", ExpiresAt: time.Now().Add(time.Hour)}}}
 	raw, _ := json.Marshal(req)
 	labels := map[string]string{SessionEnvironmentLabel: "env"}

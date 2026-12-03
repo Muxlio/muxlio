@@ -29,7 +29,7 @@ type f08FakeExecutor struct {
 	agentSelect string
 }
 
-func (f *f08FakeExecutor) SupportsSessionV2(string) bool {
+func (f *f08FakeExecutor) SupportsSession(string) bool {
 	return true
 }
 

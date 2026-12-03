@@ -151,7 +151,7 @@ func TestLocalAnyAgentSelectionResumesLocallyOwnedSession(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "agent-test"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	manifest := `{"manifestVersion":"1","contractVersion":"1","probeVersion":"1","executor":"agent/test","executorVersion":"1","capabilities":{"session":true},"capabilityVersions":{"session":"` + contract.SessionVersion + `"}}`
+	manifest := `{"manifestVersion":"1","contractVersion":"1","probeVersion":"1","executor":"agent/test","executorVersion":"1","capabilities":{"session":true}}`
 	if err := os.WriteFile(filepath.Join(dir, "agent-test.json"), []byte(manifest), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +238,7 @@ func TestCompatibleAgentsEnforcesConcreteContractAndPolicy(t *testing.T) {
 	if len(names) != 1 || names[0] != "agent/b" {
 		t.Fatalf("candidates = %v", names)
 	}
-	req.RequiredCapabilities = map[string]string{contract.CapabilitySession: contract.SessionVersion}
+	req.RequiredCapabilities = map[string]string{contract.CapabilitySession: ""}
 	if names := CompatibleAgents(req, w); len(names) != 0 {
 		t.Fatalf("unsupported session accepted: %v", names)
 	}
@@ -255,7 +255,7 @@ func TestCompatibleAgentsEnforcesConcreteContractAndPolicy(t *testing.T) {
 }
 
 func TestAnyAgentResumeKeepsSessionOwner(t *testing.T) {
-	descriptor := &contract.AdapterManifest{Capabilities: map[string]bool{contract.CapabilitySession: true}, CapabilityVersions: map[string]string{contract.CapabilitySession: contract.SessionVersion}}
+	descriptor := &contract.AdapterManifest{Capabilities: map[string]bool{contract.CapabilitySession: true}}
 	w := state.Worker{ID: "owner", Labels: map[string]string{SessionEnvironmentLabel: "env"}, Capabilities: []state.WorkerCapability{{Name: "agent/a", Contract: descriptor}, {Name: "agent/b", Contract: descriptor}}}
 	req := ExecuteRequest{Executor: "any", Session: &contract.SessionRequest{Mode: "resume", Handle: &contract.SessionHandle{ID: "session", Executor: "agent/b", RunnerVersion: "1", OwnerWorker: "owner", OwnerEnvironment: "env", ExpiresAt: time.Now().Add(time.Hour)}}}
 	names := CompatibleAgents(req, w)

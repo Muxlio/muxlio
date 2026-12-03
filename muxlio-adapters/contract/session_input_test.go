@@ -7,7 +7,7 @@ import (
 
 func TestSessionInputRequiresDeclaredDeliveryGuarantees(t *testing.T) {
 	handle := &SessionHandle{ID: "s", Executor: "test", RunnerVersion: "1", OwnerWorker: "w", OwnerEnvironment: "env", ExpiresAt: time.Now().Add(time.Hour)}
-	manifest := &AdapterManifest{Executor: "test", Capabilities: map[string]bool{CapabilitySession: true}, CapabilityVersions: map[string]string{CapabilitySession: SessionVersion}}
+	manifest := &AdapterManifest{Executor: "test", Capabilities: map[string]bool{CapabilitySession: true}}
 	req := Request{Executor: "test", Session: &SessionRequest{Mode: "resume", Handle: handle}, SessionInputs: []SessionInput{{Version: "1", RequestID: "request", Message: "steer"}}}
 	if err := req.Check(manifest); err == nil {
 		t.Fatal("input silently emulated")
@@ -24,7 +24,7 @@ func TestSessionInputRequiresDeclaredDeliveryGuarantees(t *testing.T) {
 	if err := req.Check(manifest); err != nil {
 		t.Fatal(err)
 	}
-	manifest.CapabilityVersions[CapabilityLiveInput] = "future"
+	manifest.CapabilityVersions = map[string]string{CapabilityLiveInput: "future"}
 	if err := req.Check(manifest); err == nil {
 		t.Fatal("unknown live capability version accepted")
 	}

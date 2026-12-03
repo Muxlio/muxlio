@@ -809,7 +809,6 @@ function compileStepExecute<TOutputs extends TaskOutputSchema>(
     contractVersion: def.contractVersion,
     requiredCapabilities: def.requiredCapabilities,
     session: def.session,
-    sessionId: def.sessionId,
     sessionAffinity: def.sessionAffinity,
     sessionPolicy: def.sessionPolicy,
     remoteTask: def.remoteTask,

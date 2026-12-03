@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -417,11 +416,7 @@ func TestSessionEfficiencyWorkloadsWithFakeProviders(t *testing.T) {
 
 			dir := filepath.Join(t.TempDir(), name)
 			obs, err := runCase(dir, name, p, fake, 4, 1)
-			if name == "session-worker-restart" {
-				if err == nil || obs.Correct || !strings.Contains(err.Error(), "MUXLIO_SESSION_INCOMPATIBLE") {
-					t.Fatalf("missing native state must fail the resumed workflow, got %v", err)
-				}
-			} else if err != nil || !obs.Correct {
+			if err != nil || !obs.Correct {
 				t.Fatalf("session benchmark %s failed: err=%v obs=%+v", name, err, obs)
 			}
 			if obs.Sessions == nil {
@@ -429,8 +424,8 @@ func TestSessionEfficiencyWorkloadsWithFakeProviders(t *testing.T) {
 			}
 			switch name {
 			case "session-worker-restart":
-				if obs.Sessions.UncertainBindings != 0 || obs.Sessions.InvalidatedGenerations != 1 || obs.Sessions.CreatedTurns != 2 {
-					t.Fatalf("expected an invalidated binding and no replacement conversation, got %+v", obs.Sessions)
+				if obs.Sessions.UncertainBindings != 0 || obs.Sessions.InvalidatedGenerations != 1 || obs.Sessions.CreatedTurns != 3 {
+					t.Fatalf("expected one retired generation and a replacement conversation, got %+v", obs.Sessions)
 				}
 			case "session-oneshot-normal", "session-oneshot-stable-prefix":
 				if obs.Sessions.ResumedTurns != 0 || obs.Sessions.StatelessTurns == 0 {

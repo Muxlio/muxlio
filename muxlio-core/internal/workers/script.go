@@ -193,12 +193,7 @@ func (s *ScriptExecutor) execute(req ExecuteRequest) (ExecuteResult, error) {
 	}
 
 	if capErr := CheckAdapterCapabilities(req, manifest); capErr != nil {
-		d := diagnostic.New("MUXLIO_INCOMPATIBLE_REQUIREMENTS", "runtime", capErr.Error(), "Select an adapter whose descriptor satisfies the requested contract, versions, and capabilities, or correct the node requirements.")
-		d.Requirements = map[string]any{"contractVersion": req.ContractVersion, "executorVersion": req.ExecutorVersion, "capabilities": req.RequiredCapabilities, "environment": req.Environment, "sessionRequested": req.SessionID != "", "remoteTaskRequested": req.RemoteTask != nil}
-		d.Expected = d.Requirements
-		d.Actual = manifest
-		d.Causes = []diagnostic.Diagnostic{diagnostic.New("MUXLIO_CAUSE", "runtime", capErr.Error(), "")}
-		return ExecuteResult{}, &d
+		return ExecuteResult{}, incompatibleRequirements(req, manifest, capErr)
 	}
 
 	// Keep each attempt's workspace under the run so incidental agent files
@@ -248,7 +243,7 @@ func (s *ScriptExecutor) execute(req ExecuteRequest) (ExecuteResult, error) {
 		Executor:      req.Executor, ExecutorVersion: req.ExecutorVersion, Environment: req.Environment,
 		ContractVersion: req.ContractVersion, RequiredCapabilities: req.RequiredCapabilities,
 		Action: req.Action, OperationAttemptID: req.OperationAttemptID, Effect: req.Effect, IdempotencyKey: req.IdempotencyKey,
-		SessionInputs: req.SessionInputs, Session: req.Session, SessionID: req.SessionID, RemoteTask: req.RemoteTask,
+		SessionInputs: req.SessionInputs, Session: req.Session, RemoteTask: req.RemoteTask,
 		Workspace: req.Workspace, WorkDir: workDir,
 		HostExecutionAllowed: s.Executors[req.Executor].ExplicitlyAllowed(),
 		RunID:                req.RunID, ActivationID: req.ActivationID, AttemptID: req.AttemptID,

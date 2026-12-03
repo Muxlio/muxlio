@@ -9,7 +9,7 @@ import (
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
 
-func (e *Engine) prepareExecutionAttempt(req workers.ExecuteRequest, node *Node, scope []string, prior []state.ExecutionAttempt, keyedExecutor string, retryNumber int) (workers.ExecuteRequest, time.Time, error) {
+func (e *Engine) prepareExecutionAttempt(req workers.ExecuteRequest, node *Node, scope []string, prior []state.ExecutionAttempt, keyedExecutor string, retryNumber int, reattaching bool) (workers.ExecuteRequest, time.Time, error) {
 	if e.EnvironmentGate != nil && !req.ProtectedProfileBound {
 		if gErr := e.EnvironmentGate(req.RunID); gErr != nil {
 			return req, time.Time{}, gErr
@@ -65,7 +65,7 @@ func (e *Engine) prepareExecutionAttempt(req workers.ExecuteRequest, node *Node,
 			}
 			preferences, load := selectionPreferences(req.RunID, node, scope, history, dependencies)
 			if req.Session != nil && req.Session.Mode == "create" {
-				preferences.PreferSessionV2 = true
+				preferences.PreferSession = true
 			}
 			req.AgentSelection = preferences
 			if !deferred {
@@ -79,7 +79,7 @@ func (e *Engine) prepareExecutionAttempt(req workers.ExecuteRequest, node *Node,
 				}
 			}
 		}
-	} else {
+	} else if !reattaching {
 		resolved, err := e.resolveAvailableExecutor(req.Executor, node)
 		if err != nil {
 			return req, time.Time{}, err

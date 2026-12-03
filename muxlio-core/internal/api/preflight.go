@@ -144,7 +144,7 @@ type PreflightWorkerEvidence struct {
 type ExecutorConstraints struct {
 	WorkspaceMode string `json:"workspaceMode,omitempty"`
 	// RequiredCapabilities are the optional adapter capabilities all matching
-	// nodes require (e.g. {"session":"2","artifacts":"1"}).
+	// nodes require (e.g. {"session":"","artifacts":"1"}).
 	RequiredCapabilities map[string]string `json:"requiredCapabilities,omitempty"`
 
 	// ExecutorVersion is the exact version pin required, if any.
@@ -203,7 +203,7 @@ func collectExecutorRequirements(p *plan.Plan) []*executorRequirements {
 				for k, v := range reqCaps {
 					merged[k] = v
 				}
-				merged[contract.CapabilitySession] = contract.SessionVersion
+				merged[contract.CapabilitySession] = ""
 				reqCaps = merged
 			} else if sessReq != nil {
 				sessionRequired = true
@@ -215,7 +215,7 @@ func collectExecutorRequirements(p *plan.Plan) []*executorRequirements {
 				sessionAffinity: spec.AffinityID, sessionPolicy: spec.Policy, sessionRequired: sessionRequired,
 				request: workers.ExecuteRequest{Executor: node.Executor, ExecutorVersion: node.ExecutorVersion,
 					ContractVersion: node.ContractVersion, RequiredCapabilities: reqCaps,
-					Environment: node.Environment, Session: sessReq, SessionID: node.SessionID, RemoteTask: node.RemoteTask,
+					Environment: node.Environment, Session: sessReq, RemoteTask: node.RemoteTask,
 					PlacementLabels: node.PlacementLabels, WorkspaceMode: node.WorkspaceMode,
 					ConcurrencyKeys: node.ConcurrencyKeys, Params: node.Params},
 			}
@@ -523,7 +523,7 @@ func preflightReasonMessage(reason string) string {
 	case "worker_capacity_disabled":
 		return "Enable positive worker capacity before submitting work."
 	case "unsupported_session_adapter":
-		return "Select or deploy an adapter advertising structured persistent session capability (session v2), or relax sessionPolicy to reuse/fresh."
+		return "Select or deploy an adapter advertising persistent session capability, or relax sessionPolicy to reuse/fresh."
 	case "session_owner_offline":
 		return "The worker owning this persistent session has no recent heartbeat; bring the owner worker online or reset the session explicitly."
 	case "incompatible_session":
@@ -549,7 +549,7 @@ func collectBlockingReasons(execName string, req *executorRequirements, w state.
 			for _, c := range w.Capabilities {
 				if workers.IsAgent(c.Name) {
 					anyAgentRegistered = true
-					if workers.ManifestSupportsSessionV2(c.Contract) {
+					if c.Contract.Supports(contract.CapabilitySession) {
 						anySessionSupported = true
 					}
 				}

@@ -48,7 +48,7 @@ and context limits follow the operator's Pi configuration; Muxlio does not add
 bridges or installers.
 
 Invocation always includes `--offline` (no catalog refresh) and RPC mode. One-shot
-requests add `--no-session` for an in-memory run. Session v2 requests store native
+requests add `--no-session` for an in-memory run. Persistent session requests store native
 Pi session files under an operator-authorized directory (`MUXLIO_PI_SESSION_DIR`,
 `PI_CODING_AGENT_SESSION_DIR`, or `~/.muxlio/pi-sessions` via `agentHome`)
 outside per-attempt scratch. The adapter passes `--session-dir` and `--session-id`,

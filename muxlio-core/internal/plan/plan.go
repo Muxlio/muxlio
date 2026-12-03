@@ -86,7 +86,6 @@ type Node struct {
 	ContractVersion      string                        `json:"contractVersion,omitempty"`
 	RequiredCapabilities map[string]string             `json:"requiredCapabilities,omitempty"`
 	Session              *contract.SessionRequest      `json:"session,omitempty"`
-	SessionID            string                        `json:"sessionId,omitempty"`
 	SessionAffinity      string                        `json:"sessionAffinity,omitempty"`
 	SessionPolicy        string                        `json:"sessionPolicy,omitempty"`
 	RemoteTask           *contract.RemoteTaskReference `json:"remoteTask,omitempty"`

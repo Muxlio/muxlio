@@ -102,7 +102,6 @@ type WorkerCompletion struct {
 	SessionUnavailable  bool                             `json:"sessionUnavailable,omitempty"`
 	TurnCompleted       bool                             `json:"turnCompleted,omitempty"`
 	FirstOutputAt       *time.Time                       `json:"firstOutputAt,omitempty"`
-	SessionID           string                           `json:"sessionId,omitempty"`
 	Reconciliation      *contract.Reconciliation         `json:"reconciliation,omitempty"`
 	RemoteTask          *contract.RemoteTaskReference    `json:"remoteTask,omitempty"`
 	ExecutionDurationMS *int64                           `json:"executionDurationMs,omitempty"`

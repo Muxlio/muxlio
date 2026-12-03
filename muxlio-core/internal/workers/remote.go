@@ -103,7 +103,6 @@ type remoteCompletion struct {
 	SessionUnavailable  bool                             `json:"sessionUnavailable,omitempty"`
 	TurnCompleted       bool                             `json:"turnCompleted,omitempty"`
 	FirstOutputAt       *time.Time                       `json:"firstOutputAt,omitempty"`
-	SessionID           string                           `json:"sessionId,omitempty"`
 	Reconciliation      *contract.Reconciliation         `json:"reconciliation,omitempty"`
 	RemoteTask          *contract.RemoteTaskReference    `json:"remoteTask,omitempty"`
 	ExecutionDurationMS *int64                           `json:"executionDurationMs,omitempty"`
@@ -955,7 +954,7 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 				reconciliation.Reason = diagnostic.Redact(RedactSecrets(reconciliation.Reason, executeReq.Secrets))
 				result.Reconciliation = &reconciliation
 			}
-			completion := remoteCompletion{OutputErrors: result.OutputErrors, AcknowledgedInputs: result.AcknowledgedInputs, AssignmentID: assignment.AssignmentID, RunID: assignment.RunID, ActivationID: assignment.ActivationID, AttemptID: assignment.AttemptID, CoordinatorEpoch: assignment.CoordinatorEpoch, Generation: assignment.Generation, State: "succeeded", Outputs: result.Outputs, Logs: result.Logs, Accounting: result.Accounting, RemoteAccounting: result.RemoteAccounting, Session: result.Session, SessionUnavailable: result.SessionUnavailable, TurnCompleted: result.TurnCompleted, FirstOutputAt: result.FirstOutputAt, SessionID: result.SessionID, Reconciliation: result.Reconciliation, RemoteTask: result.RemoteTask, ExecutionDurationMS: result.ExecutionDurationMS, WorkerStartedAt: result.WorkerStartedAt, Availability: result.Availability}
+			completion := remoteCompletion{OutputErrors: result.OutputErrors, AcknowledgedInputs: result.AcknowledgedInputs, AssignmentID: assignment.AssignmentID, RunID: assignment.RunID, ActivationID: assignment.ActivationID, AttemptID: assignment.AttemptID, CoordinatorEpoch: assignment.CoordinatorEpoch, Generation: assignment.Generation, State: "succeeded", Outputs: result.Outputs, Logs: result.Logs, Accounting: result.Accounting, RemoteAccounting: result.RemoteAccounting, Session: result.Session, SessionUnavailable: result.SessionUnavailable, TurnCompleted: result.TurnCompleted, FirstOutputAt: result.FirstOutputAt, Reconciliation: result.Reconciliation, RemoteTask: result.RemoteTask, ExecutionDurationMS: result.ExecutionDurationMS, WorkerStartedAt: result.WorkerStartedAt, Availability: result.Availability}
 			if child.revoked {
 				completion.State = "cancelled"
 				completion.Outputs = nil

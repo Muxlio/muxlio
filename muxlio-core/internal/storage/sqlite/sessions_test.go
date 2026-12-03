@@ -15,7 +15,7 @@ import (
 
 func TestSessionReservationsAndWorkerAffinity(t *testing.T) {
 	s := openTemp(t)
-	manifest := &contract.AdapterManifest{Executor: "test", ExecutorVersion: "1", Capabilities: map[string]bool{contract.CapabilitySession: true}, CapabilityVersions: map[string]string{contract.CapabilitySession: contract.SessionVersion}}
+	manifest := &contract.AdapterManifest{Executor: "test", ExecutorVersion: "1", Capabilities: map[string]bool{contract.CapabilitySession: true}}
 	for _, id := range []string{"owner", "other"} {
 		if err := s.RegisterWorker(state.Worker{ID: id, Capacity: 4, LastSeen: time.Now(), Capabilities: []state.WorkerCapability{{Name: "test", Version: "1", Contract: manifest}}, Labels: map[string]string{workers.SessionEnvironmentLabel: "env"}}); err != nil {
 			t.Fatal(err)
@@ -59,7 +59,7 @@ func TestLostSessionReservationSurvivesCoordinatorRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest := &contract.AdapterManifest{Executor: "test", Capabilities: map[string]bool{contract.CapabilitySession: true}, CapabilityVersions: map[string]string{contract.CapabilitySession: contract.SessionVersion}}
+	manifest := &contract.AdapterManifest{Executor: "test", Capabilities: map[string]bool{contract.CapabilitySession: true}}
 	if err := s.RegisterWorker(state.Worker{ID: "owner", Capacity: 2, LastSeen: time.Now(), Capabilities: []state.WorkerCapability{{Name: "test", Contract: manifest}}, Labels: map[string]string{workers.SessionEnvironmentLabel: "env"}}); err != nil {
 		t.Fatal(err)
 	}

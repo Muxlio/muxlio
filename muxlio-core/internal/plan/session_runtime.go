@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -119,19 +120,19 @@ type descriptorHolder interface {
 }
 
 type fakeSessionSupport interface {
-	SupportsSessionV2(executor string) bool
+	SupportsSession(executor string) bool
 }
 
-// executorSupportsSessionV2 checks whether the configured executor (or any
-// compatible agent when executor is agent/any) supports structured session v2.
-func (e *Engine) executorSupportsSessionV2(req workers.ExecuteRequest) bool {
+// executorSupportsSession checks whether the configured executor (or any
+// compatible agent when executor is agent/any) supports structured sessions.
+func (e *Engine) executorSupportsSession(req workers.ExecuteRequest) bool {
 	if fake, ok := e.executor.(fakeSessionSupport); ok {
-		return fake.SupportsSessionV2(req.Executor)
+		return fake.SupportsSession(req.Executor)
 	}
 	if holder, ok := e.executor.(descriptorHolder); ok {
 		if !workers.IsAnyAgent(req.Executor) {
 			m, err := holder.Descriptor(req.Executor)
-			return err == nil && workers.ManifestSupportsSessionV2(m)
+			return err == nil && m.Supports(contract.CapabilitySession)
 		}
 		probeReq := req
 		probeReq.Session = &contract.SessionRequest{Mode: "create", Generation: 1, TurnNumber: 1}
@@ -176,7 +177,7 @@ func (e *Engine) executorSupportsSessionV2(req workers.ExecuteRequest) bool {
 }
 
 func (e *Engine) prepareManagedSession(runID, subgraph string, node *Node, scope []string, req *workers.ExecuteRequest, inputs map[string]any) (*managedSessionContext, error) {
-	if node.Session != nil || node.SessionID != "" || node.RemoteTask != nil {
+	if node.Session != nil || node.RemoteTask != nil {
 		return &managedSessionContext{}, nil
 	}
 	loopSGs := LoopSubgraphs(e.plan)
@@ -246,6 +247,25 @@ func (e *Engine) prepareManagedSession(runID, subgraph string, node *Node, scope
 		return nil
 	}
 	now := time.Now().UTC()
+	retireBinding := func(reason, attemptID string) error {
+		previous := binding
+		binding = &state.SessionBinding{
+			RunID: runID, LogicalKey: logicalKey, AffinityID: spec.AffinityID, Policy: spec.Policy,
+			Generation: previous.Generation + 1, State: state.SessionBindingPending, Reason: reason,
+			CompatibilityFingerprint: compatFP, EffectiveModel: compat.Model, UpdatedAt: now,
+			InvalidatedGenerations: append(previous.InvalidatedGenerations, state.SessionInvalidation{
+				Generation: previous.Generation, Reason: reason, LastAttemptID: attemptID, InvalidatedAt: now,
+			}),
+		}
+		if err := saveBinding(); err != nil {
+			return err
+		}
+		_ = e.store.AppendEvent(runID, state.EventSessionReset, logicalKey, map[string]any{
+			"logicalKey": logicalKey, "affinityId": spec.AffinityID, "previousGeneration": previous.Generation,
+			"newGeneration": binding.Generation, "reason": reason, "attemptId": attemptID,
+		})
+		return nil
+	}
 	activation := activationID(runID, scope, node.ID)
 	if _, queued := e.executor.(workers.QueuedExecutor); queued && binding != nil && binding.CompatibilityFingerprint == compatFP {
 		attemptID := binding.InFlightAttemptID
@@ -264,10 +284,28 @@ func (e *Engine) prepareManagedSession(runID, subgraph string, node *Node, scope
 				attemptID, committedID, mode, turn = receipt.AttemptID, receipt.AttemptID, receipt.Mode, receipt.TurnNumber
 			}
 		}
-		if attemptID != "" {
+		recoverPreLaunchFailure := attemptID == "" && spec.Policy == SessionPolicyReuse && binding.State == state.SessionBindingInvalidated
+		if attemptID != "" || recoverPreLaunchFailure {
 			attempts, err := e.store.ListExecutionAttempts(runID, activation)
 			if err != nil {
 				return nil, err
+			}
+			if recoverPreLaunchFailure {
+				attempt := latestLogicalAttempt(attempts, activation)
+				if attempt != nil && (attempt.State == "queued" || attempt.State == "running") {
+					receipt, err := e.store.GetSessionTurnReceipt(attempt.ID)
+					if err != nil {
+						return nil, err
+					}
+					// The receipt and binding were saved before the terminal
+					// attempt write. Reattach to the already finished dispatch.
+					if receipt != nil && receipt.NotStarted && !receipt.ProviderCompleted && receipt.RunID == runID &&
+						receipt.ActivationID == activation && receipt.LogicalKey == logicalKey &&
+						receipt.SessionGeneration == binding.Generation && receipt.Mode == "resume" &&
+						receipt.TurnNumber == turn {
+						attemptID, committedID = attempt.ID, attempt.ID
+					}
+				}
 			}
 			for _, attempt := range attempts {
 				if attempt.ID != attemptID || (attempt.State != "queued" && attempt.State != "running") {
@@ -282,6 +320,21 @@ func (e *Engine) prepareManagedSession(runID, subgraph string, node *Node, scope
 				return &managedSessionContext{enabled: true, logicalKey: logicalKey, affinityID: spec.AffinityID,
 					policy: spec.Policy, compatFP: compatFP, effectiveModel: compat.Model, binding: binding, expected: expected,
 					mode: mode, turnNumber: turn, inputDigests: inputDigests, committedAttemptID: committedID}, nil
+			}
+		}
+	}
+
+	// A terminal failure may retire a best-effort conversation. A running or
+	// unresolved attempt still owns its turn, including across restarts.
+	if spec.Policy == SessionPolicyReuse && binding != nil &&
+		(binding.InFlightAttemptID != "" || (binding.State != state.SessionBindingPending && binding.State != state.SessionBindingUnsupported)) {
+		failedAttempt, err := e.failedSessionAttempt(binding, activation)
+		if err != nil {
+			return nil, err
+		}
+		if failedAttempt != "" {
+			if err := retireBinding("retry_after_failed_turn", failedAttempt); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -336,8 +389,8 @@ func (e *Engine) prepareManagedSession(runID, subgraph string, node *Node, scope
 	}
 
 	if binding != nil && (binding.InFlightAttemptID != "" || binding.State == state.SessionBindingUncertain) {
-		msg := fmt.Sprintf("session %q (logicalKey=%s, generation=%d) has an unconfirmed turn %q; explicit operator session reset or attempt resolution is required before continuing", spec.AffinityID, logicalKey, binding.Generation, binding.InFlightAttemptID)
-		d := diagnostic.New("MUXLIO_SESSION_UNCERTAIN", "runtime", msg, "Inspect the run's sessions and call POST /v1/runs/<runId>/sessions/reset or resolve the held attempt.")
+		msg := fmt.Sprintf("session %q (logicalKey=%s, generation=%d) has an unconfirmed turn %q", spec.AffinityID, logicalKey, binding.Generation, binding.InFlightAttemptID)
+		d := diagnostic.New("MUXLIO_SESSION_UNCERTAIN", "runtime", msg, "Inspect the held attempt and resolve its execution outcome before retrying.")
 		d.RunID = runID
 		d.NodeID = node.ID
 		d.Subgraph = subgraph
@@ -363,13 +416,17 @@ func (e *Engine) prepareManagedSession(runID, subgraph string, node *Node, scope
 		var mismatchReason string
 		if binding.CompatibilityFingerprint != compatFP {
 			mismatchReason = "compatibility_fingerprint_changed"
-		} else if !workers.IsAnyAgent(node.Executor) && binding.SelectedExecutor != "" && binding.SelectedExecutor != node.Executor {
+		} else if !workers.IsAnyAgent(node.Executor) && binding.SelectedExecutor != "" && binding.SelectedExecutor != node.Executor && !slices.Contains(node.FallbackExecutors, binding.SelectedExecutor) {
 			mismatchReason = fmt.Sprintf("executor_changed:%s->%s", binding.SelectedExecutor, node.Executor)
 		} else if !now.Before(binding.Handle.ExpiresAt) {
 			mismatchReason = "session_expired"
 		}
 
-		if mismatchReason != "" {
+		if mismatchReason != "" && spec.Policy == SessionPolicyReuse {
+			if err := retireBinding(mismatchReason, binding.LastAttemptID); err != nil {
+				return nil, err
+			}
+		} else if mismatchReason != "" {
 			code := "MUXLIO_SESSION_INCOMPATIBLE"
 			if mismatchReason == "session_expired" {
 				code = "MUXLIO_SESSION_EXPIRED"
@@ -415,13 +472,13 @@ func (e *Engine) prepareManagedSession(runID, subgraph string, node *Node, scope
 		}, nil
 	}
 
-	// Create path: check per-attempt scratch-only isolation and session v2 support.
+	// Create path: check per-attempt scratch-only isolation and session support.
 	binding.Policy = spec.Policy
 	binding.CompatibilityFingerprint = compatFP
 	binding.EffectiveModel = compat.Model
 
 	if nodeRequiresPerAttemptIsolation(node.Params) {
-		if spec.Policy == SessionPolicyRequired {
+		if !allowStateless {
 			d := diagnostic.New("MUXLIO_SESSION_ISOLATION_CONFLICT", "runtime", fmt.Sprintf("session %q requires persistence, which is incompatible with per-attempt scratch-only isolation", spec.AffinityID), "Use a managed run-scoped sandbox environment or change sessionPolicy to reuse/fresh.")
 			d.RunID = runID
 			d.NodeID = node.ID
@@ -455,9 +512,9 @@ func (e *Engine) prepareManagedSession(runID, subgraph string, node *Node, scope
 		}, nil
 	}
 
-	if spec.Policy == SessionPolicyReuse && !e.executorSupportsSessionV2(*req) {
+	if allowStateless && !e.executorSupportsSession(*req) {
 		binding.State = state.SessionBindingUnsupported
-		binding.Reason = "executor_lacks_session_v2"
+		binding.Reason = "executor_lacks_session_support"
 		binding.UpdatedAt = now
 		if err := saveBinding(); err != nil {
 			return nil, err
@@ -483,7 +540,7 @@ func (e *Engine) prepareManagedSession(runID, subgraph string, node *Node, scope
 		}, nil
 	}
 
-	// Session v2 create turn!
+	// Create a new session.
 	binding.State = state.SessionBindingPending
 	binding.Reason = ""
 	binding.UpdatedAt = now
@@ -507,6 +564,75 @@ func (e *Engine) prepareManagedSession(runID, subgraph string, node *Node, scope
 		turnNumber:     1,
 		inputDigests:   inputDigests,
 	}, nil
+}
+
+func (e *Engine) failedSessionAttempt(binding *state.SessionBinding, activation string) (string, error) {
+	attempts, err := e.store.ListExecutionAttempts(binding.RunID, activation)
+	if err != nil {
+		return "", err
+	}
+	a := latestLogicalAttempt(attempts, activation)
+	if a == nil || a.AwaitReconciliationReason != "" || (a.State != "failed" && a.State != "cancelled" && a.State != "resolved") {
+		return "", nil
+	}
+	switch a.Effect {
+	case "", "retryable", "pure", "none", "idempotency-key", "idempotent-with-key":
+	case "reconcile", "reconcilable", "manual", "nonretryable":
+		receipt, err := e.store.GetSessionTurnReceipt(a.ID)
+		if err != nil {
+			return "", err
+		}
+		if receipt == nil || !receipt.NotStarted || receipt.ProviderCompleted || receipt.RunID != binding.RunID || receipt.LogicalKey != binding.LogicalKey ||
+			receipt.SessionGeneration != binding.Generation || receipt.ActivationID != activation {
+			return "", nil
+		}
+	default:
+		return "", nil
+	}
+	if binding.InFlightAttemptID == a.ID || (binding.InFlightAttemptID == "" &&
+		(binding.LastAttemptID == a.ID || (!a.FinishedAt.IsZero() && !a.FinishedAt.Before(binding.UpdatedAt)))) {
+		return a.ID, nil
+	}
+	return "", nil
+}
+
+func latestLogicalAttempt(attempts []state.ExecutionAttempt, activation string) *state.ExecutionAttempt {
+	var latest *state.ExecutionAttempt
+	for i := range attempts {
+		a := &attempts[i]
+		if a.ID == logicalAttemptID(activation, a.RetryNumber) && (latest == nil || a.RetryNumber > latest.RetryNumber) {
+			latest = a
+		}
+	}
+	return latest
+}
+
+func (e *Engine) sessionTurnNotStarted(ms *managedSessionContext, attemptID string, result workers.ExecuteResult, execErr error, admissionExpired bool) (bool, error) {
+	if result.Session != nil || result.TurnCompleted {
+		return false, nil
+	}
+	if admissionExpired {
+		return true, nil
+	}
+	if result.WorkerStartedAt != nil {
+		return false, nil
+	}
+	if execErr == nil {
+		return true, nil
+	}
+	if result.Error == "" {
+		return false, nil
+	}
+	// A queued worker can return a typed diagnostic with its durable failure.
+	// The receipt distinguishes a pre-launch rejection from coordinator or
+	// transport errors, which do not prove execution was never started.
+	receipt, err := e.store.GetSessionTurnReceipt(attemptID)
+	if err != nil {
+		return false, err
+	}
+	return receipt != nil && receipt.NotStarted && !receipt.ProviderCompleted &&
+		receipt.RunID == ms.binding.RunID && receipt.LogicalKey == ms.logicalKey &&
+		receipt.SessionGeneration == ms.binding.Generation && receipt.TurnNumber == ms.turnNumber, nil
 }
 
 func (e *Engine) markManagedSessionInFlight(ms *managedSessionContext, attemptID string) error {
@@ -594,8 +720,11 @@ func (e *Engine) finalizeManagedSessionAttempt(
 	}
 
 	b := ms.binding
-	providerCompleted := execErr == nil && result.Session != nil && (result.Error == "" || result.TurnCompleted)
-	notStarted := !providerCompleted && (admissionExpired || (execErr == nil && result.WorkerStartedAt == nil && !result.TurnCompleted))
+	providerCompleted := result.Session != nil && (result.TurnCompleted || (execErr == nil && result.Error == ""))
+	notStarted, err := e.sessionTurnNotStarted(ms, attemptID, result, execErr, admissionExpired)
+	if err != nil {
+		return err
+	}
 
 	workerID := ""
 	if result.Session != nil {

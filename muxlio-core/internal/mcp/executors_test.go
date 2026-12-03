@@ -16,7 +16,7 @@ func discoveryWorker(id string, manifest *contract.AdapterManifest) state.Worker
 }
 
 func TestExecutorCatalogPreservesVariantsAndDispatchEligibility(t *testing.T) {
-	withSession := &contract.AdapterManifest{Executor: "generic/task", Capabilities: map[string]bool{"session": true}, CapabilityVersions: map[string]string{"session": "2"}}
+	withSession := &contract.AdapterManifest{Executor: "generic/task", Capabilities: map[string]bool{"session": true}}
 	a, b := discoveryWorker("a", withSession), discoveryWorker("b", nil)
 	c := discoveryWorker("c", withSession)
 	c.Draining = true
@@ -110,7 +110,11 @@ func TestExecutorDiscoveryTools(t *testing.T) {
 			t.Fatalf("%s: weighted capacity must be unverified: %+v", name, response.Unverified)
 		}
 	}
-	for _, args := range []string{`{}`, `null`, `{"executor":"generic/task","request":null}`, `{"executor":""}`, `{"executor":"generic/task","typo":true}`, `{"executor":"generic/task","request":{"typo":true}}`, `{"executor":"generic/task"} {}`} {
+	for _, args := range []string{
+		`{}`, `null`, `{"executor":"generic/task","request":null}`, `{"executor":""}`,
+		`{"executor":"generic/task","typo":true}`, `{"executor":"generic/task","request":{"typo":true}}`,
+		`{"executor":"generic/task","request":{"sessionId":"bare-id"}}`, `{"executor":"generic/task"} {}`,
+	} {
 		if !srv.dispatchTool("explain_capability", json.RawMessage(args)).IsError {
 			t.Errorf("accepted invalid args: %s", args)
 		}
@@ -136,9 +140,9 @@ func TestExecutorCatalogEmptyAndIsolationEvidence(t *testing.T) {
 // Neither worker can satisfy the full request, even though their descriptors
 // collectively advertise every required feature.
 func TestExecutorCatalogDoesNotUnionCapabilitiesAcrossWorkers(t *testing.T) {
-	a := discoveryWorker("a", &contract.AdapterManifest{Capabilities: map[string]bool{contract.CapabilitySession: true}, CapabilityVersions: map[string]string{contract.CapabilitySession: contract.SessionVersion}})
+	a := discoveryWorker("a", &contract.AdapterManifest{Capabilities: map[string]bool{contract.CapabilitySession: true}})
 	b := discoveryWorker("b", &contract.AdapterManifest{Capabilities: map[string]bool{contract.CapabilityUsage: true, contract.CapabilitySession: false}})
-	req := workers.ExecuteRequest{RequiredCapabilities: map[string]string{contract.CapabilitySession: contract.SessionVersion, contract.CapabilityUsage: contract.Version}}
+	req := workers.ExecuteRequest{RequiredCapabilities: map[string]string{contract.CapabilitySession: "", contract.CapabilityUsage: contract.Version}}
 	c := buildExecutorCatalog([]state.Worker{a, b}, nil, "", req, true)[0]
 	if c.EligibleWorkerCount != 0 || c.AvailableWorkerCount != 0 || c.QueueReason != "no_eligible_workers" || len(c.Variants) != 2 {
 		t.Fatalf("combined incompatible installations: %+v", c)

@@ -51,8 +51,7 @@ const (
 	CapabilityTypedResult = "typedResult"
 	CapabilityUsage       = "usage"
 
-	// CapabilitySession revision 2 supports structured persistent sessions in
-	// Request.Session. Revision 1 uses legacy SessionID/Params.sessionId.
+	// CapabilitySession supports persistent sessions through Request.Session.
 	CapabilitySession = "session"
 	// SessionMultiplex permits concurrent prompts against the same session.
 	CapabilitySessionMultiplex = "sessionMultiplex"
@@ -165,7 +164,7 @@ func ParseManifest(raw []byte) (*AdapterManifest, error) {
 }
 
 // Check verifies compatibility before an invocation starts. Version requirements
-// are exact: support for an unknown revision must never be inferred.
+// are exact for versioned capabilities. Session support is declared as a boolean.
 func (m *AdapterManifest) Check(executor, executorVersion, contractVersion string, required map[string]string) error {
 	if m == nil {
 		m = &AdapterManifest{}
@@ -189,6 +188,9 @@ func (m *AdapterManifest) Check(executor, executorVersion, contractVersion strin
 		if !m.Supports(name) {
 			return &UnsupportedCapabilityError{Executor: executor, Capability: name}
 		}
+		if name == CapabilitySession {
+			continue
+		}
 		actual := m.CapabilityVersions[name]
 		if actual == "" {
 			actual = Version
@@ -209,13 +211,12 @@ func (m *AdapterManifest) SupportedOperations(executor string) []string {
 		required map[string]string
 	}{
 		{"execute", nil},
-		{"session.legacy", map[string]string{CapabilitySession: Version}},
-		{"session.create", map[string]string{CapabilitySession: SessionVersion}},
-		{"session.resume", map[string]string{CapabilitySession: SessionVersion}},
+		{"session.create", map[string]string{CapabilitySession: ""}},
+		{"session.resume", map[string]string{CapabilitySession: ""}},
 		{"remote.submit", map[string]string{CapabilityRemoteTask: Version, CapabilityReconcile: Version}},
 		{"remote.poll", map[string]string{CapabilityRemoteTask: Version, CapabilityReconcile: Version}},
 		{"reconcile", map[string]string{CapabilityReconcile: Version}},
-		{"session.steer", map[string]string{CapabilitySession: SessionVersion, CapabilitySessionInput: SessionInputVersion, CapabilityLiveInput: SessionInputVersion}},
+		{"session.steer", map[string]string{CapabilitySession: "", CapabilitySessionInput: SessionInputVersion, CapabilityLiveInput: SessionInputVersion}},
 	}
 	for _, candidate := range candidates {
 		if (&Request{Executor: executor, RequiredCapabilities: candidate.required}).Check(m) == nil {

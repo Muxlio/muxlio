@@ -2,7 +2,7 @@
 //
 // Reads an adapter.Request from stdin, builds a prompt from the task and
 // inputs, runs `codex exec --json` (ephemeral for one-shot requests or native
-// persistent thread create/resume for session v2 requests) with operator
+// persistent thread create/resume for persistent session requests) with operator
 // authorization, parses the JSONL event stream, collects declared output files
 // from workDir, and writes an adapter.Response to stdout.
 package main

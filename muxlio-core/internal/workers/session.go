@@ -75,7 +75,6 @@ type localSessionTurnIntent struct {
 	AttemptID string    `json:"attemptId"`
 	Executor  string    `json:"executor"`
 	Mode      string    `json:"mode"`
-	SessionID string    `json:"sessionId,omitempty"`
 	StartedAt time.Time `json:"startedAt"`
 }
 
@@ -169,7 +168,13 @@ func (s *ScriptExecutor) executeSession(req ExecuteRequest) (ExecuteResult, erro
 		return ExecuteResult{}, err
 	}
 	if err := CheckAdapterCapabilities(req, manifest); err != nil {
-		return ExecuteResult{Error: err.Error()}, nil
+		return ExecuteResult{}, incompatibleRequirements(req, manifest, err)
+	}
+	if optionalSessionUnavailable(req, manifest) {
+		req.Session = nil
+		result, err := s.executeSession(req)
+		result.SessionUnavailable = true
+		return result, err
 	}
 	req, err = ApplyAuthorizedWorkspace(req, s.WorkerID, s.Workspaces, s.Workspace)
 	if err != nil {
@@ -239,15 +244,10 @@ func (s *ScriptExecutor) executeSession(req ExecuteRequest) (ExecuteResult, erro
 		}
 	}
 	intentPath := s.sessionIntentPath(req.AttemptID)
-	sessionIDForIntent := ""
-	if req.Session.Handle != nil {
-		sessionIDForIntent = req.Session.Handle.ID
-	}
 	if err := writeAtomicWorkerJSON(intentPath, localSessionTurnIntent{
 		AttemptID: req.AttemptID,
 		Executor:  req.Executor,
 		Mode:      req.Session.Mode,
-		SessionID: sessionIDForIntent,
 		StartedAt: time.Now().UTC(),
 	}); err != nil {
 		if len(priorRecordBytes) != 0 && !multiplex {
@@ -273,7 +273,7 @@ func (s *ScriptExecutor) executeSession(req ExecuteRequest) (ExecuteResult, erro
 		return result, err
 	}
 	if result.SessionUnavailable {
-		if req.Session.Mode != "create" || !req.Session.AllowStateless || result.Session != nil || result.TurnCompleted || result.SessionID != "" || len(result.AcknowledgedInputs) != 0 {
+		if req.Session.Mode != "create" || !req.Session.AllowStateless || result.Session != nil || result.TurnCompleted || len(result.AcknowledgedInputs) != 0 {
 			return fail("adapter returned invalid stateless fallback metadata")
 		}
 		if removeErr := os.Remove(intentPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {

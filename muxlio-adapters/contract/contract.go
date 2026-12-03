@@ -62,10 +62,9 @@ type Result struct {
 	// executor completion. Outputs may retain rejected text for diagnostics.
 	OutputErrors map[string]string `json:"outputErrors,omitempty"`
 
-	Outputs   map[string]any `json:"outputs"`
-	Error     string         `json:"error"`
-	Logs      string         `json:"logs,omitempty"`
-	SessionID string         `json:"sessionId,omitempty"`
+	Outputs map[string]any `json:"outputs"`
+	Error   string         `json:"error"`
+	Logs    string         `json:"logs,omitempty"`
 	// A non-pending reference alongside Error confirms a terminal remote
 	// operation failure. Lookup errors must not claim a terminal reference.
 	RemoteTask          *RemoteTaskReference `json:"remoteTask,omitempty"`
@@ -83,6 +82,9 @@ func ParseResult(raw []byte) (Result, error) {
 	var result Result
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) == nil {
+		if _, ok := fields["sessionId"]; ok {
+			return result, fmt.Errorf("executor result sessionId is unsupported; emit a structured session handle")
+		}
 		for _, legacy := range []string{"usage", "measurements"} {
 			if _, ok := fields[legacy]; ok {
 				return result, fmt.Errorf("executor result field %s was removed; emit accounting", legacy)
@@ -146,7 +148,6 @@ type Request struct {
 	IdempotencyKey       string                `json:"idempotencyKey,omitempty"`
 	ContractVersion      string                `json:"contractVersion,omitempty"`
 	RequiredCapabilities map[string]string     `json:"requiredCapabilities,omitempty"`
-	SessionID            string                `json:"sessionId,omitempty"`
 	RemoteTask           *RemoteTaskReference  `json:"remoteTask,omitempty"`
 	Secrets              map[string]string     `json:"secrets,omitempty"`
 	HostExecutionAllowed bool                  `json:"hostExecutionAllowed,omitempty"`
@@ -163,6 +164,22 @@ type Request struct {
 	ScopePath            []string              `json:"scopePath,omitempty"`
 	NodeID               string                `json:"nodeId,omitempty"`
 	WorkDir              string                `json:"workDir"`
+}
+
+func (r *Request) UnmarshalJSON(raw []byte) error {
+	type requestJSON Request
+	var decoded struct {
+		requestJSON
+		UnsupportedSessionID json.RawMessage `json:"sessionId"`
+	}
+	if err := DecodeJSON(raw, &decoded); err != nil {
+		return err
+	}
+	if len(decoded.UnsupportedSessionID) != 0 {
+		return fmt.Errorf("sessionId is unsupported; use a structured session request")
+	}
+	*r = Request(decoded.requestJSON)
+	return nil
 }
 
 // Check enforces optional semantics before an invocation can start. Schema
@@ -221,7 +238,7 @@ func (r *Request) Check(m *AdapterManifest) error {
 		require(CapabilityRemoteTask)
 	}
 	if _, async := required[CapabilityRemoteTask]; async {
-		if r.Session != nil || r.SessionID != "" {
+		if r.Session != nil {
 			return fmt.Errorf("remote handoff cannot detach a local session")
 		}
 		// Report the requested feature before its implied prerequisites. Map
@@ -237,31 +254,11 @@ func (r *Request) Check(m *AdapterManifest) error {
 	if r.IdempotencyKey != "" {
 		require(CapabilityIdempotencyKey)
 	}
-	if r.SessionID != "" {
-		require(CapabilitySession)
-	}
 	if r.Session != nil {
-		if version, explicit := required[CapabilitySession]; explicit && version != SessionVersion {
-			return fmt.Errorf("persistent sessions require session capability version %s", SessionVersion)
-		}
-		required[CapabilitySession] = SessionVersion
+		required[CapabilitySession] = ""
 	}
 	if r.RemoteTask != nil && r.Action != "reconcile" {
 		require(CapabilityRemoteTask)
-	}
-	var params struct {
-		SessionID string `json:"sessionId"`
-	}
-	if len(r.Params) > 0 {
-		if err := json.Unmarshal(r.Params, &params); err != nil {
-			return fmt.Errorf("invalid execute params: %w", err)
-		}
-		if params.SessionID != "" {
-			if _, async := required[CapabilityRemoteTask]; async {
-				return fmt.Errorf("remote handoff cannot detach a local session")
-			}
-			require(CapabilitySession)
-		}
 	}
 	for port, decl := range r.Outputs {
 		if decl.Path != "" {

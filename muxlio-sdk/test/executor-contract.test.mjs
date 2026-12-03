@@ -6,7 +6,7 @@ test('authoring APIs preserve versioned executor requirements through JSON', () 
   const requirements = {
     environment: { version: '1', digest: 'sha256:' + 'a'.repeat(64), protocolDigest: 'sha256:' + 'b'.repeat(64), runners: { runner: '1.2.3' }, packages: { tool: 'sha256:' + 'c'.repeat(64) }, containers: { sandbox: 'sha256:' + 'd'.repeat(64) }, skills: { review: 'sha256:' + 'e'.repeat(64) }, allowedEnvironment: ['PATH', 'HOME'], permissions: ['workspace-read'] },
     executorVersion: '2', contractVersion: '1',
-    requiredCapabilities: { progress: '1', typedResult: '1', session: '2', remoteTask: '1' },
+    requiredCapabilities: { progress: '1', typedResult: '1', session: '', remoteTask: '1' },
     retry: { effect: 'idempotent-with-key', idempotencyKey: 'invoice-123', maxAttempts: 3 },
     session: { mode: 'resume', handle: { id: 'opaque', executor: 'test', runnerVersion: 'runner-1', ownerWorker: 'worker', ownerEnvironment: 'env', expiresAt: '2099-01-01T00:00:00Z', recoverable: true } }, remoteTask: { id: 'task', url: 'https://example.test/task', contextId: 'remote-context' },
   };

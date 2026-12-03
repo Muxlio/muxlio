@@ -180,7 +180,7 @@ func TestAgentPiManifestCapabilities(t *testing.T) {
 	if !m.RequiresHostExecution {
 		t.Fatal("Pi requires host execution")
 	}
-	if !m.Supports(contract.CapabilitySession) || m.CapabilityVersions[contract.CapabilitySession] != contract.SessionVersion {
+	if !m.Supports(contract.CapabilitySession) {
 		t.Fatalf("session capability: %+v", m)
 	}
 	if !m.Supports(contract.CapabilityUsage) {

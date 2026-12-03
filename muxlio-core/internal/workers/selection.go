@@ -30,7 +30,7 @@ type AgentSelectionPreferences struct {
 	PreviousExecutors  []string         `json:"previousExecutors,omitempty"`
 	LastUsed           map[string]int64 `json:"lastUsed,omitempty"`
 	HeartbeatSeconds   float64          `json:"heartbeatSeconds,omitempty"`
-	PreferSessionV2    bool             `json:"preferSessionV2,omitempty"`
+	PreferSession      bool             `json:"preferSession,omitempty"`
 }
 
 type AgentCandidate struct {
@@ -79,7 +79,7 @@ func ChooseAgent(candidates []AgentCandidate, preferences *AgentSelectionPrefere
 	if len(choices) == 0 {
 		return AgentCandidate{}, fmt.Errorf("no available compatible agent satisfies the execution requirements")
 	}
-	preferSession := preferences != nil && preferences.PreferSessionV2
+	preferSession := preferences != nil && preferences.PreferSession
 	sort.Slice(choices, func(i, j int) bool {
 		a, b := choices[i], choices[j]
 		if a.Available != b.Available {
@@ -178,10 +178,6 @@ func SelectAgent(candidates []string, usage map[string]int) (string, error) {
 	return selectLocalAgent(candidates, usage, nil)
 }
 
-func ManifestSupportsSessionV2(m *contract.AdapterManifest) bool {
-	return m != nil && m.Supports(contract.CapabilitySession) && m.CapabilityVersions[contract.CapabilitySession] == contract.SessionVersion
-}
-
 func selectLocalAgent(names []string, load map[string]int, preferences *AgentSelectionPreferences) (string, error) {
 	return selectLocalAgentWithSession(names, nil, load, preferences)
 }
@@ -277,7 +273,7 @@ func (s *ScriptExecutor) SelectExecutor(req ExecuteRequest, usage map[string]int
 	}
 	sessionCapable := map[string]bool{}
 	for _, cap := range worker.Capabilities {
-		if ManifestSupportsSessionV2(cap.Contract) {
+		if cap.Contract.Supports(contract.CapabilitySession) {
 			sessionCapable[cap.Name] = true
 		}
 	}

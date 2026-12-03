@@ -121,6 +121,9 @@ func Run(t *testing.T, moduleRoot string, fixtures []Fixture) {
 				})
 			}
 			for _, capability := range []string{contract.CapabilitySession, contract.CapabilityRemoteTask, contract.CapabilityTypedResult} {
+				if manifest.Supports(capability) {
+					continue
+				}
 				if err := manifest.Check(f.Executor, "", contract.Version, map[string]string{capability: "1"}); err == nil {
 					t.Fatalf("unsupported %s must be explicit", capability)
 				}
@@ -228,9 +231,9 @@ func Run(t *testing.T, moduleRoot string, fixtures []Fixture) {
 				"capability_version": func(r *adapter.Request) {
 					r.RequiredCapabilities = map[string]string{contract.CapabilityProgress: "99"}
 				},
-				"session_reference": func(r *adapter.Request) { r.SessionID = "existing" },
-				"legacy_session":    func(r *adapter.Request) { r.Params = json.RawMessage(`{"sessionId":"existing"}`) },
-				"remote_reference":  func(r *adapter.Request) { r.RemoteTask = &contract.RemoteTaskReference{ID: "existing"} },
+				"session_reference":   func(r *adapter.Request) { r.Session = &contract.SessionRequest{Mode: "resume"} },
+				"bare_session_params": func(r *adapter.Request) { r.Params = json.RawMessage(`{"sessionId":"existing"}`) },
+				"remote_reference":    func(r *adapter.Request) { r.RemoteTask = &contract.RemoteTaskReference{ID: "existing"} },
 			} {
 				t.Run("reject_"+name, func(t *testing.T) {
 					resp, _ := invoke(t, bin, f, f.SuccessStream, "", 0, false, nil, mutate)

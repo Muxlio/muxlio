@@ -64,8 +64,6 @@ function buildInspectorSessionMarkup(act){
         ]);
       }).join(''))
     ]):'';
-    const canReset=Boolean(attr.affinityId&&(attr.state==='uncertain'||attr.state==='active'));
-    const resetMarkup=canReset?renderViewTemplate("inspector/session-reset-controls",[viewValue(esc(attr.logicalKey))]):'';
     return renderViewTemplate("inspector/session-continuity-card",[
       viewValue(esc(affinityLabel)),
       viewValue(esc(attr.generation)),
@@ -74,7 +72,6 @@ function buildInspectorSessionMarkup(act){
       viewValue(metaMarkup),
       viewValue(reasonMarkup),
       viewValue(turnMarkup),
-      viewValue(resetMarkup),
     ]);
   }).join('');
   return renderViewTemplate("inspector/session-continuity-section",[viewValue(cards)]);
@@ -423,23 +420,7 @@ async function loadActivation(id,offset=0){
   renderInspector();return act;
  }catch(err){if(current===run&&selectedActivation===id)message(err.message,true);return null;}
 }
-document.addEventListener('click',async event=>{
-  const resetBtn=(event.target as UIElement).closest<UIElement>('[data-session-reset]');
-  if(resetBtn&&current){
-    const logicalKey=resetBtn.dataset.sessionReset;
-    if(!logicalKey)return;
-    resetBtn.disabled=true;
-    try{
-      await api(`/v1/runs/${encodeURIComponent(current)}/sessions/reset`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({logicalKey,reason:'operator reset from workbench'})});
-      message('Session generation reset.');
-      await ensureInspectorSessions(current);
-    }catch(err){
-      message('Session reset failed: '+err.message,true);
-    }finally{
-      resetBtn.disabled=false;
-    }
-    return;
-  }
+document.addEventListener('click',event=>{
   const button=(event.target as UIElement).closest<UIElement>('[data-attempt-page]');
   if(button&&!button.disabled&&selectedActivation)loadActivation(selectedActivation,Math.max(0,attemptOffset+Number(button.dataset.attemptPage)*50));
 });

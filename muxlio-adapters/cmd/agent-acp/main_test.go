@@ -54,7 +54,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 	if result.Error != "" || result.Outputs["valid"] != true || result.OutputErrors["invalid"] == "" || result.OutputErrors["absent"] == "" {
 		t.Fatalf("result ports: %+v", result)
 	}
-	if result.Session != nil || result.SessionID != "" || result.Accounting != nil {
+	if result.Session != nil || result.Accounting != nil {
 		t.Fatalf("invented session/usage: %+v", result)
 	}
 	if result.Outputs["report"].(map[string]any)["data"] != "artifact" || result.Outputs["_text"].(map[string]any)["data"] != "completed" {
@@ -91,7 +91,7 @@ func TestUnsupportedCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, capability := range []string{"permission", "session", "sessionInput", "liveInput", "typedResult", "remoteTask", "usage"} {
+	for _, capability := range []string{"permission", "sessionInput", "liveInput", "typedResult", "remoteTask", "usage"} {
 		t.Run(capability, func(t *testing.T) {
 			req := &adapter.Request{Executor: "agent/acp", RequiredCapabilities: map[string]string{capability: contract.Version}}
 			if err := req.Check(m); err == nil || !strings.Contains(err.Error(), capability) {

@@ -465,25 +465,24 @@ opaque provider `id`, `executor`, provider `runnerVersion`, `ownerWorker`,
 `ownerEnvironment`, `expiresAt` (RFC 3339), and `recoverable`. The coordinator
 persists this handle in the worker result and the execution attempt's `result`.
 To continue, supply `session: {"mode":"resume","handle": <returned session>}`
-on a subsequent execute node. Use the exact handle; it is mutable provider
-state, not a portable transcript. Bare `sessionId` remains a legacy protocol
-and cannot be combined with the structured session request.
+on a subsequent execute node. The exact handle identifies mutable provider
+state and its owning worker environment.
 
-Adapters must advertise `session` capability **revision 2** for this protocol.
+Adapters advertise the `session` capability for this protocol.
 They create a distinct provider session only in create mode. On resume they
 must verify the underlying runner version and provider state, fail explicitly
 if either is missing or incompatible, and return the same handle. They must
 never substitute a new conversation. The worker supplies ownership metadata;
 the adapter supplies the opaque ID, executor, runner version, expiration, and
-recoverability. Bundled adapters currently do not advertise session support.
+recoverability.
 
 Resume dispatch matches only the original worker and environment. The environment
 fingerprint covers the host, local storage, adapter directory, agent home,
 workspace and configured execution environment. The local checkpoint also
 checks adapter revision and workspace. Recoverability permits an idle session
 to survive a worker restart in that environment; it never permits migration.
-Nonrecoverable handles fail after restart. Expired, missing, incompatible or
-failed session state produces an error, without automatic creation or fallback.
+Nonrecoverable handles fail after restart. An explicit resume returns an error
+when its session state has expired, is missing, or is incompatible.
 
 The coordinator reserves an implicit exclusive resource for each resumed
 session, including across runs and coordinator restarts. Reservations survive
@@ -496,13 +495,28 @@ Adapters may explicitly advertise `sessionMultiplex` revision 1 to permit
 shared local locks; coordinator dispatch remains conservatively serialized.
 Persistent session locking currently requires Unix; other platforms fail closed.
 
-Session prompts carry mutable effects even when the task is marked pure or
-idempotent. Lost session assignments require explicit resolution rather than
-automatic replay, reconciliation prompts or executor fallback. Recovery of a
-known idle session and recovery of an interrupted turn are distinct operations.
-Session invocations are not automatically retried after execution or output
-validation failure, even under a pure or idempotent retry policy. The provider
-may already have advanced the conversation before the failure was observed.
+With managed `sessionPolicy: "reuse"`, a retry after a failed turn can start
+a new session generation with the activation's original inputs. The previous
+generation's turn receipts remain available for inspection. An `agent/any`
+retry can select another compatible agent. Named executors can use configured
+`fallbackExecutors` where the retry effect allows a change of executor. An
+optional session create can run without persistence on an adapter that supports
+the task's other requirements.
+An expired or incompatible idle session also gives way to a new conversation.
+Automatic retries use the node's configured retry budget and backoff.
+Coordinator recovery preserves the current attempt number and recorded queue
+timeouts. Retrying a failed run also uses this policy for its failed activations.
+After an execution timeout or worker loss, a managed turn can retry when its
+effect permits replay and it holds no exclusive resources outside its session.
+The coordinator revokes lost assignments before dispatching a fresh conversation.
+A confirmed pre-launch failure can retry without reconciling an external
+effect.
+
+Session ownership and exclusive reservations protect live turns. An assignment
+whose external outcome requires reconciliation remains subject to that effect
+policy. Explicit session handles and `sessionPolicy: "required"` retain their
+continuity requirements. The workbench displays session generations and turn
+receipts for inspection.
 
 A poll error accompanied by a non-pending remote reference confirms terminal
 operation failure; the reference must match the polled identity. Errors without

@@ -404,7 +404,7 @@ func startEnrolledFakeSandboxWorker(t *testing.T, ctx context.Context, serverURL
 		}
 		if workers.IsAgent(capName) {
 			manifest.Capabilities = map[string]bool{contract.CapabilitySession: true}
-			manifest.CapabilityVersions = map[string]string{contract.CapabilitySession: contract.SessionVersion}
+
 		}
 		caps = append(caps, workers.RemoteCapability{
 			Name:      capName,
@@ -680,12 +680,11 @@ func TestF10SharedSandboxMultiExecutorSessionContinuityAndHostCompatibility(t *t
 					Version:   "1.0.0",
 					Readiness: &contract.ProbeResult{Ready: true, Checks: []contract.ProbeCheck{{Name: "binary", Passed: true}}},
 					Contract: &contract.AdapterManifest{
-						ManifestVersion:    "1",
-						ProbeVersion:       "1",
-						Executor:           "agent/alpha",
-						ExecutorVersion:    "1.0.0",
-						Capabilities:       map[string]bool{contract.CapabilitySession: true},
-						CapabilityVersions: map[string]string{contract.CapabilitySession: contract.SessionVersion},
+						ManifestVersion: "1",
+						ProbeVersion:    "1",
+						Executor:        "agent/alpha",
+						ExecutorVersion: "1.0.0",
+						Capabilities:    map[string]bool{contract.CapabilitySession: true},
 					},
 				},
 				{
@@ -693,12 +692,11 @@ func TestF10SharedSandboxMultiExecutorSessionContinuityAndHostCompatibility(t *t
 					Version:   "1.0.0",
 					Readiness: &contract.ProbeResult{Ready: true, Checks: []contract.ProbeCheck{{Name: "binary", Passed: true}}},
 					Contract: &contract.AdapterManifest{
-						ManifestVersion:    "1",
-						ProbeVersion:       "1",
-						Executor:           "agent/beta",
-						ExecutorVersion:    "1.0.0",
-						Capabilities:       map[string]bool{contract.CapabilitySession: true},
-						CapabilityVersions: map[string]string{contract.CapabilitySession: contract.SessionVersion},
+						ManifestVersion: "1",
+						ProbeVersion:    "1",
+						Executor:        "agent/beta",
+						ExecutorVersion: "1.0.0",
+						Capabilities:    map[string]bool{contract.CapabilitySession: true},
 					},
 				},
 				{

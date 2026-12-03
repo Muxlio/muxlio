@@ -41,7 +41,7 @@ func TestLocalAnyAgentConcurrentAdmissionUsesCurrentLoad(t *testing.T) {
 		wg.Add(1)
 		go func(id string) {
 			defer wg.Done()
-			req, _, err := e.prepareExecutionAttempt(workers.ExecuteRequest{RunID: "run", ActivationID: "run:" + id, AttemptID: id, Executor: "any"}, &Node{ID: id}, nil, nil, "", 1)
+			req, _, err := e.prepareExecutionAttempt(workers.ExecuteRequest{RunID: "run", ActivationID: "run:" + id, AttemptID: id, Executor: "any"}, &Node{ID: id}, nil, nil, "", 1, false)
 			chosen <- req.Executor
 			errors <- err
 		}(id)

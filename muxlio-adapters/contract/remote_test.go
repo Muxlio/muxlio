@@ -46,14 +46,9 @@ func TestRemotePollingCapabilityAndIdentity(t *testing.T) {
 		t.Fatal("async execution accepted without reconciliation")
 	}
 	m.Capabilities[CapabilityReconcile] = true
-	r.SessionID = "local-session"
+	r.Session = &SessionRequest{Mode: "create"}
 	if err := r.Check(m); err == nil {
 		t.Fatal("async execution accepted a local session")
-	}
-	r.SessionID = ""
-	r.Params = json.RawMessage(`{"sessionId":"local-session"}`)
-	if err := r.Check(m); err == nil {
-		t.Fatal("async execution accepted a legacy session in params")
 	}
 }
 

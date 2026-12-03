@@ -68,9 +68,9 @@ func (x *measuredExecutor) snapshot() []queueSample {
 	defer x.mu.Unlock()
 	return append([]queueSample{}, x.samples...)
 }
-func (x *measuredExecutor) SupportsSessionV2(executor string) bool {
-	if s, ok := x.inner.(interface{ SupportsSessionV2(string) bool }); ok {
-		return s.SupportsSessionV2(executor)
+func (x *measuredExecutor) SupportsSession(executor string) bool {
+	if s, ok := x.inner.(interface{ SupportsSession(string) bool }); ok {
+		return s.SupportsSession(executor)
 	}
 	return false
 }

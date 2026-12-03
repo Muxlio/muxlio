@@ -184,7 +184,7 @@ test("session observability distinguishes resume, unsupported, invalidated, unce
     ctx,
   ) as string;
   assert.match(uncertainHtml, /uncertain/);
-  assert.match(uncertainHtml, /Reset session generation/);
+  assert.doesNotMatch(uncertainHtml, /Reset session generation|data-session-reset/);
   assert.match(uncertainHtml, /Unavailable \(1 of 1 turns unverified\)/);
 
   const opsHtml = vm.runInContext(

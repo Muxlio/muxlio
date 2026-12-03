@@ -89,7 +89,6 @@ export interface ExecutorRequirements {
   requiredCapabilities?: Record<string, string>;
   /** Omit for one-shot execution. Resume requires the exact returned handle. */
   session?: { mode: 'create' } | { mode: 'resume'; handle: ProviderSession };
-  sessionId?: string;
   /** Symbolic conversation affinity within the current run/item namespace. */
   sessionAffinity?: string;
   /** Automatic session continuity policy: 'reuse' (default), 'required', or 'fresh'. */

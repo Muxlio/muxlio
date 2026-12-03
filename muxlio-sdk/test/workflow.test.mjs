@@ -300,7 +300,7 @@ test('sessionAffinity and sessionPolicy compile to IR 1.0 and reject conflicts o
     }).plan;
   }, /ambiguous execution order/);
 
-  // Explicit legacy session and automatic sessionAffinity cannot be combined.
+  // Explicit session and automatic sessionAffinity cannot be combined.
   assert.throws(() => {
     task({
       executor: 'agent/codex',
@@ -308,6 +308,10 @@ test('sessionAffinity and sessionPolicy compile to IR 1.0 and reject conflicts o
       session: { mode: 'create' },
     });
   }, /cannot be combined/);
+
+  for (const options of [{ sessionId: 'bare-id' }, { params: { sessionId: 'bare-id' } }]) {
+    assert.throws(() => task({ executor: 'agent/example', ...options }), /sessionId is unsupported/);
+  }
 
   // sessionAffinity + fresh is contradictory.
   assert.throws(() => {

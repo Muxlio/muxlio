@@ -34,8 +34,7 @@ func TestRecoveredWorkerTurnEvidenceDoesNotPublishFencedOutputs(t *testing.T) {
 	}
 	first := NewCoordinator(store)
 	manifest := &contract.AdapterManifest{ManifestVersion: "1", Executor: executor, ExecutorVersion: "1.0.0",
-		Capabilities:       map[string]bool{contract.CapabilitySession: true},
-		CapabilityVersions: map[string]string{contract.CapabilitySession: contract.SessionVersion}}
+		Capabilities: map[string]bool{contract.CapabilitySession: true}}
 	if _, err := first.Register(WorkerRegistration{WorkerID: workerID, Capacity: 1,
 		Capabilities: []WorkerCapability{{Name: executor, Contract: manifest}}}); err != nil {
 		t.Fatal(err)
@@ -218,11 +217,10 @@ func TestRunSessionsAPIAndPreflightDiagnostics(t *testing.T) {
 
 	// 3c. Resume handle whose owner worker is offline -> session_owner_offline
 	sessionManifest := &contract.AdapterManifest{
-		ManifestVersion:    "1",
-		Executor:           "agent/codex",
-		ExecutorVersion:    "1.0.0",
-		Capabilities:       map[string]bool{"artifacts": true, "session": true},
-		CapabilityVersions: map[string]string{"session": "2"},
+		ManifestVersion: "1",
+		Executor:        "agent/codex",
+		ExecutorVersion: "1.0.0",
+		Capabilities:    map[string]bool{"artifacts": true, "session": true},
 	}
 	resumePlan := &plan.Plan{
 		IRVersion: plan.CurrentIRVersion,

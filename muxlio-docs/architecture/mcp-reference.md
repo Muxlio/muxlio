@@ -784,7 +784,7 @@ constraints. `explain_capability` requires the exact `executor` name:
   "executor": "generic/task",
   "request": {
     "contractVersion": "1",
-    "requiredCapabilities": {"session": "2", "usage": "1"},
+    "requiredCapabilities": {"session": "", "usage": "1"},
     "session": {"mode": "create"},
     "placementLabels": {"region": "local"}
   }
@@ -817,7 +817,7 @@ Each `executors` entry includes:
   blocking constraint; correcting it may reveal another. Unknown executors return
   `executor_not_registered` rather than an inferred implementation.
 
-Operations describe contract support: `execute`, `session.legacy`,
+Operations describe contract support: `execute`,
 `session.create`, `session.resume`, `session.steer`, `remote.submit`, `remote.poll`,
 and `reconcile` appear only when their complete capability set and revisions are
 advertised. For example, `remoteTask` alone does not establish remote submission

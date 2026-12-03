@@ -29,7 +29,7 @@ func remotePending(result workers.ExecuteResult) bool {
 // invocation, worker lease, subprocess, workspace, or concurrency reservation.
 // Each poll is a bounded, read-only invocation with a separate durable identity.
 func (e *Engine) pollRemote(req workers.ExecuteRequest, a state.ExecutionAttempt, node *Node) (workers.ExecuteResult, error) {
-	if req.RequiredCapabilities[contract.CapabilityRemoteTask] == "" || req.Session != nil || req.SessionID != "" || a.OperationRef == nil || a.OperationRef.ID == "" {
+	if req.RequiredCapabilities[contract.CapabilityRemoteTask] == "" || req.Session != nil || a.OperationRef == nil || a.OperationRef.ID == "" {
 		a.State = "awaiting_reconciliation"
 		a.AwaitReconciliationReason = "invalid remote handoff; remoteTask capability and remote identity required; local sessions cannot detach"
 		if err := e.store.RecordExecutionAttempt(a); err != nil {

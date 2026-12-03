@@ -28,6 +28,7 @@ type dispatchStore interface {
 	GetRun(string) (*state.Run, error)
 	AssignmentRequest(string) ([]byte, error)
 	CancelAttemptWork(string) error
+	FenceLostAttempt(string, int64, []byte) error
 	ExpireExecutingAttempt(string, time.Time) (bool, error)
 	ExpireQueuedAttempt(string, time.Time) (bool, error)
 	RegisterWorker(state.Worker) error
@@ -353,7 +354,7 @@ func (c *Coordinator) Complete(workerID string, req WorkerCompletion) error {
 	if err := req.RemoteAccounting.Validate(); err != nil {
 		return invalidCompletionError{message: "invalid remote completion accounting: " + err.Error()}
 	}
-	result := workers.ExecuteResult{OutputErrors: req.OutputErrors, AcknowledgedInputs: req.AcknowledgedInputs, Outputs: req.Outputs, Logs: req.Logs, Accounting: req.Accounting, RemoteAccounting: req.RemoteAccounting, Session: req.Session, SessionUnavailable: req.SessionUnavailable, TurnCompleted: req.TurnCompleted, FirstOutputAt: req.FirstOutputAt, SessionID: req.SessionID, Reconciliation: req.Reconciliation, RemoteTask: req.RemoteTask, ExecutionDurationMS: req.ExecutionDurationMS, WorkerStartedAt: req.WorkerStartedAt, Availability: req.Availability}
+	result := workers.ExecuteResult{OutputErrors: req.OutputErrors, AcknowledgedInputs: req.AcknowledgedInputs, Outputs: req.Outputs, Logs: req.Logs, Accounting: req.Accounting, RemoteAccounting: req.RemoteAccounting, Session: req.Session, SessionUnavailable: req.SessionUnavailable, TurnCompleted: req.TurnCompleted, FirstOutputAt: req.FirstOutputAt, Reconciliation: req.Reconciliation, RemoteTask: req.RemoteTask, ExecutionDurationMS: req.ExecutionDurationMS, WorkerStartedAt: req.WorkerStartedAt, Availability: req.Availability}
 	if result.Session != nil && (result.Session.OwnerWorker == "" || result.Session.OwnerEnvironment == "") {
 		cp := *result.Session
 		if cp.OwnerWorker == "" {
@@ -423,7 +424,7 @@ func (c *Coordinator) Complete(workerID string, req WorkerCompletion) error {
 		}
 	}
 	if result.SessionUnavailable && (persisted == nil || persisted.Session == nil || persisted.Session.Mode != "create" ||
-		!persisted.Session.AllowStateless || result.Session != nil || result.TurnCompleted || result.SessionID != "" || len(result.AcknowledgedInputs) > 0) {
+		!persisted.Session.AllowStateless || result.Session != nil || result.TurnCompleted || len(result.AcknowledgedInputs) > 0) {
 		return invalidCompletionError{message: "stateless fallback does not match an optional session assignment"}
 	}
 	if len(result.AcknowledgedInputs) > 0 {
@@ -756,8 +757,8 @@ func (c *Coordinator) Execute(req workers.ExecuteRequest) (workers.ExecuteResult
 		return workers.ExecuteResult{}, err
 	}
 
-	// isUncertain reports whether req.AttemptID has an uncertain or expired
-	// active assignment, meaning a worker may already have executed the step.
+	// Use the persisted lease transition. A lease that expires after the sweep
+	// is handled on the next poll, when fencing can see the same state.
 	isUncertain := func() (bool, error) {
 		if err := c.store.RecoverWorkerLeases(); err != nil {
 			return false, err
@@ -767,7 +768,7 @@ func (c *Coordinator) Execute(req workers.ExecuteRequest) (workers.ExecuteResult
 			return false, listErr
 		}
 		for _, assignment := range assignments {
-			if assignment.AttemptID == req.AttemptID && (assignment.State == "uncertain" || (assignment.State == "active" && time.Now().After(assignment.LeaseUntil))) {
+			if assignment.AttemptID == req.AttemptID && assignment.State == "uncertain" {
 				return true, nil
 			}
 		}
@@ -823,6 +824,32 @@ func (c *Coordinator) Execute(req workers.ExecuteRequest) (workers.ExecuteResult
 			Error: "provider turn completed, but workflow outputs were unavailable during worker recovery",
 		}, true, nil
 	}
+	handleUncertain := func() (workers.ExecuteResult, error) {
+		if r, found, err := readSessionEvidence(); found || err != nil {
+			return r, err
+		}
+		if req.FenceOnWorkerLoss {
+			message := "worker lease expired; assignment revoked and external effect completion unconfirmed"
+			detail := diagnostic.New("MUXLIO_WORKER_LEASE_EXPIRED", "runtime", message, "")
+			raw, err := json.Marshal(struct {
+				Error      string                `json:"error"`
+				Diagnostic diagnostic.Diagnostic `json:"diagnostic"`
+			}{message, detail})
+			if err != nil {
+				return workers.ExecuteResult{}, err
+			}
+			if err := c.store.FenceLostAttempt(req.AttemptID, c.epoch, raw); err != nil {
+				return workers.ExecuteResult{}, err
+			}
+			if r, found, err := read(); found || err != nil {
+				return r, err
+			}
+			if r, found, err := readSessionEvidence(); found || err != nil {
+				return r, err
+			}
+		}
+		return workers.ExecuteResult{}, workers.UncertainExecutionError{}
+	}
 	if r, found, err := read(); found || err != nil {
 		return r, err
 	}
@@ -833,10 +860,7 @@ func (c *Coordinator) Execute(req workers.ExecuteRequest) (workers.ExecuteResult
 		return workers.ExecuteResult{}, err
 	}
 	if uncertain && (req.Effect != "" || req.Session != nil) && req.Action != "reconcile" {
-		if r, found, err := readSessionEvidence(); found || err != nil {
-			return r, err
-		}
-		return workers.ExecuteResult{}, workers.UncertainExecutionError{}
+		return handleUncertain()
 	}
 	// If the previous attempt has an uncertain or expired assignment, do NOT
 	// enqueue a new dispatch — the worker may have already performed the side
@@ -885,7 +909,21 @@ func (c *Coordinator) Execute(req workers.ExecuteRequest) (workers.ExecuteResult
 				if err := c.store.CancelAttemptWork(req.AttemptID); err != nil {
 					return workers.ExecuteResult{}, err
 				}
-				return workers.ExecuteResult{}, fmt.Errorf("session expired while awaiting completion; conversation continuity unavailable")
+				// Cancellation and claim are serialized. A completion may also
+				// have committed between the first read and cancellation.
+				if r, found, err := read(); found || err != nil {
+					return r, err
+				}
+				assignments, err := c.store.ListAssignments(req.RunID)
+				if err != nil {
+					return workers.ExecuteResult{}, err
+				}
+				for _, assignment := range assignments {
+					if assignment.AttemptID == req.AttemptID {
+						return workers.ExecuteResult{}, fmt.Errorf("session expired during execution: %w", context.DeadlineExceeded)
+					}
+				}
+				return workers.ExecuteResult{Error: "session expired before admission"}, nil
 			}
 			expired, err := c.store.ExpireExecutingAttempt(req.AttemptID, time.Now())
 			if err != nil {
@@ -912,10 +950,7 @@ func (c *Coordinator) Execute(req workers.ExecuteRequest) (workers.ExecuteResult
 			}
 			if stillUncertain {
 				if (req.Effect != "" || req.Session != nil) && req.Action != "reconcile" {
-					if r, found, err := readSessionEvidence(); found || err != nil {
-						return r, err
-					}
-					return workers.ExecuteResult{}, workers.UncertainExecutionError{}
+					return handleUncertain()
 				}
 				// Worker may already have run the step; wait for reconciliation.
 				uncertain = true

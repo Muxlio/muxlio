@@ -797,7 +797,6 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		ContractVersion:      node.ContractVersion,
 		RequiredCapabilities: node.RequiredCapabilities,
 		Session:              node.Session,
-		SessionID:            node.SessionID,
 		RemoteTask:           node.RemoteTask,
 		PlacementLabels:      placementLabels,
 		WorkspaceMode:        node.WorkspaceMode,
@@ -839,15 +838,6 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		return protectedInv.cachedOutputs, nil
 	}
 
-	managedSession, sessionPrepErr := e.prepareManagedSession(runID, ctx.subgraph, node, scope, &req, inputs)
-	if sessionPrepErr != nil {
-		return nil, sessionPrepErr
-	}
-	pinnedSessionExecutor := ""
-	if managedSession != nil && managedSession.enabled && managedSession.mode == "resume" && req.Executor != "" {
-		pinnedSessionExecutor = req.Executor
-	}
-
 	maxAttempts := 1
 	// Legacy retryable failures retain their retry budget. Reconciliation only
 	// permits another dispatch after affirmative evidence of no external effect.
@@ -874,6 +864,16 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		// Provider deduplication remains an independent optional capability.
 		req.Effect = "reconcilable"
 	}
+	managedSession, sessionPrepErr := e.prepareManagedSession(runID, ctx.subgraph, node, scope, &req, inputs)
+	if sessionPrepErr != nil {
+		return nil, sessionPrepErr
+	}
+	retryManagedSession := managedSession != nil && managedSession.enabled && managedSession.policy == SessionPolicyReuse
+	pinnedSessionExecutor := ""
+	if managedSession != nil && managedSession.enabled && managedSession.mode == "resume" && req.Executor != "" {
+		pinnedSessionExecutor = req.Executor
+	}
+
 	recoveredBase := 0
 	protectedReplayOf := ""
 	explicitRetryBase := 0
@@ -881,6 +881,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		explicitRetryBase = act.AttemptBase
 	}
 	resumeAfter := 0
+	var resumedAttempt *state.ExecutionAttempt
 	var resumeFailure error
 	keyedExecutor := ""
 	prior, priorErr := e.store.ListExecutionAttempts(runID, actID)
@@ -936,7 +937,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 			// left live by the failed run cannot be reattached; it must be
 			// replayed safely or reconciled below.
 			if queuedExecutor && (a.State == "running" || a.State == "queued") && a.AwaitReconciliationReason == "" && a.RetryNumber > explicitRetryBase {
-				recoveredBase = a.RetryNumber - 1
+				resumedAttempt = &a
 				break
 			}
 			// A direct replay is a fresh invocation even when its effect is safe.
@@ -1012,7 +1013,12 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		attemptBase = explicitRetryBase
 	}
 	firstAttempt := 1
-	if resumeAfter > attemptBase {
+	if resumedAttempt != nil {
+		firstAttempt = resumedAttempt.RetryNumber - attemptBase
+		// Read an already admitted attempt even if its ordinal is beyond the
+		// budget. Its result cannot authorize any additional attempts.
+		maxAttempts = max(maxAttempts, firstAttempt)
+	} else if resumeAfter > attemptBase {
 		firstAttempt = resumeAfter - attemptBase + 1
 		if firstAttempt > maxAttempts {
 			if resumeFailure == nil {
@@ -1022,17 +1028,28 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		}
 	}
 	for attempt := firstAttempt; attempt <= maxAttempts; attempt++ {
+		reattaching := resumedAttempt != nil && attempt == firstAttempt
 		req.Inputs = nil
 		if err := decodeExecutionInputs(inputSnapshot, &req.Inputs); err != nil {
 			return nil, err
 		}
-		if attempt > 1 {
+		if attempt > 1 && !reattaching {
 			if err := e.wait(retryDelay(node.Retry, attempt-1, lastErr)); err != nil {
 				return nil, err
 			}
 		}
-		if attempt > firstAttempt && managedSession != nil && managedSession.enabled {
-			req.Executor = node.Executor
+		executor := node.Executor
+		if reattaching && resumedAttempt.Executor != "" {
+			executor = resumedAttempt.Executor
+		} else if protectedInv != nil && protectedInv.enabled {
+			executor = protectedInv.resolvedExecutor
+		} else if (req.Session == nil || retryManagedSession) && attempt > 1 && len(node.FallbackExecutors) > 0 && (req.Effect == "" || req.Effect == "retryable" || req.Effect == "pure" || req.Effect == "none") {
+			fallbackIndex := min(attempt-2, len(node.FallbackExecutors)-1)
+			executor = node.FallbackExecutors[fallbackIndex]
+		}
+		if !reattaching && managedSession != nil && managedSession.enabled &&
+			(attempt > firstAttempt || (attempt > 1 && executor != node.Executor && pinnedSessionExecutor == "")) {
+			req.Executor, req.Session, req.SessionLogicalKey = executor, nil, ""
 			var refreshErr error
 			managedSession, refreshErr = e.prepareManagedSession(runID, ctx.subgraph, node, scope, &req, req.Inputs)
 			if refreshErr != nil {
@@ -1043,26 +1060,17 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 				pinnedSessionExecutor = req.Executor
 			}
 		}
-		executor := node.Executor
-		if protectedInv != nil && protectedInv.enabled {
-			executor = protectedInv.resolvedExecutor
-		} else if pinnedSessionExecutor != "" {
+		if pinnedSessionExecutor != "" && (protectedInv == nil || !protectedInv.enabled) {
 			executor = pinnedSessionExecutor
-		} else if req.Session == nil && attempt > 1 && len(node.FallbackExecutors) > 0 && (req.Effect == "" || req.Effect == "retryable" || req.Effect == "pure" || req.Effect == "none") {
-			fallbackIndex := attempt - 2
-			if fallbackIndex >= len(node.FallbackExecutors) {
-				fallbackIndex = len(node.FallbackExecutors) - 1
-			}
-			executor = node.FallbackExecutors[fallbackIndex]
 		}
-		if attempt > 1 {
+		if attempt > 1 && !reattaching {
 			coordinatorlog.AttemptRetry(runID, actID, executor, attempt)
 		}
 		req.Executor = executor
 		req.RunID = runID
 		req.ActivationID = actID
 		req.AttemptID = logicalAttemptID(actID, attemptBase+attempt)
-		guarded, started, prepareErr := e.prepareExecutionAttempt(req, node, scope, prior, keyedExecutor, attemptBase+attempt)
+		guarded, started, prepareErr := e.prepareExecutionAttempt(req, node, scope, prior, keyedExecutor, attemptBase+attempt, reattaching)
 		if prepareErr != nil {
 			// Pre-existing unavailability is a failed attempt so retry rules can
 			// select FallbackExecutors on the next iteration instead of aborting.
@@ -1113,14 +1121,19 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 			}
 			protectedReplayOf = ""
 		}
-		logSink := workers.NewStoreLogSink(e.store, runID, actID, guarded.Secrets, req.AttemptID)
+		attemptID := req.AttemptID
+		logSink := workers.NewStoreLogSink(e.store, runID, actID, guarded.Secrets, attemptID)
 		guarded.LogSink = logSink
 		guarded.AccountingSink = attemptAccountingSink{record: func(snapshot contract.Accounting) error {
-			return e.store.RecordAccountingSnapshot(req.AttemptID, snapshot)
+			return e.store.RecordAccountingSnapshot(attemptID, snapshot)
 		}}
 		guarded.TimeoutSeconds = node.TimeoutSeconds
 		guarded.QueueTimeoutSeconds = node.QueueTimeoutSeconds
-		attemptID := req.AttemptID
+		otherResources := guarded
+		otherResources.Session = nil
+		retryInterruptedSession := retryManagedSession && guarded.Session != nil && canReplayUnconfirmedEffect(guarded) &&
+			len(workers.ExclusiveDispatchKeys(otherResources)) == 0
+		guarded.FenceOnWorkerLoss = retryInterruptedSession
 		guarded.OnExecutionReturned = func() {
 			_ = e.store.AppendEvent(runID, "execution.returned", attemptID, map[string]any{"externalEffects": "completion not established by executor return"})
 		}
@@ -1148,10 +1161,19 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		if !admissionExpired && req.RequiredCapabilities[contract.CapabilityRemoteTask] != "" && (err != nil || (result.Error != "" && !remoteTerminalFailure(result))) && e.context().Err() == nil {
 			err = workers.UncertainExecutionError{}
 		}
-		safeRedispatch := admissionExpired
+		sessionNotStarted := false
+		if retryManagedSession && req.Session != nil && (result.Error != "" || admissionExpired) {
+			var proofErr error
+			sessionNotStarted, proofErr = e.sessionTurnNotStarted(managedSession, req.AttemptID, result, err, admissionExpired)
+			if proofErr != nil {
+				_ = logSink.Close()
+				return nil, proofErr
+			}
+		}
+		safeRedispatch := admissionExpired || sessionNotStarted
 		var uncertain workers.UncertainExecutionError
 		if errors.As(err, &uncertain) {
-			if req.Session == nil && !holdsExclusive && (req.Effect == "pure" || req.Effect == "none" || (req.IdempotencyKey != "" && (req.Effect == "idempotency-key" || req.Effect == "idempotent-with-key"))) {
+			if req.Session == nil && !holdsExclusive && canReplayUnconfirmedEffect(req) {
 				safeRedispatch = true
 			} else {
 				a := state.ExecutionAttempt{ID: req.AttemptID, RunID: runID, ActivationID: actID, RetryNumber: attemptBase + attempt, Executor: executor, StartedAt: started, Effect: req.Effect, IdempotencyKey: idempotencyKey, OperationRef: result.RemoteTask, Accounting: result.Accounting}
@@ -1204,19 +1226,28 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 			}
 			return nil, ctxErr
 		}
-		// Per-node execution timeout: record the attempt as cancelled with an
-		// actionable diagnostic. Do not replay while external completion is unknown.
+		// A replayable effect can retry a managed turn in a fresh conversation.
+		// Other exclusive resources may remain in use by the timed-out executor.
 		if errors.Is(err, context.DeadlineExceeded) && !admissionExpired {
 			failureMsg := fmt.Sprintf("execution interrupted (node %q, attempt %d): %v; external effect completion unknown", node.ID, attemptBase+attempt, err)
-			_ = e.finalizeManagedSessionAttempt(managedSession, runID, actID, req.AttemptID, executor, result, err, admissionExpired, false, failureMsg)
+			if sessionErr := e.finalizeManagedSessionAttempt(managedSession, runID, actID, req.AttemptID, executor, result, err, false, false, failureMsg); sessionErr != nil {
+				return nil, sessionErr
+			}
 			held := awaitReconciliationReason(req.Effect, node.ID, req.AttemptID)
 			if held != "" {
 				e.finalizeProtectedInvocation(protectedInv, runID, req.AttemptID, "awaiting_reconciliation", result, false, failureMsg)
 			}
-			if recordErr := e.store.RecordExecutionAttempt(state.ExecutionAttempt{ID: req.AttemptID, RunID: runID, ActivationID: actID, RetryNumber: attemptBase + attempt, Executor: executor, State: "cancelled", StartedAt: started, FinishedAt: time.Now(), Failure: failureMsg, Accounting: result.Accounting, ExecutionDurationMS: result.ExecutionDurationMS, WorkerStartedAt: result.WorkerStartedAt, Effect: req.Effect, IdempotencyKey: idempotencyKey, OperationRef: result.RemoteTask, AwaitReconciliationReason: held}); recordErr != nil {
+			attemptState := "cancelled"
+			if retryInterruptedSession {
+				attemptState = "failed"
+			}
+			if recordErr := e.store.RecordExecutionAttempt(state.ExecutionAttempt{ID: req.AttemptID, RunID: runID, ActivationID: actID, RetryNumber: attemptBase + attempt, Executor: executor, State: attemptState, StartedAt: started, FinishedAt: time.Now(), Failure: failureMsg, Accounting: result.Accounting, ExecutionDurationMS: result.ExecutionDurationMS, WorkerStartedAt: result.WorkerStartedAt, Effect: req.Effect, IdempotencyKey: idempotencyKey, OperationRef: result.RemoteTask, AwaitReconciliationReason: held}); recordErr != nil {
 				return nil, recordErr
 			}
 			lastErr = fmt.Errorf("muxlio: %s", failureMsg)
+			if retryInterruptedSession && attempt < maxAttempts {
+				continue
+			}
 			return nil, lastErr
 		}
 		if errors.Is(err, context.Canceled) {
@@ -1262,7 +1293,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 			return nil, sessionFinErr
 		}
 		attemptState := "succeeded"
-		if safeRedispatch && (req.Effect == "reconcile" || req.Effect == "reconcilable") {
+		if safeRedispatch && !sessionNotStarted && (req.Effect == "reconcile" || req.Effect == "reconcilable") {
 			// Keep the durable not-applied checkpoint if shutdown interrupts the
 			// gap before the next dispatch. Recovery must advance the attempt ID.
 			attemptState = "resolved"
@@ -1341,7 +1372,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 			heldReason = awaitReconciliationReason(req.Effect, node.ID, req.AttemptID)
 			attemptState = "awaiting_reconciliation"
 		}
-		e.finalizeProtectedInvocation(protectedInv, runID, logicalAttemptID(actID, attemptBase+attempt), attemptState, result, admissionExpired, failure)
+		e.finalizeProtectedInvocation(protectedInv, runID, logicalAttemptID(actID, attemptBase+attempt), attemptState, result, admissionExpired || sessionNotStarted, failure)
 		if recordErr := e.store.RecordExecutionAttempt(state.ExecutionAttempt{ID: logicalAttemptID(actID, attemptBase+attempt), RunID: runID, ActivationID: actID, RetryNumber: attemptBase + attempt, Executor: executor, State: attemptState, StartedAt: started, FinishedAt: time.Now(), Failure: failure, Result: attemptResult, Accounting: result.Accounting, ExecutionDurationMS: result.ExecutionDurationMS, WorkerStartedAt: result.WorkerStartedAt, Effect: req.Effect, IdempotencyKey: idempotencyKey, OperationRef: result.RemoteTask, AwaitReconciliationReason: heldReason}); recordErr != nil {
 			return nil, recordErr
 		}
@@ -1357,7 +1388,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 
 		if err != nil {
 			lastErr = fmt.Errorf("muxlio: executor %q attempt %d failed: %s", executor, attempt, diagnostic.Redact(workers.RedactSecrets(err.Error(), guarded.Secrets)))
-			if (req.Session != nil && !admissionExpired) || attempt == maxAttempts || (!safeRedispatch && (req.Effect == "reconcile" || req.Effect == "reconcilable")) {
+			if (req.Session != nil && !retryManagedSession && !admissionExpired) || attempt == maxAttempts || (!safeRedispatch && (req.Effect == "reconcile" || req.Effect == "reconcilable")) {
 				return nil, lastErr
 			}
 			continue
@@ -1365,17 +1396,14 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		if result.Error != "" {
 			lastErr = fmt.Errorf("muxlio: executor %q attempt %d returned error: %s", executor, attempt, diagnostic.Redact(workers.RedactSecrets(result.Error, guarded.Secrets)))
 			preLaunchNotStarted := result.WorkerStartedAt == nil && !result.TurnCompleted
-			allowManagedPreLaunchRetry := managedSession != nil && managedSession.enabled && managedSession.policy == SessionPolicyReuse && (safeRedispatch || preLaunchNotStarted)
-			if (req.Session != nil && !allowManagedPreLaunchRetry) || attempt == maxAttempts || (!(safeRedispatch || preLaunchNotStarted) && (req.Effect == "reconcile" || req.Effect == "reconcilable")) {
+			if (req.Session != nil && !retryManagedSession) || attempt == maxAttempts || (!(safeRedispatch || preLaunchNotStarted) && (req.Effect == "reconcile" || req.Effect == "reconcilable")) {
 				return nil, lastErr
 			}
 			continue
 		}
 		if validationErr != nil {
 			lastErr = fmt.Errorf("muxlio: executor %q output validation: %w", executor, validationErr)
-			// A successful mutable turn must not be repeated just because its
-			// returned output failed consumer validation.
-			if req.Session != nil || attempt == maxAttempts || (!safeRedispatch && (req.Effect == "reconcile" || req.Effect == "reconcilable")) {
+			if (req.Session != nil && !retryManagedSession) || attempt == maxAttempts || (!safeRedispatch && (req.Effect == "reconcile" || req.Effect == "reconcilable")) {
 				return nil, lastErr
 			}
 			continue

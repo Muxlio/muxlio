@@ -110,7 +110,7 @@ func TestExpiredQueueCannotBeClaimedBeforeTimeoutSweep(t *testing.T) {
 
 func TestLostWorkerCannotEscapeTimeoutOrCancellation(t *testing.T) {
 	for _, effect := range []string{"retryable", "none"} {
-		for _, action := range []string{"timeout", "cancel"} {
+		for _, action := range []string{"timeout", "cancel", "fence"} {
 			t.Run(effect+"/"+action, func(t *testing.T) {
 				s, err := Open(filepath.Join(t.TempDir(), "lost.db"))
 				if err != nil {
@@ -150,13 +150,30 @@ func TestLostWorkerCannotEscapeTimeoutOrCancellation(t *testing.T) {
 				if dispatchState != "uncertain" {
 					t.Fatalf("expired work requeued: %s", dispatchState)
 				}
-				if action == "timeout" {
+				expected := "cancelled"
+				switch action {
+				case "timeout":
 					if expired, err := s.ExpireExecutingAttempt("attempt", time.Now()); err != nil || !expired {
 						t.Fatalf("expired=%v err=%v", expired, err)
 					}
-				} else {
+				case "cancel":
 					if err := s.CancelRunWork("run"); err != nil {
 						t.Fatal(err)
+					}
+				case "fence":
+					expected = "completed"
+					outcome := []byte(`{"error":"lost worker"}`)
+					for i := 0; i < 2; i++ {
+						if err := s.FenceLostAttempt("attempt", 0, outcome); err != nil {
+							t.Fatal(err)
+						}
+					}
+					a := state.Assignment{RunID: "run", ActivationID: "act", WorkerID: "worker", AssignmentID: "a", AttemptID: "attempt", Generation: generation}
+					if ok, err := s.CompleteWorkerAssignment(a, "succeeded", time.Now(), []byte(`{"outputs":{"value":"late"}}`)); err != nil || ok {
+						t.Fatalf("fenced assignment published a result: %v, %v", ok, err)
+					}
+					if saved, err := s.WorkerResult("attempt"); err != nil || string(saved) != string(outcome) {
+						t.Fatalf("expected durable interruption: %s, %v", saved, err)
 					}
 				}
 				assignments, err := s.ListAssignments("run")
@@ -166,7 +183,7 @@ func TestLostWorkerCannotEscapeTimeoutOrCancellation(t *testing.T) {
 				if err := s.db.QueryRow(`SELECT state FROM dispatches WHERE attempt_id='attempt'`).Scan(&dispatchState); err != nil {
 					t.Fatal(err)
 				}
-				if dispatchState != "cancelled" {
+				if dispatchState != expected {
 					t.Fatalf("dispatch=%s", dispatchState)
 				}
 				d, _, err = s.ClaimDispatch("worker", time.Now().Add(time.Minute))

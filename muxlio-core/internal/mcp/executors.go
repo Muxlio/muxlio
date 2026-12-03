@@ -49,7 +49,7 @@ type executorEvidence struct {
 
 func executorDiscoveryTools() []toolDef {
 	requestProperties := map[string]any{}
-	for _, key := range []string{"executorVersion", "contractVersion", "workspaceId", "workspaceWorkerId", "workspaceMode", "sessionId", "sessionAffinity", "sessionPolicy", "effect", "idempotencyKey"} {
+	for _, key := range []string{"executorVersion", "contractVersion", "workspaceId", "workspaceWorkerId", "workspaceMode", "sessionAffinity", "sessionPolicy", "effect", "idempotencyKey"} {
 		requestProperties[key] = map[string]any{"type": "string"}
 	}
 	for _, key := range []string{"requiredCapabilities", "placementLabels"} {
@@ -62,7 +62,7 @@ func executorDiscoveryTools() []toolDef {
 	requestProperties["sessionInputs"] = map[string]any{"type": "array", "items": map[string]any{"type": "object"}}
 	properties := map[string]any{
 		"executor": map[string]any{"type": "string", "minLength": 1, "description": "Exact registered executor name; required for explain_capability."},
-		"request":  map[string]any{"type": "object", "properties": requestProperties, "description": "Shared execute envelope constraints: executorVersion, contractVersion, requiredCapabilities, environment, action, session/sessionId, remoteTask, outputs, placementLabels, workspaceId/workspaceWorkerId/workspaceMode, params.isolation, executionPolicy. No execution occurs. Use preflight_run for authorized workspace and whole-plan validation."},
+		"request":  map[string]any{"type": "object", "properties": requestProperties, "description": "Shared execute envelope constraints: executorVersion, contractVersion, requiredCapabilities, environment, action, session, remoteTask, outputs, placementLabels, workspaceId/workspaceWorkerId/workspaceMode, params.isolation, executionPolicy. No execution occurs. Use preflight_run for authorized workspace and whole-plan validation."},
 	}
 	return []toolDef{
 		{Name: "list_executors", Description: "Small catalog of live registered executors, separate descriptor variants, declared capability versions and operations, eligible worker counts, estimated worker availability and queue reason (one slot per active assignment; weighted admission is unverified). Optionally filter by executor and shared request constraints. Cached readiness and declarations do not guarantee provider functionality, usage availability, or admission.", InputSchema: map[string]any{"type": "object", "additionalProperties": false, "properties": properties}},
