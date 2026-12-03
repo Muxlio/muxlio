@@ -319,13 +319,34 @@ func (s *Memory) RecordSessionTurnReceipt(receipt SessionTurnReceipt) error {
 		s.sessionReceipts = make(map[string]*SessionTurnReceipt)
 	}
 	if existing, ok := s.sessionReceipts[receipt.AttemptID]; ok {
+		if cloned.LogicalKey == "" {
+			cloned.LogicalKey = existing.LogicalKey
+		}
 		if cloned.AssignmentGeneration == 0 {
+			cloned.AssignmentID = existing.AssignmentID
 			cloned.AssignmentGeneration = existing.AssignmentGeneration
+			cloned.CoordinatorEpoch = existing.CoordinatorEpoch
 		} else if existing.AssignmentGeneration > cloned.AssignmentGeneration {
 			return fmt.Errorf("stale session turn receipt generation")
 		}
 		if existing.ProviderCompleted && !cloned.ProviderCompleted {
 			return nil
+		}
+		if existing.Handle != nil && cloned.Handle != nil && !existing.Handle.Equal(*cloned.Handle) {
+			return fmt.Errorf("conflicting session turn handles")
+		}
+		if cloned.OutputPortDigests == nil {
+			cloned.OutputPortDigests = existing.OutputPortDigests
+		}
+		if cloned.InputDigests == nil {
+			cloned.InputDigests = existing.InputDigests
+		}
+		if cloned.AccountingHash == "" {
+			cloned.AccountingHash = existing.AccountingHash
+		}
+		cloned.OutputValidated = cloned.OutputValidated || existing.OutputValidated
+		if cloned.FirstOutputAt == nil {
+			cloned.FirstOutputAt = existing.FirstOutputAt
 		}
 	}
 	s.sessionReceipts[receipt.AttemptID] = &cloned
