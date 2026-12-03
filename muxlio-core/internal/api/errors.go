@@ -54,6 +54,7 @@ const (
 	CodeWebhookTargetMissing       = "MUXLIO_WEBHOOK_TARGET_MISSING"
 	CodeWebhookTargetClosed        = "MUXLIO_WEBHOOK_TARGET_CLOSED"
 	CodeDeploymentOwnership        = "MUXLIO_DEPLOYMENT_OWNERSHIP_CONFLICT"
+	CodeSessionResetRejected       = "MUXLIO_SESSION_RESET_REJECTED"
 
 	// 410 – intentionally removed by retention
 	CodeWorkflowVersionRetired = "MUXLIO_WORKFLOW_VERSION_RETIRED"
@@ -111,6 +112,7 @@ var codeFix = map[string]string{
 	CodeWebhookTargetMissing:                  "Verify the target run or correlated active run exists before routing signals or collection items.",
 	CodeWebhookTargetClosed:                   "Target run is terminal or collection is closed; configure onClosedTarget=\"new-generation\" on start-or-route triggers if appropriate.",
 	CodeDeploymentOwnership:                   "Inspect manual drift or conflicting ownership with muxlio diff before applying with --force and matching revision.",
+	CodeSessionResetRejected:                  "Wait for the active turn to complete or expire before resetting this session binding.",
 	CodeArtifactQuotaExceeded:                 "Reduce the number or total byte size of artifacts uploaded by this assignment, or raise the assignment upload quota.",
 	CodeAutomationBackpressure:                "Wait for outstanding runs, active environments, or ingress rate window to drain before retrying.",
 	CodeCorrelationCapacity:                   "Wait for active correlated runs in this namespace to finish or raise maxActiveKeys.",

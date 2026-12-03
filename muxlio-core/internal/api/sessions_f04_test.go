@@ -446,3 +446,42 @@ func TestSessionAttributionDeduplicatesReplayPreservesUnknownAndMixedModels(t *t
 		t.Fatalf("turn 2 missing cache/TTFO must remain nil (unavailable), got %+v", s.Turns[1])
 	}
 }
+
+func TestSessionResetRejectsActiveAssignmentLease(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "sessions-reset-active.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const (
+		runID      = "run-reset-active"
+		logicalKey = "session-v1:run-reset-active:main/chat"
+		assignID   = "as-active"
+	)
+	now := time.Now().UTC()
+	if err := store.CreateRun(&state.Run{ID: runID, WorkflowName: "wf", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	lease := now.Add(time.Minute)
+	if _, err := store.ClaimAssignment(state.Assignment{
+		RunID: runID, ActivationID: "act-1", WorkerID: "worker-1",
+		AssignmentID: assignID, AttemptID: "att-active", LeaseUntil: lease,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveSessionBinding(state.SessionBinding{
+		RunID: runID, LogicalKey: logicalKey, Generation: 1,
+		State: state.SessionBindingActive, InFlightAssignmentID: assignID,
+		InFlightGeneration: 1, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	router := NewRouter(store, nil)
+	resetRec := httptest.NewRecorder()
+	router.ServeHTTP(resetRec, httptest.NewRequest(http.MethodPost, "/v1/runs/"+runID+"/sessions/reset",
+		bytes.NewBufferString(`{"logicalKey":"`+logicalKey+`","reason":"during active turn"}`)))
+	if resetRec.Code != http.StatusConflict {
+		t.Fatalf("reset during active assignment: status=%d body=%s", resetRec.Code, resetRec.Body.String())
+	}
+	assertErrorEnvelope(t, decodeError(t, resetRec), CodeSessionResetRejected)
+}

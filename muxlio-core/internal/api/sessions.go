@@ -512,7 +512,7 @@ func handleResetRunSession(w http.ResponseWriter, r *http.Request, store state.S
 			return
 		}
 		if errors.Is(err, state.ErrSessionBindingChanged) {
-			writeError(w, http.StatusConflict, CodeBadRequest, "session still has an active turn")
+			writeError(w, http.StatusConflict, CodeSessionResetRejected, "session still has an active turn")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, CodeStoreError, err.Error())
