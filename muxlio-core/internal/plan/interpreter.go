@@ -1117,7 +1117,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 				if err != nil {
 					return nil, err
 				}
-				return protectedReceipt(reserved)
+				return protectedReceipt(node, reserved)
 			}
 			protectedReplayOf = ""
 		}
@@ -1395,8 +1395,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		}
 		if result.Error != "" {
 			lastErr = fmt.Errorf("muxlio: executor %q attempt %d returned error: %s", executor, attempt, diagnostic.Redact(workers.RedactSecrets(result.Error, guarded.Secrets)))
-			preLaunchNotStarted := result.WorkerStartedAt == nil && !result.TurnCompleted
-			if (req.Session != nil && !retryManagedSession) || attempt == maxAttempts || (!(safeRedispatch || preLaunchNotStarted) && (req.Effect == "reconcile" || req.Effect == "reconcilable")) {
+			if (req.Session != nil && !retryManagedSession) || attempt == maxAttempts || (!safeRedispatch && (req.Effect == "reconcile" || req.Effect == "reconcilable")) {
 				return nil, lastErr
 			}
 			continue

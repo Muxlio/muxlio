@@ -152,3 +152,44 @@ func TestProtectedCrashReservationFollowsAttemptResolution(t *testing.T) {
 		t.Fatalf("attempt resolution did not release its reservation: %+v %v", reservation, err)
 	}
 }
+
+func TestProtectedReconciledReceiptMustValidateOutputs(t *testing.T) {
+	store := state.New()
+	if err := store.CreateRun(&state.Run{ID: "run", State: "running"}); err != nil {
+		t.Fatal(err)
+	}
+	executor := workers.NewFake()
+	engine := NewEngineWithStore(&Plan{}, executor, store)
+	engine.ProtectedProfiles = map[string]workers.ProtectedProfile{"operation": {
+		Executor: "test", InputSchema: json.RawMessage(`{"type":"object"}`),
+	}}
+	node := &Node{ID: "node", Executor: "protected/operation",
+		Outputs: map[string]OutputDecl{"receipt": {Schema: json.RawMessage(`{"type":"string"}`)}},
+	}
+	ctx := &EvalContext{}
+	pi, err := engine.prepareProtectedInvocation("run", "", "run:node", node, &workers.ExecuteRequest{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attemptID := logicalAttemptID("run:node", 1)
+	if err := store.RecordExecutionAttempt(state.ExecutionAttempt{
+		ID: attemptID, RunID: "run", ActivationID: "run:node", RetryNumber: 1,
+		State: "awaiting_reconciliation", AwaitReconciliationReason: "dispatch interrupted before receipt",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.reserveProtectedAttempt(pi, workers.ExecuteRequest{AttemptID: attemptID}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ResolveExecutionAttempt("run", attemptID, state.AttemptResolution{
+		Outcome: "completed", Reason: "completion confirmed", Result: &state.AttemptResult{ExecutionSucceeded: true, Outputs: map[string]any{"receipt": false}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.executeExecute("run", node, nil, ctx); err == nil {
+		t.Fatal("accepted a reconciled receipt with an invalid output")
+	}
+	if len(executor.Calls()) != 0 {
+		t.Fatal("replayed the completed protected operation")
+	}
+}

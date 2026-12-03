@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/muxlio/muxlio-core/internal/state"
+	"github.com/muxlio/muxlio-core/internal/workers"
 )
 
 // ForkRun creates an independent history without executing any steps. The engine's
@@ -54,6 +55,9 @@ func (e *Engine) ForkRun(sourceID string, input json.RawMessage, reuse []string)
 }
 
 func reusableNode(n *Node) bool {
+	if _, protected := workers.IsProtectedExecutorName(n.Executor); protected || workers.ProtectedProfileFromParams(n.Params) != "" {
+		return false
+	}
 	// Sessions and remote tasks mutate state even when the prompt is labelled pure.
 	return n.Retry != nil && n.Retry.Effect == "pure" && n.Session == nil && n.RemoteTask == nil && len(n.RequiredCapabilities) == 0 && len(n.ConcurrencyKeys) == 0 && (n.WorkspaceMode == "" || n.WorkspaceMode == "empty")
 }
@@ -77,7 +81,8 @@ func (e *Engine) forkOutput(runID string, n *Node, scope []string, ctx *EvalCont
 	if err != nil {
 		return nil, false, err
 	}
-	if !reusableNode(n) || workspaceFromInputs(inputs) != "" {
+	if !reusableNode(n) || workspaceFromInputs(inputs) != "" ||
+		EffectiveSessionSpec(e.plan, ctx.subgraph, n, LoopSubgraphs(e.plan)).Enabled {
 		if run.Fork != nil {
 			return nil, false, fmt.Errorf("muxlio: fork blocked execution of %q: only explicitly pure, stateless steps may execute", n.ID)
 		}

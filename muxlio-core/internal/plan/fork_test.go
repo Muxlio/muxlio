@@ -370,3 +370,97 @@ func TestForkRecoveryRequiresExplicitStart(t *testing.T) {
 		})
 	}
 }
+
+func TestForkBlocksManagedSessionSteps(t *testing.T) {
+	for _, policy := range []string{"explicit-affinity", "required", "implicit-loop", "fresh"} {
+		t.Run(policy, func(t *testing.T) {
+			p := forkTestPlan(t, "pure")
+			node := &p.Subgraphs["root"].Nodes[0]
+			node.Executor = "agent/test"
+			execSubgraph := "root"
+			switch policy {
+			case "explicit-affinity":
+				node.SessionAffinity = "shared"
+			case "required":
+				node.SessionPolicy = SessionPolicyRequired
+			case "implicit-loop":
+				execSubgraph = "body"
+				p.Subgraphs[execSubgraph] = p.Subgraphs["root"]
+				one := 1
+				p.Subgraphs["root"] = Subgraph{Nodes: []Node{{
+					ID: "repeat", Kind: KindLoop, BodyRef: execSubgraph, MaxIterations: &one,
+					InitState: &Expr{Op: "literal", Value: json.RawMessage("true")},
+					While:     &Expr{Op: "state"}, StateRef: "result",
+				}}}
+			case "fresh":
+				node.SessionPolicy = SessionPolicyFresh
+			}
+			store := state.New()
+			originalExec := workers.NewFake().WithSessionSupport("agent/test").
+				ByNode("work", workers.ExecuteResult{Outputs: map[string]any{"result": false}})
+			original := NewEngineWithStore(p, originalExec, store)
+			source, err := original.CreateRun(json.RawMessage("{}"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := original.Run(source); err != nil {
+				t.Fatal(err)
+			}
+			calls := originalExec.Calls()
+			if len(calls) != 1 || (calls[0].Session != nil) != (policy != "fresh") {
+				t.Fatalf("unexpected source execution: %+v", calls)
+			}
+
+			forkExec := workers.NewFake()
+			fork := NewEngineWithStore(nil, forkExec, store)
+			forkID, err := fork.ForkRun(source, nil, []string{calls[0].ActivationID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = fork.Run(forkID)
+			if policy == "fresh" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "fork blocked") {
+				t.Fatalf("expected fork to block managed session step, got %v", err)
+			}
+			if len(forkExec.Calls()) != 0 {
+				t.Fatal("fork dispatched a stateful or reusable step")
+			}
+		})
+	}
+}
+
+func TestForkBlocksOperatorBoundEffects(t *testing.T) {
+	store := state.New()
+	p := forkTestPlan(t, "pure")
+	p.Subgraphs["root"].Nodes[0].Executor = "protected/operation"
+	profiles := map[string]workers.ProtectedProfile{"operation": {
+		Executor: "test", InputSchema: json.RawMessage(`{"type":"object"}`), Effect: "reconcilable",
+	}}
+	original := NewEngineWithStore(p, workers.NewFake().ByNode("work",
+		workers.ExecuteResult{Outputs: map[string]any{"result": "original"}}), store)
+	original.ProtectedProfiles = profiles
+	source, err := original.CreateRun(json.RawMessage("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := original.Run(source); err != nil {
+		t.Fatal(err)
+	}
+
+	executor := workers.NewFake()
+	fork := NewEngineWithStore(nil, executor, store)
+	fork.ProtectedProfiles = profiles
+	forkID, err := fork.ForkRun(source, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fork.Run(forkID); err == nil || !strings.Contains(err.Error(), "fork blocked") {
+		t.Fatalf("expected fork to block operator-bound effect, got %v", err)
+	}
+	if len(executor.Calls()) != 0 {
+		t.Fatal("fork dispatched an operator-bound effect")
+	}
+}

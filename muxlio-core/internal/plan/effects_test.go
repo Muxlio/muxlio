@@ -277,3 +277,21 @@ func TestReconciliationDropsWorkspaceAffinityAndRedactsAuditReason(t *testing.T)
 		})
 	}
 }
+
+func TestReconcilableFailureWithoutTimingRemainsHeld(t *testing.T) {
+	executor := workers.NewFake().WithHandler(func(workers.ExecuteRequest) (workers.ExecuteResult, error) {
+		return workers.ExecuteResult{Error: "operation outcome unavailable"}, nil
+	})
+	engine := NewEngine(&Plan{}, executor)
+	node := &Node{ID: "node", Executor: "test", Retry: &RetryPolicy{Effect: "reconcilable", MaxAttempts: 2}}
+	if _, err := engine.executeExecute("run", node, nil, &EvalContext{}); err == nil {
+		t.Fatal("expected an execution error")
+	}
+	attempts, err := engine.store.ListExecutionAttempts("run", "run:node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(executor.Calls()) != 1 || len(attempts) != 1 || attempts[0].State != "awaiting_reconciliation" {
+		t.Fatalf("unresolved outcome must hold dispatch: %+v", attempts)
+	}
+}

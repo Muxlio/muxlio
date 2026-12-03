@@ -262,7 +262,7 @@ func (e *Engine) prepareProtectedInvocation(
 			"Inspect and reconcile the existing effect before continuing.", runID, subgraph, node.ID)
 	}
 	if existing != nil && existing.State == state.ProtectedEffectSucceeded {
-		outputs, err := protectedReceipt(*existing)
+		outputs, err := protectedReceipt(node, *existing)
 		return &protectedInvocationContext{alreadyCompleted: true, cachedOutputs: outputs}, err
 	}
 
@@ -464,7 +464,7 @@ func (e *Engine) prepareProtectedInvocation(
 	}, nil
 }
 
-func protectedReceipt(rec state.ProtectedEffectRecord) (map[string]any, error) {
+func protectedReceipt(node *Node, rec state.ProtectedEffectRecord) (map[string]any, error) {
 	var outputs map[string]any
 	if len(rec.Receipt) > 0 {
 		decoder := json.NewDecoder(bytes.NewReader(rec.Receipt))
@@ -472,6 +472,9 @@ func protectedReceipt(rec state.ProtectedEffectRecord) (map[string]any, error) {
 		if err := decoder.Decode(&outputs); err != nil {
 			return nil, fmt.Errorf("invalid receipt for completed protected effect %q: %w", rec.EffectKey, err)
 		}
+	}
+	if err := ValidateExecuteOutputs(node.Outputs, outputs); err != nil {
+		return nil, err
 	}
 	return outputs, nil
 }
