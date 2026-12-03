@@ -40,6 +40,8 @@ func TestRPCSubprocessProtocol(t *testing.T) {
 		{"duplicate", "", "unexpected or duplicate"},
 		{"wrong-command", "", "unexpected or duplicate"},
 		{"out-of-order", "", "out-of-order"},
+		{"second-run", "", "out-of-order Pi agent_start"},
+		{"unsolicited-state", "", "unexpected or duplicate"},
 		{"tool-out-of-order", "", "unexpected Pi tool call ID"},
 		{"malformed", "", "malformed Pi RPC frame"},
 		{"oversized", "", "exceeds 4 MiB"},
@@ -164,6 +166,7 @@ func TestRPCAccountingFallback(t *testing.T) {
 		failed      bool
 	}{
 		{mode: "late-acceptance", total: "135"},
+		{mode: "fractional-context", total: "135"},
 		{mode: "missing-baseline"},
 		{mode: "missing-final", total: "6"},
 		{mode: "changed-session", total: "6"},
@@ -267,8 +270,18 @@ func TestPiFixtureProcess(t *testing.T) {
 			start, strings.Replace(accountedMessage, `"one"`, `"two"`, 1), complete, settled)
 	case "late-acceptance":
 		write(start, complete, settled, promptReply)
-	case "missing-baseline":
+	case "persistent-no-final":
 		write(promptReply, start, complete, settled)
+		os.Exit(0)
+	case "persistent-busy-final":
+		write(promptReply, start, complete, settled)
+	case "missing-baseline", "fractional-context":
+		write(promptReply, start, complete, settled)
+	case "second-run":
+		write(promptReply, start, complete, start, complete, settled)
+	case "unsolicited-state":
+		write(strings.Replace(`{"type":"response","id":"muxlio-state","command":"get_state","success":true,"data":{"sessionId":"fixture-session"}}`,
+			stateID, finalStateID, 1), promptReply, start, complete, settled)
 	case "changed-session", "missing-final":
 		write(promptReply, start, accountedMessage, accountedMessage, complete, settled)
 	case "failed-partial", "failed-zero":
@@ -382,6 +395,8 @@ func TestPiFixtureProcess(t *testing.T) {
 			switch mode {
 			case "missing-final":
 				continue
+			case "fractional-context":
+				write(`{"type":"response","id":"muxlio-final-stats","command":"get_session_stats","success":true,"data":{"sessionId":"fixture-session","tokens":{"input":100,"output":20,"cacheRead":10,"cacheWrite":5,"total":135},"contextUsage":{"percent":12.5}}}`)
 			case "intermediate-retry":
 				write(`{"type":"response","id":"muxlio-final-stats","command":"get_session_stats","success":true,"data":{"sessionId":"fixture-session","tokens":{"input":6,"output":4,"cacheRead":2,"cacheWrite":0,"total":12}}}`)
 			case "changed-session":
@@ -395,6 +410,10 @@ func TestPiFixtureProcess(t *testing.T) {
 			}
 		case "get_state":
 			if command.ID == finalStateID {
+				if mode == "persistent-busy-final" {
+					write(`{"type":"response","id":"muxlio-final-state","command":"get_state","success":true,"data":{"sessionId":"fixture-session","pendingMessageCount":1}}`)
+					continue
+				}
 				write(`{"type":"response","id":"muxlio-final-state","command":"get_state","success":true,"data":{"model":{"provider":"fixture","id":"fixture-model"}}}`)
 			}
 		case "abort":
@@ -417,5 +436,22 @@ func checkAdapterFixture(prompt string) {
 	}
 	if err := os.WriteFile(os.Getenv("PI_FIXTURE_ARTIFACT"), []byte("declared artifact"), 0o600); err != nil {
 		os.Exit(13)
+	}
+}
+
+func TestRPCPersistentFinalState(t *testing.T) {
+	for _, tc := range []struct{ mode, want string }{
+		{"persistent-no-final", "without a final session state"},
+		{"persistent-busy-final", "Pi reported a busy session"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			session := &piSessionContext{allocSessionID: "fixture-session", sessionsDir: t.TempDir()}
+			result := runPiRPC(ctx, fixtureCommand(t, tc.mode), "fixture prompt", session, nil)
+			if result.err == nil || !strings.Contains(result.err.Error(), tc.want) || result.completed {
+				t.Fatalf("unexpected result: %+v", result)
+			}
+		})
 	}
 }

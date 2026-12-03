@@ -39,9 +39,9 @@ type piStats struct {
 	} `json:"tokens"`
 	Cost         *float64 `json:"cost,omitempty"`
 	ContextUsage *struct {
-		Tokens        *int64 `json:"tokens"`
-		ContextWindow *int64 `json:"contextWindow"`
-		Percent       *int64 `json:"percent"`
+		Tokens        *int64   `json:"tokens"`
+		ContextWindow *int64   `json:"contextWindow"`
+		Percent       *float64 `json:"percent"`
 	} `json:"contextUsage,omitempty"`
 }
 

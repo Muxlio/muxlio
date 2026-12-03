@@ -187,7 +187,7 @@ func (r *rpcRun) response(record rpcRecord) error {
 		if record.ID == stateID && r.stateObserved {
 			return errors.New("unexpected or duplicate Pi RPC reply")
 		}
-		if record.ID == finalStateID && r.finalState {
+		if record.ID == finalStateID && (!r.finalStateSent || r.finalState) {
 			return errors.New("unexpected or duplicate Pi RPC reply")
 		}
 		if !*record.Success {
@@ -209,6 +209,9 @@ func (r *rpcRun) response(record rpcRecord) error {
 			return errors.New("Pi reported an unexpected session identifier")
 		}
 		if record.Data.IsStreaming || record.Data.IsCompacting || record.Data.Pending != 0 {
+			if record.ID == finalStateID && r.sessionCtx != nil {
+				return errors.New("Pi reported a busy session")
+			}
 			r.statsUnattributable = true
 		}
 		r.observeSession(record.Data.SessionID, record.Data.SessionFile)
@@ -317,6 +320,9 @@ func (r *rpcRun) handle(line []byte) error {
 	switch record.Type {
 	case "agent_start":
 		if r.active || r.settled {
+			return errors.New("out-of-order Pi agent_start")
+		}
+		if r.ended && !r.retry && r.terminal.StopReason == "stop" && r.terminal.Error == "" {
 			return errors.New("out-of-order Pi agent_start")
 		}
 		r.active, r.ended, r.streamed, r.retry = true, false, false, false
@@ -623,6 +629,9 @@ func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string, sessionCtx *piS
 	}
 	var text string
 	completed := false
+	if runErr == nil && sessionCtx != nil && run.finalStateSent && !run.finalState {
+		runErr = errors.New("Pi exited without a final session state")
+	}
 	if runErr == nil {
 		text, runErr = run.finish()
 		if runErr == nil {
