@@ -75,9 +75,6 @@ func execute(ctx context.Context, req *adapter.Request) adapter.Response {
 	if err != nil {
 		return fail(err)
 	}
-	if runnerVersion == "" {
-		runnerVersion = adapter.CommandCheck(contract.ProbeVersion, binary, "--version").Version
-	}
 	sessionCtx, err := preparePiSession(req, workDir, runnerVersion, req.ExecutorVersion)
 	if err != nil {
 		return fail(err)
@@ -96,12 +93,23 @@ func execute(ctx context.Context, req *adapter.Request) adapter.Response {
 	if sessionCtx != nil {
 		cmd.Env = piChildEnv(cmd.Env, sessionCtx.stateRoot)
 	}
-	result := runPiRPC(ctx, cmd, prompt, sessionCtx)
+	params, _ := decodePiParams(req.Params)
+	usage := newPiAccounting(runnerVersion, params)
+	result := runPiRPC(ctx, cmd, prompt, sessionCtx, usage)
+	if result.observedSessionID != "" {
+		_ = usage.recorder.ReportSession(contract.AccountingSession{
+			ID: result.observedSessionID, Provider: "pi", Source: "pi-rpc-session",
+			Version: runnerVersion, Isolated: req.Session == nil,
+		})
+	}
+
 	if result.err != nil {
+		finalAccounting := usage.finish()
 		resp := fail(result.err)
 		resp.Logs = result.diagnostics
 		resp.Availability = result.availability
 		resp.FirstOutputAt = result.firstOutputAt
+		resp.Accounting = finalAccounting
 		return resp
 	}
 
@@ -131,9 +139,11 @@ func execute(ctx context.Context, req *adapter.Request) adapter.Response {
 		message = appendPiFailure(message, "Pi completed without a durable session handle")
 		turnCompleted = false
 	}
+
 	return adapter.Response{
 		Outputs: outputs, OutputErrors: outputErrors, Error: message, Logs: result.diagnostics,
 		TurnCompleted: turnCompleted, Session: sessionHandle, FirstOutputAt: result.firstOutputAt,
+		Accounting: usage.finish(),
 	}
 }
 

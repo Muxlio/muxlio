@@ -6,7 +6,7 @@
   "capabilities": {
     "artifacts": true,
     "progress": true,
-    "usage": false,
+    "usage": true,
     "cancel": false,
     "session": true,
     "remoteTask": false,

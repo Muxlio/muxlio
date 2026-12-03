@@ -18,13 +18,16 @@ import (
 )
 
 const (
-	promptID         = "muxlio-prompt"
-	stateID          = "muxlio-state"
-	finalStateID     = "muxlio-final-state"
-	abortID          = "muxlio-abort"
-	maxFrameBytes    = 4 << 20
-	shutdownGrace    = 250 * time.Millisecond
-	diagnosticLimit  = 4096
+	promptID        = "muxlio-prompt"
+	stateID         = "muxlio-state"
+	finalStateID    = "muxlio-final-state"
+	baselineStatsID = "muxlio-baseline-stats"
+	finalStatsID    = "muxlio-final-stats"
+	abortID         = "muxlio-abort"
+	maxFrameBytes   = 4 << 20
+	statsWait       = time.Second
+	shutdownGrace   = 250 * time.Millisecond
+	diagnosticLimit = 4096
 )
 
 type rpcCommand struct {
@@ -39,23 +42,27 @@ type rpcRecord struct {
 	Command string `json:"command"`
 	Success *bool  `json:"success"`
 	Error   string `json:"error"`
-	Data struct {
+	Data    struct {
 		Disposition string `json:"disposition"`
 		Model       *struct {
 			Provider string `json:"provider"`
 			ID       string `json:"id"`
 			Name     string `json:"name"`
 		} `json:"model"`
-		SessionFile string `json:"sessionFile"`
-		SessionID   string `json:"sessionId"`
+		SessionFile  string `json:"sessionFile"`
+		SessionID    string `json:"sessionId"`
+		IsStreaming  bool   `json:"isStreaming"`
+		IsCompacting bool   `json:"isCompacting"`
+		Pending      int    `json:"pendingMessageCount"`
 	} `json:"data"`
-	ParentToolCallID string       `json:"parentToolCallId"`
-	ToolCallID       string       `json:"toolCallId"`
-	IsError          bool         `json:"isError"`
-	Method           string       `json:"method"`
-	WillRetry        *bool        `json:"willRetry"`
-	Message          rpcMessage   `json:"message"`
-	Messages         []rpcMessage `json:"messages"`
+	Result           json.RawMessage `json:"result"`
+	ParentToolCallID string          `json:"parentToolCallId"`
+	ToolCallID       string          `json:"toolCallId"`
+	IsError          bool            `json:"isError"`
+	Method           string          `json:"method"`
+	WillRetry        *bool           `json:"willRetry"`
+	Message          rpcMessage      `json:"message"`
+	Messages         []rpcMessage    `json:"messages"`
 	Update           struct {
 		Type  string `json:"type"`
 		Delta string `json:"delta"`
@@ -63,10 +70,17 @@ type rpcRecord struct {
 }
 
 type rpcMessage struct {
-	Role       string          `json:"role"`
-	StopReason string          `json:"stopReason"`
-	Error      string          `json:"errorMessage"`
-	Content    json.RawMessage `json:"content"`
+	Role          string          `json:"role"`
+	StopReason    string          `json:"stopReason"`
+	Error         string          `json:"errorMessage"`
+	Provider      string          `json:"provider"`
+	Model         string          `json:"model"`
+	ResponseModel string          `json:"responseModel"`
+	ResponseID    string          `json:"responseId"`
+	ToolCallID    string          `json:"toolCallId"`
+	Timestamp     int64           `json:"timestamp"`
+	Usage         json.RawMessage `json:"usage"`
+	Content       json.RawMessage `json:"content"`
 }
 
 func (m rpcMessage) text() (string, error) {
@@ -88,18 +102,22 @@ func (m rpcMessage) text() (string, error) {
 
 type rpcRun struct {
 	accepted, active, ended, settled, retry bool
-	abortSent, abortReplied, streamed       bool
+	abortSent, abortReplied, abortIdle      bool
+	streamed, statsUnattributable           bool
 	stateObserved, promptStarted            bool
-	finalState                              bool
-	beginPrompt                             func()
+	finalStateSent, finalState              bool
+	statsRequest                            string
+	baselineDone, finalDone                 bool
+	usage                                   *piAccounting
 	tools                                   map[string]bool
 	terminal                                rpcMessage
-	configuredModel, servedModel            string
-	observedSessionID, observedSessionFile    string
+	observedSessionID, observedSessionFile  string
 	firstOutputAt                           *time.Time
 	diagnostics                             diagnosticTail
 	availability                            *contract.Availability
 	sessionCtx                              *piSessionContext
+	baseline, finalStats                    *piStats
+	compacting                              bool
 }
 
 func (r *rpcRun) progress(text string, assistant bool) {
@@ -175,18 +193,21 @@ func (r *rpcRun) response(record rpcRecord) error {
 			return errors.New("Pi rejected a state observation request")
 		}
 		if record.Data.Model != nil {
-			r.configuredModel = record.Data.Model.Provider + "/" + record.Data.Model.ID
-			if record.Data.Model.Name != "" && record.Data.Model.Name != record.Data.Model.ID {
-				r.servedModel = record.Data.Model.Name
-			}
+			r.usage.model(record.Data.Model.Provider, record.Data.Model.ID, "selected", "pi-get-state")
 			if record.ID == stateID {
-				r.diagnostics.add("Pi configured model " + r.configuredModel)
-				if r.servedModel != "" {
+				r.diagnostics.add("Pi configured model " + record.Data.Model.Provider + "/" + record.Data.Model.ID)
+				if record.Data.Model.Name != "" && record.Data.Model.Name != record.Data.Model.ID {
 					r.diagnostics.add("Pi model name evidence present")
 				}
 			}
 		} else if record.ID == stateID {
 			r.diagnostics.add("Pi did not report a configured model")
+		}
+		if r.sessionCtx != nil && record.Data.SessionID != r.expectedSessionID() {
+			return errors.New("Pi reported an unexpected session identifier")
+		}
+		if record.Data.IsStreaming || record.Data.IsCompacting || record.Data.Pending != 0 {
+			r.statsUnattributable = true
 		}
 		r.observeSession(record.Data.SessionID, record.Data.SessionFile)
 		if record.ID == stateID {
@@ -194,24 +215,7 @@ func (r *rpcRun) response(record rpcRecord) error {
 		} else {
 			r.finalState = true
 		}
-		if r.sessionCtx == nil {
-			if record.ID == stateID && !r.promptStarted && r.beginPrompt != nil {
-				r.promptStarted = true
-				r.beginPrompt()
-			}
-			return nil
-		}
-		if err := r.validateObservedSession(); err != nil {
-			return err
-		}
-		if record.ID == finalStateID {
-			return nil
-		}
-		if !r.promptStarted && r.beginPrompt != nil {
-			r.promptStarted = true
-			r.beginPrompt()
-		}
-		return nil
+		return r.validateObservedSession()
 	case record.ID == promptID && record.Command == "prompt" && !r.accepted:
 		if !*record.Success {
 			r.availability = piAvailability(record.Error)
@@ -225,6 +229,7 @@ func (r *rpcRun) response(record rpcRecord) error {
 	case record.ID == abortID && record.Command == "abort" && r.abortSent && !r.abortReplied:
 		r.abortReplied = true
 		if *record.Success {
+			r.abortIdle = true
 			r.diagnostics.add("Pi acknowledged abort")
 		} else {
 			r.diagnostics.add("Pi rejected abort")
@@ -235,12 +240,46 @@ func (r *rpcRun) response(record rpcRecord) error {
 	return nil
 }
 
+func (r *rpcRun) statsResponse(id string, line []byte) {
+	// Stats are optional. Late or repeated replies cannot replace a baseline.
+	if id != r.statsRequest {
+		return
+	}
+	r.statsRequest = ""
+	var reply struct {
+		Success bool     `json:"success"`
+		Data    *piStats `json:"data"`
+	}
+	if json.Unmarshal(line, &reply) != nil || !reply.Success || reply.Data == nil ||
+		reply.Data.SessionID == "" || reply.Data.SessionID != r.observedSessionID ||
+		reply.Data.SessionFile != r.observedSessionFile {
+		r.diagnostics.add("Pi session stats unavailable")
+		reply.Data = nil
+	}
+	if id == baselineStatsID {
+		if r.sessionCtx == nil && reply.Data != nil && !reply.Data.empty() {
+			r.diagnostics.add("Pi ephemeral baseline could not be verified as empty")
+			reply.Data = nil
+		}
+		r.baselineDone, r.baseline = true, reply.Data
+	} else {
+		r.finalDone, r.finalStats = true, reply.Data
+	}
+}
+
 func (r *rpcRun) handle(line []byte) error {
 	var header struct {
-		Type string `json:"type"`
+		Type    string `json:"type"`
+		ID      string `json:"id"`
+		Command string `json:"command"`
 	}
 	if !utf8.Valid(line) || json.Unmarshal(line, &header) != nil || header.Type == "" {
 		return errors.New("malformed Pi RPC frame")
+	}
+	if header.Type == "response" && header.Command == "get_session_stats" &&
+		(header.ID == baselineStatsID || header.ID == finalStatsID) {
+		r.statsResponse(header.ID, line)
+		return nil
 	}
 	switch header.Type {
 	case "response", "agent_start", "agent_end", "agent_settled", "message_start",
@@ -267,6 +306,9 @@ func (r *rpcRun) handle(line []byte) error {
 			return errors.New("out-of-order Pi agent_start")
 		}
 		r.active, r.ended, r.streamed, r.retry = true, false, false, false
+		if !r.promptStarted {
+			r.statsUnattributable = true
+		}
 		r.terminal = rpcMessage{}
 	case "agent_end":
 		if !r.active || record.WillRetry == nil || len(r.tools) != 0 {
@@ -295,6 +337,9 @@ func (r *rpcRun) handle(line []byte) error {
 			r.streamed = true
 			r.progress(record.Update.Delta, true)
 		}
+		if record.Type == "message_end" && r.promptStarted && !r.statsUnattributable {
+			r.usage.message(record.Message)
+		}
 		if record.Type == "message_end" && record.Message.Role == "assistant" && !r.streamed {
 			text, err := record.Message.text()
 			if err != nil {
@@ -304,7 +349,25 @@ func (r *rpcRun) handle(line []byte) error {
 		}
 	case "tool_execution_start", "tool_execution_update", "tool_execution_end":
 		return r.toolEvent(record)
-	case "auto_retry_start", "auto_retry_end", "compaction_start", "compaction_end":
+	case "compaction_start":
+		if !r.promptStarted {
+			r.statsUnattributable = true
+		}
+		r.compacting = r.promptStarted && !r.settled && !r.statsUnattributable
+		r.progress("Pi "+record.Type, false)
+	case "compaction_end":
+		if r.compacting {
+			var result struct {
+				FirstKeptEntryID string          `json:"firstKeptEntryId"`
+				Usage            json.RawMessage `json:"usage"`
+			}
+			if json.Unmarshal(record.Result, &result) == nil && result.FirstKeptEntryID != "" {
+				r.usage.compaction(result.FirstKeptEntryID, result.Usage)
+			}
+		}
+		r.compacting = false
+		r.progress("Pi "+record.Type, false)
+	case "auto_retry_start", "auto_retry_end":
 		r.progress("Pi "+record.Type, false)
 	case "extension_ui_request":
 		return errors.New("Pi requested interactive extension input")
@@ -402,7 +465,7 @@ func sendCommand(stdin io.Writer, command rpcCommand) <-chan error {
 	return done
 }
 
-func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string, sessionCtx *piSessionContext) rpcResult {
+func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string, sessionCtx *piSessionContext, usage *piAccounting) rpcResult {
 	if err := ctx.Err(); err != nil {
 		return rpcResult{err: err}
 	}
@@ -436,9 +499,12 @@ func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string, sessionCtx *piS
 	go func() { wait <- cmd.Wait() }()
 
 	write := sendCommand(stdin, rpcCommand{ID: stateID, Type: "get_state"})
-	run := rpcRun{tools: make(map[string]bool), sessionCtx: sessionCtx}
-	run.beginPrompt = func() {
-		write = sendCommand(stdin, rpcCommand{ID: promptID, Type: "prompt", Message: &prompt})
+	run := rpcRun{tools: make(map[string]bool), sessionCtx: sessionCtx, usage: usage}
+	var statsDeadline <-chan time.Time
+	requestStats := func(id string) {
+		run.statsRequest = id
+		statsDeadline = time.After(statsWait)
+		write = sendCommand(stdin, rpcCommand{ID: id, Type: "get_session_stats"})
 	}
 	cancelSignal := ctx.Done()
 	interrupted := false
@@ -453,29 +519,28 @@ func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string, sessionCtx *piS
 			deadline = time.After(shutdownGrace)
 		}
 	}
-	sendAbort := func() {
-		run.abortSent = true
-		write = sendCommand(stdin, rpcCommand{ID: abortID, Type: "abort"})
-	}
+
 	for wait != nil || frames != nil {
 		select {
 		case <-cancelSignal:
 			cancelSignal = nil
 			interrupted = true
 			deadline = time.After(shutdownGrace)
-			if write == nil && wait != nil && !(run.accepted && run.settled) {
-				sendAbort()
+		case <-statsDeadline:
+			switch run.statsRequest {
+			case baselineStatsID:
+				run.baselineDone = true
+			case finalStatsID:
+				run.finalDone = true
 			}
+			run.statsRequest = ""
+			statsDeadline = nil
 		case err := <-write:
 			write = nil
-			if interrupted {
-				if err != nil || wait == nil {
-					closeInput()
-				} else if !run.abortSent && !(run.accepted && run.settled) {
-					sendAbort()
+			if err != nil {
+				if runErr == nil && !interrupted && run.statsRequest != finalStatsID {
+					runErr = errors.New("could not write an RPC command to Pi")
 				}
-			} else if err != nil && runErr == nil {
-				runErr = errors.New("could not write the prompt to Pi")
 				closeInput()
 			}
 		case frame, ok := <-frames:
@@ -491,11 +556,8 @@ func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string, sessionCtx *piS
 			if runErr == nil {
 				runErr = run.handle(frame.line)
 			}
-			idle := run.accepted && run.settled
-			if sessionCtx != nil && idle && !run.finalState && runErr == nil {
-				write = sendCommand(stdin, rpcCommand{ID: finalStateID, Type: "get_state"})
-			} else if runErr != nil || run.abortReplied || (!interrupted && idle && (sessionCtx == nil || run.finalState)) {
-				closeInput()
+			if run.statsRequest == "" {
+				statsDeadline = nil
 			}
 		case waitErr = <-wait:
 			wait = nil
@@ -514,6 +576,29 @@ func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string, sessionCtx *piS
 			if runErr == nil {
 				runErr = errors.New("Pi RPC shutdown timed out")
 			}
+		}
+		if runErr != nil || run.finalDone || (run.abortReplied && (!run.accepted || !run.abortIdle)) {
+			closeInput()
+		}
+		if write != nil || wait == nil || frames == nil || runErr != nil || run.finalDone ||
+			(run.abortReplied && (!run.accepted || !run.abortIdle)) {
+			continue
+		}
+		idle := run.accepted && (run.settled || run.abortIdle)
+		switch {
+		case idle && sessionCtx != nil && run.settled && !run.finalStateSent:
+			run.finalStateSent = true
+			write = sendCommand(stdin, rpcCommand{ID: finalStateID, Type: "get_state"})
+		case idle && (sessionCtx == nil || run.finalState || !run.settled) && run.statsRequest == "":
+			requestStats(finalStatsID)
+		case interrupted && !idle && !run.abortSent:
+			run.abortSent = true
+			write = sendCommand(stdin, rpcCommand{ID: abortID, Type: "abort"})
+		case !interrupted && run.stateObserved && !run.baselineDone && run.statsRequest == "":
+			requestStats(baselineStatsID)
+		case !interrupted && run.baselineDone && !run.promptStarted:
+			run.promptStarted = true
+			write = sendCommand(stdin, rpcCommand{ID: promptID, Type: "prompt", Message: &prompt})
 		}
 	}
 	if ctx.Err() != nil {
@@ -538,6 +623,9 @@ func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string, sessionCtx *piS
 	}
 	if runErr != nil && ctx.Err() == nil && run.availability == nil {
 		run.availability = piAvailability(string(stderr.data))
+	}
+	if !run.statsUnattributable && run.accepted && (run.settled || run.abortIdle) {
+		usage.reconcile(run.baseline, run.finalStats, run.observedSessionID, runErr != nil)
 	}
 	return rpcResult{
 		text: text, err: runErr, firstOutputAt: run.firstOutputAt,

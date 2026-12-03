@@ -106,6 +106,10 @@ func TestAgentPiAdapterFixtureRun(t *testing.T) {
 	if resp.Error != "" {
 		t.Fatalf("unexpected error: %q", resp.Error)
 	}
+	summary := checkPiTotal(t, resp.Accounting, "135")
+	if input := summary.TokenDimensions.Input.KnownSubtotal; input == nil || *input != "115" {
+		t.Fatalf("inclusive input = %v", input)
+	}
 	text, ok := resp.Outputs["_text"].(map[string]any)
 	if !ok || !strings.Contains(text["data"].(string), "Recovered") {
 		t.Fatalf("_text = %+v", resp.Outputs["_text"])
@@ -179,9 +183,12 @@ func TestAgentPiManifestCapabilities(t *testing.T) {
 	if !m.Supports(contract.CapabilitySession) || m.CapabilityVersions[contract.CapabilitySession] != contract.SessionVersion {
 		t.Fatalf("session capability: %+v", m)
 	}
+	if !m.Supports(contract.CapabilityUsage) {
+		t.Fatal("accounting usage capability missing")
+	}
 	for _, capability := range []string{
 		contract.CapabilityRemoteTask, contract.CapabilityTypedResult,
-		contract.CapabilityUsage, contract.CapabilityCancel,
+		contract.CapabilityCancel,
 	} {
 		if m.Supports(capability) {
 			t.Fatalf("unsupported capability advertised: %s", capability)

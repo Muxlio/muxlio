@@ -56,8 +56,37 @@ sends `get_state` before and after a settled prompt, and records configured mode
 identity in diagnostics when Pi reports it. A display `name` is evidence of
 provider-reported labeling, not proof of weights.
 
+## Accounting
+
+The adapter reports Pi usage in canonical attempt snapshots. It compares live
+session statistics before the prompt and after settlement, with an observed
+empty baseline for ephemeral sessions. Pi v1.0.0 aggregates the append-only
+session entries, including inactive branches, retries omitted from model
+context, compaction, branch summaries and tracked tool usage. It reports cache
+reads and writes separately from uncached input. Muxlio adds these three
+components to produce inclusive input. Reasoning is a subset of output and is
+available only where Pi supplies the split. Context-window occupancy is
+excluded from consumption.
+
+Assistant responses with provider response IDs, tool results with call IDs,
+and matched compaction results can contribute interim readings. The final
+delta contributes a componentwise remainder only when those observations
+can be reconciled with the same session's statistics. Usage in that remainder
+has no per-call attribution. Confirmed interim readings survive failures and
+missing stats. Coverage is partial when readings exist because Pi can omit
+usage and may supply provider-specific estimates. The readings are exact
+transformations of the reported counters and do not establish provider metering.
+
+Pinned source: [usage type](https://github.com/earendil-works/pi/blob/v1.0.0/packages/ai/src/types.ts#L402),
+[usage accumulator](https://github.com/earendil-works/pi/blob/v1.0.0/packages/coding-agent/src/core/usage-totals.ts#L20),
+and [session statistics](https://github.com/earendil-works/pi/blob/v1.0.0/packages/coding-agent/src/core/agent-session.ts#L3871).
+
+The adapter reports the request, Pi's model selection, and any concrete model
+reported in an assistant response as distinct evidence. Cost stays unknown.
+Pi's tariff totals lack the provenance needed for canonical model pricing, and
+a configured zero rate says nothing about local operating cost.
+
 ## Limitations
-- No token usage (`usage: false`).
 - No mid-run cancel over RPC.
 - Prompt or tool filtering is not an OS security boundary.
 

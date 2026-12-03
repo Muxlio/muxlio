@@ -1,0 +1,305 @@
+{
+  "cases": [
+    {
+      "name": "ephemeral",
+      "before": {
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0
+        },
+        "cost": 0,
+        "sessionId": "sanitized"
+      },
+      "after": {
+        "tokens": {
+          "input": 1015,
+          "output": 17,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 1032
+        },
+        "cost": 0,
+        "sessionId": "sanitized"
+      },
+      "events": [
+        {
+          "type": "message_end",
+          "message": {
+            "role": "assistant",
+            "provider": "ollama",
+            "model": "ornith-1.5:9b",
+            "stopReason": "stop",
+            "usage": {
+              "input": 1015,
+              "output": 17,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "reasoning": 0,
+              "totalTokens": 1032,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "content": [],
+            "responseId": "response-0"
+          }
+        }
+      ]
+    },
+    {
+      "name": "create",
+      "before": {
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0
+        },
+        "cost": 0,
+        "sessionId": "sanitized"
+      },
+      "after": {
+        "tokens": {
+          "input": 4,
+          "output": 18,
+          "cacheRead": 1011,
+          "cacheWrite": 0,
+          "total": 1033
+        },
+        "cost": 0,
+        "sessionId": "sanitized"
+      },
+      "events": [
+        {
+          "type": "message_end",
+          "message": {
+            "role": "assistant",
+            "provider": "ollama",
+            "model": "ornith-1.5:9b",
+            "stopReason": "stop",
+            "usage": {
+              "input": 4,
+              "output": 18,
+              "cacheRead": 1011,
+              "cacheWrite": 0,
+              "reasoning": 0,
+              "totalTokens": 1033,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "content": [],
+            "responseId": "response-0"
+          }
+        }
+      ]
+    },
+    {
+      "name": "tool",
+      "before": {
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0
+        },
+        "cost": 0,
+        "sessionId": "sanitized"
+      },
+      "after": {
+        "tokens": {
+          "input": 1317,
+          "output": 101,
+          "cacheRead": 1262,
+          "cacheWrite": 0,
+          "total": 2680
+        },
+        "cost": 0,
+        "sessionId": "sanitized"
+      },
+      "events": [
+        {
+          "type": "message_end",
+          "message": {
+            "role": "assistant",
+            "provider": "ollama",
+            "model": "ornith-1.5:9b",
+            "stopReason": "toolUse",
+            "usage": {
+              "input": 1266,
+              "output": 33,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "reasoning": 0,
+              "totalTokens": 1299,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "content": [],
+            "responseId": "response-0"
+          }
+        },
+        {
+          "type": "message_end",
+          "message": {
+            "role": "toolResult",
+            "usage": {
+              "input": 13,
+              "output": 32,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 45,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "content": [],
+            "toolCallId": "tool-1",
+            "timestamp": 2
+          }
+        },
+        {
+          "type": "message_end",
+          "message": {
+            "role": "assistant",
+            "provider": "ollama",
+            "model": "ornith-1.5:9b",
+            "stopReason": "stop",
+            "usage": {
+              "input": 38,
+              "output": 36,
+              "cacheRead": 1262,
+              "cacheWrite": 0,
+              "reasoning": 0,
+              "totalTokens": 1336,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "content": [],
+            "responseId": "response-2"
+          }
+        }
+      ]
+    },
+    {
+      "name": "automatic",
+      "before": {
+        "tokens": {
+          "input": 564,
+          "output": 368,
+          "cacheRead": 3117,
+          "cacheWrite": 0,
+          "total": 4049
+        },
+        "cost": 0,
+        "sessionId": "sanitized"
+      },
+      "after": {
+        "tokens": {
+          "input": 1441,
+          "output": 938,
+          "cacheRead": 4325,
+          "cacheWrite": 0,
+          "total": 6704
+        },
+        "cost": 0,
+        "sessionId": "sanitized"
+      },
+      "events": [
+        {
+          "type": "message_end",
+          "message": {
+            "role": "assistant",
+            "provider": "ollama",
+            "model": "ornith-1.5:9b",
+            "stopReason": "stop",
+            "usage": {
+              "input": 261,
+              "output": 18,
+              "cacheRead": 998,
+              "cacheWrite": 0,
+              "reasoning": 0,
+              "totalTokens": 1277,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "content": [],
+            "responseId": "response-0"
+          }
+        },
+        {
+          "type": "compaction_start",
+          "reason": "threshold"
+        },
+        {
+          "type": "compaction_end",
+          "reason": "threshold",
+          "result": {
+            "usage": {
+              "input": 616,
+              "output": 552,
+              "cacheRead": 210,
+              "cacheWrite": 0,
+              "reasoning": 0,
+              "totalTokens": 1378,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "firstKeptEntryId": "sanitized"
+          }
+        }
+      ]
+    }
+  ],
+  "historicalCacheWrite": {
+    "input": 1,
+    "output": 2526,
+    "cacheRead": 33637,
+    "cacheWrite": 7594,
+    "totalTokens": 43758,
+    "cost": {
+      "input": 5e-06,
+      "output": 0.06315,
+      "cacheRead": 0.0168185,
+      "cacheWrite": 0.047462500000000005,
+      "total": 0.127436
+    }
+  }
+}

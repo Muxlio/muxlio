@@ -19,6 +19,7 @@ const promptReply = `{"type":"response","id":"muxlio-prompt","command":"prompt",
 const start = `{"type":"agent_start"}`
 const settled = `{"type":"agent_settled"}`
 const complete = `{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"OK"}]}],"willRetry":false}`
+const accountedMessage = `{"type":"message_end","message":{"role":"assistant","provider":"fixture","responseId":"one","stopReason":"stop","content":[],"usage":{"input":3,"output":2,"cacheRead":1,"cacheWrite":0,"totalTokens":6}}}`
 
 func TestRPCSubprocessProtocol(t *testing.T) {
 	cases := []struct {
@@ -48,7 +49,7 @@ func TestRPCSubprocessProtocol(t *testing.T) {
 			ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 			defer stop()
 			cmd := fixtureCommand(t, tc.mode)
-			result := runPiRPC(ctx, cmd, "synthetic prompt", nil)
+			result := runPiRPC(ctx, cmd, "synthetic prompt", nil, nil)
 			if result.err != nil {
 				if tc.wantError == "" || !strings.Contains(result.err.Error(), tc.wantError) {
 					t.Fatalf("unexpected RPC failure: %v\n%s", result.err, result.diagnostics)
@@ -100,7 +101,8 @@ func TestRPCSubprocessInterruption(t *testing.T) {
 				prompt = strings.Repeat("x", 2<<20)
 			}
 			started := time.Now()
-			result := runPiRPC(ctx, cmd, prompt, nil)
+			usage := newPiAccounting("1.0.0", piParams{})
+			result := runPiRPC(ctx, cmd, prompt, nil, usage)
 			if result.err == nil || time.Since(started) > 3*time.Second || cmd.ProcessState == nil {
 				t.Fatalf("interrupted child was not promptly reaped: %+v", result)
 			}
@@ -117,6 +119,35 @@ func TestRPCSubprocessInterruption(t *testing.T) {
 					t.Fatalf("abort was not observed and correlated: %s %v (%s)", raw, err, result.diagnostics)
 				}
 			}
+			if mode == "unresponsive-abort" {
+				checkPiTotal(t, usage.finish(), "6")
+			}
+		})
+	}
+}
+
+func TestRPCAccountingFallback(t *testing.T) {
+	for _, tc := range []struct {
+		mode, total string
+		failed      bool
+	}{
+		{mode: "late-acceptance", total: "135"},
+		{mode: "missing-baseline"},
+		{mode: "missing-final", total: "6"},
+		{mode: "changed-session", total: "6"},
+		{mode: "intermediate-retry", total: "12"},
+		{mode: "failed-zero", failed: true},
+		{mode: "failed-partial", total: "6", failed: true},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			usage := newPiAccounting("1.0.0", piParams{})
+			result := runPiRPC(ctx, fixtureCommand(t, tc.mode), "synthetic prompt", nil, usage)
+			if (result.err != nil) != tc.failed {
+				t.Fatalf("unexpected RPC result: %+v", result)
+			}
+			checkPiTotal(t, usage.finish(), tc.total)
 		})
 	}
 }
@@ -163,7 +194,16 @@ func TestPiFixtureProcess(t *testing.T) {
 	if state.ID != stateID || state.Type != "get_state" {
 		os.Exit(4)
 	}
-	write(`{"type":"response","id":"muxlio-state","command":"get_state","success":true,"data":{"model":{"provider":"fixture","id":"fixture-model","name":"Fixture Label"}}}`)
+	write(`{"type":"response","id":"muxlio-state","command":"get_state","success":true,"data":{"model":{"provider":"fixture","id":"fixture-model","name":"Fixture Label"},"sessionId":"fixture-session"}}`)
+	baseline := read()
+	if baseline.ID != baselineStatsID || baseline.Type != "get_session_stats" {
+		os.Exit(4)
+	}
+	if mode == "missing-baseline" {
+		write(`{"type":"response","id":"muxlio-baseline-stats","command":"get_session_stats","data":[]}`)
+	} else {
+		write(`{"type":"response","id":"muxlio-baseline-stats","command":"get_session_stats","success":true,"data":{"sessionId":"fixture-session","tokens":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}}`)
+	}
 	prompt := read()
 	if prompt.ID != promptID || prompt.Type != "prompt" || prompt.Message == nil {
 		os.Exit(4)
@@ -182,10 +222,21 @@ func TestPiFixtureProcess(t *testing.T) {
 		fmt.Fprintln(os.Stderr, strings.Repeat("x", 12000)+"PRIVATE_STDERR_SECRET")
 	case "intermediate-retry":
 		write(promptReply, start,
+			strings.Replace(accountedMessage, `"stop"`, `"error"`, 1),
 			`{"type":"agent_end","messages":[],"willRetry":true}`,
-			start, complete, settled)
+			start, strings.Replace(accountedMessage, `"one"`, `"two"`, 1), complete, settled)
 	case "late-acceptance":
 		write(start, complete, settled, promptReply)
+	case "missing-baseline":
+		write(promptReply, start, complete, settled)
+	case "changed-session", "missing-final":
+		write(promptReply, start, accountedMessage, accountedMessage, complete, settled)
+	case "failed-partial", "failed-zero":
+		write(promptReply, start)
+		if mode == "failed-partial" {
+			write(accountedMessage)
+		}
+		write(strings.Replace(complete, `"stop"`, `"error"`, 1), settled)
 	case "rejected":
 		write(`{"type":"response","id":"muxlio-prompt","command":"prompt","success":false,"error":"PRIVATE_REJECTION"}`)
 	case "handled":
@@ -224,6 +275,9 @@ func TestPiFixtureProcess(t *testing.T) {
 		os.Exit(6)
 	case "cancel", "timeout", "unresponsive-abort":
 		write(promptReply, start)
+		if mode == "unresponsive-abort" {
+			write(accountedMessage)
+		}
 		_ = os.WriteFile("ready", nil, 0o600)
 		if mode == "unresponsive-abort" {
 			time.Sleep(time.Minute)
@@ -237,12 +291,61 @@ func TestPiFixtureProcess(t *testing.T) {
 		write(`{"type":"response","id":"muxlio-abort","command":"abort","success":true}`)
 	case "hung-after-settlement":
 		write(promptReply, start, complete, settled)
+		for {
+			var command rpcCommand
+			line, err := input.ReadBytes('\n')
+			if err != nil {
+				break
+			}
+			if json.Unmarshal(line, &command) != nil {
+				continue
+			}
+			if command.Type == "get_session_stats" {
+				write(fmt.Sprintf(`{"type":"response","id":%q,"command":"get_session_stats","success":true,"data":{"tokens":{"input":1,"output":1,"total":2}}}`, command.ID))
+				time.Sleep(time.Minute)
+				os.Exit(9)
+			}
+		}
 		time.Sleep(time.Minute)
 		os.Exit(9)
 	default:
 		os.Exit(10)
 	}
-	_, _ = io.Copy(io.Discard, input)
+	for {
+		var command rpcCommand
+		line, err := input.ReadBytes('\n')
+		if err != nil {
+			break
+		}
+		if json.Unmarshal(line, &command) != nil {
+			continue
+		}
+		switch command.Type {
+		case "get_session_stats":
+			switch mode {
+			case "missing-final":
+				continue
+			case "intermediate-retry":
+				write(`{"type":"response","id":"muxlio-final-stats","command":"get_session_stats","success":true,"data":{"sessionId":"fixture-session","tokens":{"input":6,"output":4,"cacheRead":2,"cacheWrite":0,"total":12}}}`)
+			case "changed-session":
+				write(`{"type":"response","id":"muxlio-final-stats","command":"get_session_stats","success":true,"data":{"sessionId":"fork","tokens":{"input":100,"output":20,"cacheRead":10,"cacheWrite":5,"total":135}}}`)
+			case "failed-partial":
+				write(`{"type":"response","id":"muxlio-final-stats","command":"get_session_stats","success":false}`)
+			case "failed-zero":
+				write(`{"type":"response","id":"muxlio-final-stats","command":"get_session_stats","success":true,"data":{"sessionId":"fixture-session","tokens":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}}`)
+			default:
+				write(fmt.Sprintf(`{"type":"response","id":%q,"command":"get_session_stats","success":true,"data":{"sessionId":"fixture-session","tokens":{"input":100,"output":20,"cacheRead":10,"cacheWrite":5,"total":135},"cost":0.12}}`, command.ID))
+			}
+		case "get_state":
+			if command.ID == finalStateID {
+				write(`{"type":"response","id":"muxlio-final-state","command":"get_state","success":true,"data":{"model":{"provider":"fixture","id":"fixture-model"}}}`)
+			}
+		case "abort":
+			if command.ID == abortID {
+				write(`{"type":"response","id":"muxlio-abort","command":"abort","success":true}`)
+			}
+		}
+	}
 	os.Exit(0)
 }
 
