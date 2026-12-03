@@ -189,6 +189,40 @@ func TestCodexSessionFailureModesAndIsolation(t *testing.T) {
 		}
 	})
 
+	t.Run("spurious_rollout_filename_does_not_satisfy_resume", func(t *testing.T) {
+		scratch := t.TempDir()
+		fakeDir := t.TempDir()
+		called := filepath.Join(fakeDir, "called")
+		writeFakeSessionCodex(t, fakeDir, "0.170.0", "touch "+called+"\nexit 0\n")
+		rollout := filepath.Join(codexHome, "sessions", "rollout-data.jsonl")
+		if err := os.WriteFile(rollout, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		handle := &contract.SessionHandle{
+			ID:               "a",
+			Executor:         "agent/codex",
+			RunnerVersion:    "0.170.0",
+			OwnerWorker:      "w1",
+			OwnerEnvironment: "env1",
+			ExpiresAt:        time.Now().UTC().Add(time.Hour),
+			Recoverable:      true,
+		}
+		resp := runCodexSessionRequest(t, bin, fakeDir, codexHome, adapter.Request{
+			Authorization: fixtureAuthorization(),
+			Executor:      "agent/codex",
+			Workspace:     workspace,
+			WorkDir:       scratch,
+			Task:          "resume spurious",
+			Session:       &contract.SessionRequest{Mode: "resume", Handle: handle},
+		})
+		if !strings.Contains(resp.Error, "session state missing") {
+			t.Fatalf("expected missing session state error, got: %s", resp.Error)
+		}
+		if _, statErr := os.Stat(called); !os.IsNotExist(statErr) {
+			t.Fatal("codex was invoked despite spurious rollout filename match")
+		}
+	})
+
 	t.Run("missing_session_storage_on_resume_fails_before_dispatch", func(t *testing.T) {
 		scratch := t.TempDir()
 		fakeDir := t.TempDir()
@@ -413,6 +447,30 @@ fi
 		}
 		wg.Wait()
 	})
+}
+
+func TestCodexSessionRolloutFilenameMatching(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "rollout-data.jsonl"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if codexSessionFileExists(dir, "a") {
+		t.Fatal(`thread id "a" must not match rollout-data.jsonl`)
+	}
+	if !codexSessionFileExists(dir, "data") {
+		t.Fatal(`expected thread id "data" to match rollout-data.jsonl`)
+	}
+	nested := filepath.Join(dir, "2026", "12")
+	if err := os.MkdirAll(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tid := "thread-codex-1111"
+	if err := os.WriteFile(filepath.Join(nested, "rollout-2026-"+tid+".jsonl"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !codexSessionFileExists(dir, tid) {
+		t.Fatal("expected nested dated rollout file to match thread id")
+	}
 }
 
 func TestLiveCodexPersistentSession(t *testing.T) {

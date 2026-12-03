@@ -103,6 +103,23 @@ func ensureWritableDir(dir string) error {
 	return nil
 }
 
+func codexRolloutFileMatchesThread(base, threadID string) bool {
+	if threadID == "" {
+		return false
+	}
+	if base == threadID || base == threadID+".jsonl" {
+		return true
+	}
+	if !strings.HasSuffix(base, ".jsonl") {
+		return false
+	}
+	stem := strings.TrimSuffix(base, ".jsonl")
+	if stem == threadID {
+		return true
+	}
+	return strings.HasSuffix(stem, "-"+threadID)
+}
+
 func codexSessionFileExists(sessionsDir, threadID string) bool {
 	if threadID == "" {
 		return false
@@ -112,8 +129,7 @@ func codexSessionFileExists(sessionsDir, threadID string) bool {
 		if err != nil || d == nil || d.IsDir() {
 			return nil
 		}
-		base := d.Name()
-		if base == threadID || base == threadID+".jsonl" || strings.Contains(base, threadID) {
+		if codexRolloutFileMatchesThread(d.Name(), threadID) {
 			found = true
 			return fs.SkipAll
 		}
