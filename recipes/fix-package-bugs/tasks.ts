@@ -3,14 +3,12 @@ import { commitScript, verifyScript } from './commands.js';
 
 // Serialize each shared workspace operation; run only one writer workflow per checkout.
 const workspace = { workspaceMode: 'shared-write' as const, concurrencyKeys: ['package-bugfix-workspace'] };
-const investigator = {
+const agent = {
   ...workspace,
-  executor: 'agent/any',
   timeoutSeconds: 1200,
   queueTimeoutSeconds: 1800,
   retry: { maxAttempts: 3, backoffSeconds: 5, maxBackoffSeconds: 30, effect: 'retryable' },
 };
-const reviewer = investigator;
 const rules = `Follow AGENTS.md. Keep changes scoped to the supplied package and
 related code needed for a demonstrated bug. Do not weaken checks, delegate,
 edit SKILL.md, commit, or push. On retries, inspect the current diff and continue
@@ -26,7 +24,9 @@ export const requireCleanWorkspace = task({
 });
 
 export const findAndFix = task({
-  ...investigator,
+  ...agent,
+  executor: 'agent/any',
+  sessionAffinity: 'investigator',
   task: `Inspect the supplied package, its callers, and tests for concrete bugs.
 Reproduce each finding or identify the exact failing code path. Fix confirmed
 bugs and add focused regression tests where practical. If nothing is wrong,
@@ -36,7 +36,9 @@ with the bugs found, evidence, changes, commands and exit codes. ${rules}`,
 });
 
 export const review = task({
-  ...reviewer,
+  ...agent,
+  executor: 'agent/any',
+  sessionAffinity: 'reviewer',
   task: `Independently review the findings and current diff. Check correctness,
 regressions, test coverage, and architecture boundaries. Fix issues directly in
 the workspace and run relevant checks. Write review.md with what you inspected,
@@ -62,7 +64,9 @@ export const verify = task({
 });
 
 export const fix = task({
-  ...investigator,
+  ...agent,
+  executor: 'agent/pi',
+  sessionAffinity: 'repair',
   task: `Read the verification failures and check report. Fix their root causes
 without weakening checks. Keep changes scoped to this package. Write fix.md
 with what failed, what changed, and the exact checks run. ${rules}`,

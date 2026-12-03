@@ -20,10 +20,14 @@ function run(t, passed, packageCount = 2) {
     })) },
     fake: {
       byExecutor: {
-        'agent/test': { outputs: { findings: 'findings artifact', notes: 'fix artifact', report: 'review artifact' } },
+        'agent/pi': { outputs: { notes: 'fix artifact' } },
         command: { outputs: commandOutputs },
       },
-      byNode: { verify: { outputs: { ...commandOutputs, passed, exitCode: passed ? 0 : 1, report: 'check artifact' } } },
+      byNode: {
+        'find-and-fix': { outputs: { findings: 'findings artifact' } },
+        review: { outputs: { report: 'review artifact' } },
+        verify: { outputs: { ...commandOutputs, passed, exitCode: passed ? 0 : 1, report: 'check artifact' } },
+      },
     },
   };
   for (const [name, value] of Object.entries(files)) writeFileSync(join(root, name + '.json'), JSON.stringify(value));

@@ -2,21 +2,25 @@
 
 Context: [What Muxlio is](../../muxlio-docs/index.md#what-is-muxlio), [Setup defaults](../../muxlio-docs/service.md#setup-defaults).
 
-This recipe walks through packages in a checkout, one at a time. It uses the
-same agent handoff as [implement-features](../implement-features/workflow.ts):
+This recipe walks through packages in a checkout, one at a time. Investigation
+and review use `agent/any`, which lets Muxlio choose an eligible agent. Pi handles
+verification repairs in a separate conversation for each package and resumes that
+conversation on subsequent repairs when available.
 
-1. **Find and fix:** Kiro (with Cursor fallback) inspects a package, fixes confirmed bugs,
+1. **Find and fix.** The investigator inspects a package, fixes confirmed bugs,
    and writes a findings report. A package with no bugs stays unchanged.
-2. **Review:** Antigravity (with Codex fallback) checks the findings and diff, fixes any
+2. **Review.** The reviewer checks the findings and diff, fixes any
    issues it finds, and writes a review report.
-3. **Verify and repair:** command checks run for the package and repository. If
-   they fail, Kiro (with Cursor fallback) repairs the failure and the checks run again.
+3. **Verify and repair.** Command checks run for the package and repository. If
+   they fail, Pi gets up to 20 minutes per execution attempt to repair the
+   failure, and the checks run again.
    After 10 failed attempts, the run pauses for inspection.
-4. **Commit:** the recipe makes a local commit when there are changes. It never
+4. **Commit.** The recipe makes a local commit when there are changes. It never
    pushes. Then it moves to the next package.
 
-Start Muxlio with a worker authorized to write to the checkout. From the root
-of that checkout, with dependencies installed:
+Start Muxlio with a worker authorized to write to the checkout and with
+[`agent/pi` enabled](../../muxlio-docs/adapters.md#native-cli-adapters-recommended-when-a-provider-cli-is-installed). From the root of that
+checkout, with dependencies installed:
 
 ```sh
 node recipes/fix-package-bugs/discover.mjs --out recipes/fix-package-bugs/input.json
