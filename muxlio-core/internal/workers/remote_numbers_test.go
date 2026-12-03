@@ -16,7 +16,7 @@ type assignmentNumberEcho struct{ values chan string }
 func (e assignmentNumberEcho) Execute(req ExecuteRequest) (ExecuteResult, error) {
 	raw, _ := json.Marshal(req.Inputs["value"])
 	e.values <- string(raw)
-	return ExecuteResult{Outputs: map[string]any{"value": req.Inputs["value"]}}, nil
+	return ExecuteResult{Outputs: map[string]any{"value": req.Inputs["value"]}, Logs: "executor result log"}, nil
 }
 func TestRemoteAssignmentExactNumbers(t *testing.T) {
 	for _, number := range []string{`9007199254740993`, `1e400`, `7`, `0`, `7.0`, `70e-1`, `"0"`, `{"values":[9007199254740993,1e400,7,0,"0"]}`} {
@@ -57,12 +57,18 @@ func TestRemoteAssignmentExactNumbers(t *testing.T) {
 			}()
 			select {
 			case c := <-completed:
-				var completion struct{ Outputs map[string]json.RawMessage }
+				var completion struct {
+					Outputs map[string]json.RawMessage
+					Logs    string
+				}
 				if err := json.Unmarshal(c, &completion); err != nil {
 					t.Fatal(err)
 				}
 				if string(completion.Outputs["value"]) != number {
 					t.Errorf("completion=%s", c)
+				}
+				if completion.Logs != "executor result log" {
+					t.Errorf("completion logs = %q", completion.Logs)
 				}
 				select {
 				case v := <-values:

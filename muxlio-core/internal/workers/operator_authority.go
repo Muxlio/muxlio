@@ -267,12 +267,17 @@ func ConstrainExecuteRequestByAuthority(req ExecuteRequest, ceiling *state.Execu
 	// Keep params.executionPolicy synchronized with constrained req.Policy so
 	// downstream GuardRequest / executionSecurityConfig never observes a mismatch!
 	if req.Policy != nil && len(req.Params) > 0 {
-		var rawMap map[string]any
+		var rawMap map[string]json.RawMessage
 		if json.Unmarshal(req.Params, &rawMap) == nil && rawMap != nil {
 			if _, hasExecPol := rawMap["executionPolicy"]; hasExecPol {
-				rawMap["executionPolicy"] = req.Policy
-				if updated, mErr := json.Marshal(rawMap); mErr == nil {
-					req.Params = updated
+				policy, err := json.Marshal(req.Policy)
+				if err != nil {
+					return ExecuteRequest{}, err
+				}
+				rawMap["executionPolicy"] = policy
+				req.Params, err = json.Marshal(rawMap)
+				if err != nil {
+					return ExecuteRequest{}, err
 				}
 			}
 		}

@@ -188,14 +188,20 @@ type Client struct {
 	Token      string
 	HTTP       *http.Client
 	Assignment *AssignmentAuth
+	// CurrentToken supplies a rotating coordinator credential when configured.
+	CurrentToken func() string
 	// GrantedUploadContext allows an issued upload to finish until its grant expires.
 	// Planning and downloads still use the assignment context.
 	GrantedUploadContext context.Context
 }
 
 func (c Client) applyCoordinatorHeaders(req *http.Request) {
-	if c.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Token)
+	token := c.Token
+	if c.CurrentToken != nil {
+		token = c.CurrentToken()
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	if c.Assignment != nil {
 		if c.Assignment.AssignmentID != "" {

@@ -668,7 +668,7 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 			Inner: inner,
 			Client: artifacts.Client{
 				BaseURL:              base.String(),
-				Token:                currentToken(),
+				CurrentToken:         currentToken,
 				HTTP:                 client,
 				GrantedUploadContext: ctx,
 				Assignment: &artifacts.AssignmentAuth{
@@ -975,7 +975,6 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 				}
 			}
 
-			completion.Logs = "" // Logs use the independent worker log stream.
 			receiptFile := writePendingRemoteCompletion(cfg.WorkBase, completion)
 			children.Add(1)
 			go func() {
