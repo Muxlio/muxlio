@@ -384,6 +384,52 @@ fi
 			t.Fatalf("non-contiguous cumulative baseline must remain unknown, got entries: %+v", cSkip.Accounting.Entries)
 		}
 	})
+
+	t.Run("cumulative_resume_omitted_turnNumber_skips_delta", func(t *testing.T) {
+		fakeDir := t.TempDir()
+		fakeCLI := writeFakeSessionClaude(t, fakeDir, "2.1.311", fmt.Sprintf(`
+RESUME_ID=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--resume" ]; then RESUME_ID="$arg"; fi
+  PREV="$arg"
+done
+PROJ_DIR="$CLAUDE_CONFIG_DIR/projects/%s"
+mkdir -p "$PROJ_DIR"
+if [ -z "$RESUME_ID" ]; then
+  SID="omit-turn-sess"
+  echo '{}' > "$PROJ_DIR/$SID.jsonl"
+  echo '{"type":"result","session_id":"'"$SID"'","result":"t1","cumulative":true,"modelUsage":{"claude-sonnet-4-6":{"inputTokens":20,"outputTokens":10,"cacheReadInputTokens":0,"cacheCreationInputTokens":80}},"total_cost_usd":0.0010}'
+else
+  echo '{"type":"result","session_id":"'"$RESUME_ID"'","result":"t4","cumulative":true,"modelUsage":{"claude-sonnet-4-6":{"inputTokens":35,"outputTokens":18,"cacheReadInputTokens":80,"cacheCreationInputTokens":90}},"total_cost_usd":0.0016}'
+fi
+`, projectSlug))
+		c1 := runClaudeSessionRequest(t, bin, fakeCLI, claudeDir, adapter.Request{
+			Authorization: fixtureAuthorization(),
+			Executor:      "agent/claude",
+			Workspace:     workspace,
+			WorkDir:       t.TempDir(),
+			Task:          "turn 1",
+			Session:       &contract.SessionRequest{Mode: "create", TurnNumber: 1},
+		})
+		if c1.Error != "" || c1.Session == nil {
+			t.Fatalf("turn 1 failed: %+v", c1)
+		}
+		h := *c1.Session
+		h.OwnerWorker = "w1"
+		h.OwnerEnvironment = "env1"
+		cOmit := runClaudeSessionRequest(t, bin, fakeCLI, claudeDir, adapter.Request{
+			Authorization: fixtureAuthorization(),
+			Executor:      "agent/claude",
+			Workspace:     workspace,
+			WorkDir:       t.TempDir(),
+			Task:          "turn 4 with omitted turn number",
+			Session:       &contract.SessionRequest{Mode: "resume", Handle: &h},
+		})
+		if len(cOmit.Accounting.Entries) != 0 {
+			t.Fatalf("omitted turnNumber must not derive cumulative delta, got entries: %+v", cOmit.Accounting.Entries)
+		}
+	})
 }
 
 func TestLiveClaudePersistentSession(t *testing.T) {

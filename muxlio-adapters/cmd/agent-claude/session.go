@@ -283,7 +283,10 @@ func resolveClaudeTurnAccounting(ctx *claudeSessionContext, req *adapter.Request
 		return entry, rawState, nil
 	}
 	// Cumulative session report on resume: convert ONLY with a verified baseline from the immediately preceding turn.
-	if ctx == nil || ctx.priorMeta == nil || ctx.priorMeta.Cumulative == nil || (req.Session.TurnNumber > 1 && ctx.priorMeta.CompletedTurns != req.Session.TurnNumber-1) {
+	if ctx == nil || ctx.priorMeta == nil || ctx.priorMeta.Cumulative == nil {
+		return contract.AccountingEntry{ID: entry.ID, Model: entry.Model}, rawState, nil
+	}
+	if req.Session.TurnNumber != ctx.priorMeta.CompletedTurns+1 {
 		return contract.AccountingEntry{ID: entry.ID, Model: entry.Model}, rawState, nil
 	}
 	prev := ctx.priorMeta.Cumulative
