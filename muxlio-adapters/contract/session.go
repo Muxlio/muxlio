@@ -3,6 +3,7 @@ package contract
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -54,8 +55,10 @@ func (r *Request) CheckSession() error {
 		if err := json.Unmarshal(r.Params, &params); err != nil {
 			return fmt.Errorf("invalid execute params: %w", err)
 		}
-		if _, exists := params["sessionId"]; exists {
-			return fmt.Errorf("params.sessionId is unsupported; use a structured session request")
+		for field := range params {
+			if strings.EqualFold(field, "sessionId") {
+				return fmt.Errorf("params.sessionId is unsupported; use a structured session request")
+			}
 		}
 	}
 	if r.Session == nil {

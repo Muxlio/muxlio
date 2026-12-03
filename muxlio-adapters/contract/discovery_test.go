@@ -13,6 +13,9 @@ func TestSupportedOperationsRequireCompleteVersionedContract(t *testing.T) {
 	}{
 		{"legacy baseline", nil, []string{"execute"}},
 		{"persistent session", &AdapterManifest{Capabilities: map[string]bool{CapabilitySession: true}}, []string{"execute", "session.create", "session.resume"}},
+		{"legacy session descriptor", &AdapterManifest{Capabilities: map[string]bool{CapabilitySession: true}, CapabilityVersions: map[string]string{CapabilitySession: "1"}}, []string{"execute"}},
+		{"structured session descriptor", &AdapterManifest{Capabilities: map[string]bool{CapabilitySession: true}, CapabilityVersions: map[string]string{CapabilitySession: "2"}}, []string{"execute", "session.create", "session.resume"}},
+		{"unknown session revision", &AdapterManifest{Capabilities: map[string]bool{CapabilitySession: true}, CapabilityVersions: map[string]string{CapabilitySession: "99"}}, []string{"execute"}},
 		{"incomplete remote", &AdapterManifest{Capabilities: map[string]bool{CapabilityRemoteTask: true}}, []string{"execute"}},
 		{"remote", &AdapterManifest{Capabilities: map[string]bool{CapabilityRemoteTask: true, CapabilityReconcile: true}}, []string{"execute", "remote.submit", "remote.poll", "reconcile"}},
 		{"unknown revision", &AdapterManifest{Capabilities: map[string]bool{CapabilityRemoteTask: true, CapabilityReconcile: true}, CapabilityVersions: map[string]string{CapabilityRemoteTask: "99"}}, []string{"execute", "reconcile"}},

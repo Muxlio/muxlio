@@ -173,7 +173,7 @@ func (s *ScriptExecutor) executeSession(req ExecuteRequest) (ExecuteResult, erro
 	if optionalSessionUnavailable(req, manifest) {
 		req.Session = nil
 		result, err := s.executeSession(req)
-		result.SessionUnavailable = true
+		result.SessionUnavailable = result.WorkerStartedAt != nil
 		return result, err
 	}
 	req, err = ApplyAuthorizedWorkspace(req, s.WorkerID, s.Workspaces, s.Workspace)

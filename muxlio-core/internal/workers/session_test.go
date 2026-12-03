@@ -510,4 +510,13 @@ func TestOptionalSessionExecutesStatelessAdapter(t *testing.T) {
 	if err == nil || result.SessionUnavailable || result.WorkerStartedAt != nil {
 		t.Fatalf("explicit session requirement must prevent stateless execution: %+v, %v", result, err)
 	}
+
+	req.RequiredCapabilities = nil
+	if err := os.Remove(s.scriptPath("test")); err != nil {
+		t.Fatal(err)
+	}
+	result, err = s.Execute(req)
+	if err == nil || result.SessionUnavailable || result.WorkerStartedAt != nil {
+		t.Fatalf("missing adapter must fail before claiming stateless execution: %+v, %v", result, err)
+	}
 }

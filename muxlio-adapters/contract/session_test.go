@@ -72,3 +72,31 @@ func TestBareSessionIDIsUnsupported(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacySessionIDCaseVariantsAreRejected(t *testing.T) {
+	manifest := &AdapterManifest{Capabilities: map[string]bool{
+		CapabilitySession: true, CapabilityRemoteTask: true, CapabilityReconcile: true,
+	}}
+	for _, field := range []string{"SessionID", "SESSIONID"} {
+		t.Run(field, func(t *testing.T) {
+			raw := []byte(`{"` + field + `":"bare-id"}`)
+			var req Request
+			if err := DecodeJSON(raw, &req); err == nil {
+				t.Error("request accepted a bare session ID")
+			}
+			if _, err := ParseResult(raw); err == nil {
+				t.Error("result accepted a bare session ID")
+			}
+			requests := []Request{
+				{Params: raw},
+				{Params: raw, Session: &SessionRequest{Mode: "create"}},
+				{Params: raw, Action: "poll", RemoteTask: &RemoteTaskReference{ID: "remote"}},
+			}
+			for _, request := range requests {
+				if err := request.Check(manifest); err == nil || !strings.Contains(err.Error(), "params.sessionId is unsupported") {
+					t.Errorf("request accepted legacy params or returned the wrong error: %v", err)
+				}
+			}
+		})
+	}
+}

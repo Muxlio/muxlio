@@ -111,12 +111,18 @@ type AdapterManifest struct {
 
 // Supports reports whether the manifest declares support for the named
 // capability. A nil receiver (missing descriptor) reports false for all
-// capabilities.
+// capabilities. Session support requires the structured protocol.
 func (m *AdapterManifest) Supports(capability string) bool {
-	if m == nil {
+	if m == nil || !m.Capabilities[capability] {
 		return false
 	}
-	return m.Capabilities[capability]
+	if capability == CapabilitySession {
+		// Current descriptors use a boolean. Older structured-session
+		// descriptors explicitly declared revision 2.
+		version := m.CapabilityVersions[capability]
+		return version == "" || version == "2"
+	}
+	return true
 }
 
 // UnsupportedCapabilityError is returned when a request requires a capability
@@ -164,7 +170,9 @@ func ParseManifest(raw []byte) (*AdapterManifest, error) {
 }
 
 // Check verifies compatibility before an invocation starts. Version requirements
-// are exact for versioned capabilities. Session support is declared as a boolean.
+// are exact for versioned capabilities. Session requirements are boolean, but
+// an adapter that explicitly declares a session revision must implement the
+// structured protocol.
 func (m *AdapterManifest) Check(executor, executorVersion, contractVersion string, required map[string]string) error {
 	if m == nil {
 		m = &AdapterManifest{}

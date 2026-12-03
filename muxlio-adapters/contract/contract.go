@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -82,8 +83,10 @@ func ParseResult(raw []byte) (Result, error) {
 	var result Result
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) == nil {
-		if _, ok := fields["sessionId"]; ok {
-			return result, fmt.Errorf("executor result sessionId is unsupported; emit a structured session handle")
+		for field := range fields {
+			if strings.EqualFold(field, "sessionId") {
+				return result, fmt.Errorf("executor result sessionId is unsupported; emit a structured session handle")
+			}
 		}
 		for _, legacy := range []string{"usage", "measurements"} {
 			if _, ok := fields[legacy]; ok {
