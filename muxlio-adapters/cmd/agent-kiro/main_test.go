@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/muxlio/muxlio-adapters/adapter"
 	"github.com/muxlio/muxlio-adapters/contract"
 )
 
@@ -520,5 +521,46 @@ func TestKiroAdapterTreatsRunErrorAsTerminalEvent(t *testing.T) {
 	}
 	if strings.Contains(resp.Error, "stream ended without a completion event") {
 		t.Fatalf("runError must be a completion event: %q", resp.Error)
+	}
+}
+
+func TestKiroFailureRetainsLaterAvailabilityAndUsage(t *testing.T) {
+	bin := buildAgentKiro(t)
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "kiro-cli")
+	script := versionedFixture(`#!/bin/sh
+/bin/cat <<'JSONL'
+{"type":"runError","data":{"message":"provider request failed"}}
+{"type":"runFinished","data":{"status":"error","error":"not logged in","usage":{"input_tokens":7}}}
+JSONL
+`)
+	if err := os.WriteFile(cli, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	req, err := json.Marshal(map[string]any{
+		"authorization": fixtureAuthorization(), "contractVersion": "1",
+		"workspace": dir, "workDir": dir, "executor": "agent/kiro",
+		"task": "report failure", "hostExecutionAllowed": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin)
+	cmd.Env = []string{"PATH=" + dir, "HOME=" + dir, "KIRO_CLI=" + cli}
+	cmd.Stdin = strings.NewReader(string(req))
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp adapter.Response
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("invalid adapter response: %v\n%s", err, raw)
+	}
+	if resp.Error == "" || resp.Availability == nil || resp.Availability.Reason != contract.AvailabilityAuthenticationFailed ||
+		resp.Accounting == nil || len(resp.Accounting.Entries) != 1 || resp.Accounting.Entries[0].Tokens == nil ||
+		resp.Accounting.Entries[0].Tokens.Input.Collected == nil || resp.Accounting.Entries[0].Tokens.Input.Collected.Value != "7" {
+		t.Fatalf("missing terminal failure details or usage: %s", raw)
 	}
 }

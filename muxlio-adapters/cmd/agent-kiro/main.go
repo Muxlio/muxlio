@@ -147,6 +147,7 @@ func main() {
 
 	scanner := bufio.NewScanner(stdoutPipe)
 	scanner.Buffer(make([]byte, 1024*1024), 1024*1024) // 1 MB line buffer
+stream:
 	for scanner.Scan() {
 		line := scanner.Text()
 		_, _ = stdoutTail.Write([]byte(line + "\n"))
@@ -172,10 +173,8 @@ func main() {
 			if err := adapter.ObserveNativeSessionID(req, &nativeID, payload.SessionID); err != nil {
 				_ = cmd.Process.Kill()
 				runErr = appendFailure(runErr, err.Error())
+				break stream
 			}
-		}
-		if runErr != "" {
-			break
 		}
 		estimate.observe(evType, ev["data"])
 		// ACP reports turn metadata on sessionUpdate before runFinished. The

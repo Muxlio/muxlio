@@ -31,35 +31,13 @@ type managedSessionContext struct {
 	committedAttemptID string
 }
 
-func computePlanInputDigests(inputs map[string]any) map[string]string {
-	if len(inputs) == 0 {
-		return nil
+func mergeSessionInputDigests(binding *state.SessionBinding, digests map[string]string) {
+	if binding.PriorInputDigests == nil && len(digests) > 0 {
+		binding.PriorInputDigests = make(map[string]string, len(digests))
 	}
-	keys := make([]string, 0, len(inputs))
-	for k := range inputs {
-		if k == "workspace" {
-			continue
-		}
-		keys = append(keys, k)
+	for name, digest := range digests {
+		binding.PriorInputDigests[name] = digest
 	}
-	sort.Strings(keys)
-	out := make(map[string]string, len(keys))
-	for _, k := range keys {
-		val := inputs[k]
-		if obj, ok := val.(map[string]any); ok {
-			if _, isArtifact := obj["mime"]; isArtifact {
-				if d, ok := obj["digest"].(string); ok && d != "" {
-					out[k] = d
-					continue
-				}
-			}
-		}
-		if raw, err := json.Marshal(val); err == nil {
-			sum := sha256.Sum256(raw)
-			out[k] = "sha256:" + hex.EncodeToString(sum[:])
-		}
-	}
-	return out
 }
 
 func computePlanOutputDigests(outputs map[string]any) map[string]string {
@@ -190,7 +168,7 @@ func (e *Engine) prepareManagedSession(runID, subgraph string, node *Node, scope
 					enabled:      false,
 					policy:       SessionPolicyFresh,
 					mode:         "stateless",
-					inputDigests: computePlanInputDigests(inputs),
+					inputDigests: contract.ComputeSessionInputDigests(inputs),
 				}, nil
 			}
 		}
@@ -227,7 +205,7 @@ func (e *Engine) prepareManagedSession(runID, subgraph string, node *Node, scope
 	if err != nil {
 		return nil, err
 	}
-	inputDigests := computePlanInputDigests(inputs)
+	inputDigests := contract.ComputeSessionInputDigests(inputs)
 
 	binding, err := e.store.GetSessionBinding(runID, logicalKey)
 	if err != nil {
@@ -369,6 +347,7 @@ func (e *Engine) prepareManagedSession(runID, subgraph string, node *Node, scope
 				binding.RunnerVersion = h.RunnerVersion
 				binding.LastCommittedTurn = receipt.TurnNumber
 				binding.LastAttemptID = receipt.AttemptID
+				mergeSessionInputDigests(binding, receipt.InputDigests)
 				binding.InFlightAttemptID = ""
 				binding.InFlightAssignmentID, binding.InFlightGeneration = "", 0
 				binding.State = state.SessionBindingActive
@@ -771,12 +750,7 @@ func (e *Engine) finalizeManagedSessionAttempt(
 		b.InFlightAssignmentID, b.InFlightGeneration = "", 0
 		b.State = state.SessionBindingActive
 		b.Reason = ""
-		if b.PriorInputDigests == nil && len(ms.inputDigests) > 0 {
-			b.PriorInputDigests = make(map[string]string, len(ms.inputDigests))
-		}
-		for k, v := range ms.inputDigests {
-			b.PriorInputDigests[k] = v
-		}
+		mergeSessionInputDigests(b, ms.inputDigests)
 		b.UpdatedAt = now
 		if err := e.store.CompareAndSaveSessionBinding(*b, ms.expected); err != nil {
 			return err

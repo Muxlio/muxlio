@@ -35,11 +35,13 @@ type Client struct {
 	session            string
 	Capabilities       Capabilities
 	// Update receives validated session updates, including future variants.
-	Update             func(json.RawMessage) error
-	ReplayedUpdate     func(json.RawMessage) error
-	loading            bool
-	Negotiated         func(Capabilities)
-	SessionReady       func(string)
+	Update         func(json.RawMessage) error
+	ReplayedUpdate func(json.RawMessage) error
+	loading        bool
+	Negotiated     func(Capabilities)
+	SessionReady   func(string)
+	// ValidateSessionID can reject the negotiated session before a prompt is sent.
+	ValidateSessionID  func(string) error
 	ModelSelected      func(string)
 	PromptStarted      func(string)
 	pendingUpdates     []message
@@ -318,6 +320,11 @@ func (c *Client) execute(ctx context.Context, cwd, prompt string, persistent, al
 		c.session = session.ID
 		if c.SessionReady != nil {
 			c.SessionReady(c.session)
+		}
+	}
+	if c.ValidateSessionID != nil {
+		if err := c.ValidateSessionID(c.session); err != nil {
+			return err
 		}
 	}
 	if c.ModelSelected != nil {

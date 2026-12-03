@@ -633,3 +633,77 @@ func TestComposePromptCacheFriendlyPrefixAndResumeDelta(t *testing.T) {
 	}
 }
 
+func TestComposePromptComparesCoordinatorJSONDigests(t *testing.T) {
+	// SHA-256 digests of the coordinator's JSON encodings of "stable" and 123.
+	req := &Request{
+		Inputs:  map[string]any{"stable": "stable", "changed": "123"},
+		WorkDir: t.TempDir(),
+		Session: &contract.SessionRequest{
+			Mode: "resume",
+			PriorInputDigests: map[string]string{
+				"stable":  "sha256:fc5955c8599edf7d5badc9a7243a3930592b567d700cd6b9c27d750b386f5046",
+				"changed": "sha256:a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3",
+			},
+		},
+	}
+	prompt, err := ComposePrompt(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, "--- changed ---\n123") ||
+		!strings.Contains(prompt, "Unchanged inputs retained in session context: stable") ||
+		strings.Contains(prompt, "--- stable ---") {
+		t.Fatalf("resume prompt did not distinguish stable text from a changed JSON type: %s", prompt)
+	}
+}
+
+func TestComposePromptKeepsCurrentHandoffPathsOnResume(t *testing.T) {
+	dir := t.TempDir()
+	value := strings.Repeat("x", MaxInlineInputBytes+1)
+	path := filepath.Join(dir, "current-artifact")
+	if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+		t.Fatal(err)
+	}
+	inputs := map[string]any{
+		"large":    value,
+		"feature":  value,
+		"artifact": map[string]any{"path": path, "mime": "text/plain", "digest": "sha256:fixture"},
+	}
+	req := &Request{
+		Inputs: inputs, WorkDir: dir,
+		Session: &contract.SessionRequest{Mode: "resume", PriorInputDigests: ComputeInputDigests(dir, inputs)},
+	}
+	prompt, err := ComposePrompt(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{path, filepath.Join(dir, "handoff", "large-"), filepath.Join(dir, "handoff", "feature-")} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("current file reference %s missing from prompt: %s", want, prompt)
+		}
+	}
+}
+
+func TestComposePromptRestatesInputPreviouslyHandedOffByAggregateBudget(t *testing.T) {
+	value := strings.Repeat("x", MaxInlineInputBytes)
+	prior := map[string]any{"a": value, "b": value, "c": value, "d": value, "z": "small stable value"}
+	priorDir := t.TempDir()
+	priorDigests := ComputeInputDigests(priorDir, prior)
+	firstPrompt, err := ComposePrompt(&Request{Inputs: prior, WorkDir: priorDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(firstPrompt, "--- z ---\nNOT inlined.") {
+		t.Fatal("fixture did not exhaust the prior turn's inline budget")
+	}
+	prompt, err := ComposePrompt(&Request{
+		Inputs: map[string]any{"z": "small stable value"}, WorkDir: t.TempDir(),
+		Session: &contract.SessionRequest{Mode: "resume", PriorInputDigests: priorDigests},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, "--- z ---\nsmall stable value") {
+		t.Fatalf("resume prompt omitted content previously supplied only by path: %s", prompt)
+	}
+}

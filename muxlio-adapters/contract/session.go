@@ -1,6 +1,8 @@
 package contract
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -96,4 +98,31 @@ func (r *Request) CheckSession() error {
 		return fmt.Errorf("session mode must be create or resume")
 	}
 	return nil
+}
+
+// ComputeSessionInputDigests identifies input values across session turns.
+// Artifact digests survive worker staging, which can add an attempt-local path.
+func ComputeSessionInputDigests(inputs map[string]any) map[string]string {
+	if len(inputs) == 0 {
+		return nil
+	}
+	digests := make(map[string]string, len(inputs))
+	for name, value := range inputs {
+		if name == "workspace" {
+			continue
+		}
+		if object, ok := value.(map[string]any); ok {
+			if _, artifact := object["mime"]; artifact {
+				if digest, ok := object["digest"].(string); ok && digest != "" {
+					digests[name] = digest
+					continue
+				}
+			}
+		}
+		if raw, err := json.Marshal(value); err == nil {
+			sum := sha256.Sum256(raw)
+			digests[name] = "sha256:" + hex.EncodeToString(sum[:])
+		}
+	}
+	return digests
 }

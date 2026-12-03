@@ -124,6 +124,13 @@ func execute(req *adapter.Request) adapter.Response {
 	client := acp.New(stdout, stdin)
 	meter := newACPAccounting(p.MeteringAuthority)
 	client.SessionReady = func(id string) { meter.session = id }
+	client.ValidateSessionID = func(id string) error {
+		if client.SessionUnavailable {
+			return nil
+		}
+		var observed string
+		return adapter.ObserveNativeSessionID(req, &observed, id)
+	}
 	client.ModelSelected = func(id string) {
 		_ = meter.recorder.ReportModel(contract.AccountingModel{ID: id, Role: "selected", Source: "acp-session-config"})
 	}

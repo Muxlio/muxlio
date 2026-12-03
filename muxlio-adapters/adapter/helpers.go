@@ -2,8 +2,6 @@ package adapter
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -176,86 +174,84 @@ func ComposeRemotePrompt(req *Request) (string, error) {
 	return composePrompt(req, false)
 }
 
-// ComputeInputDigests returns deterministic SHA-256 digests of input ports so
-// resumed session turns can identify unchanged inputs without re-inlining them.
-func ComputeInputDigests(workDir string, inputs map[string]any) map[string]string {
-	if len(inputs) == 0 {
-		return nil
-	}
-	digests := make(map[string]string, len(inputs))
-	for _, name := range sortedInputNames(inputs) {
-		if name == "workspace" {
+// ComputeInputDigests returns the digests used by managed session requests.
+// The work directory is retained in the signature for existing callers.
+func ComputeInputDigests(_ string, inputs map[string]any) map[string]string {
+	return contract.ComputeSessionInputDigests(inputs)
+}
+
+// priorInlineBudgetCutoff returns the last port that could fit even if all
+// earlier ports used their full inline budgets. Persisted digests cover past
+// turns and cannot tell us whether any specific turn inlined a later port.
+func priorInlineBudgetCutoff(digests map[string]string) string {
+	budget := MaxInlineInputsAggregateBytes
+	for _, name := range sortedInputNames(digests) {
+		if name == "workspace" || name == "feature" {
 			continue
 		}
-		val := inputs[name]
-		object, structured := val.(map[string]any)
-		_, artifact := object["mime"]
-		if artifact {
-			if d, ok := object["digest"].(string); ok && d != "" {
-				digests[name] = d
-				continue
-			}
-		}
-		if (!structured || artifact) && workDir != "" {
-			if content, ok := InputContent(workDir, val); ok {
-				sum := sha256.Sum256([]byte(content))
-				digests[name] = "sha256:" + hex.EncodeToString(sum[:])
-				continue
-			}
-		}
-		if encoded, err := json.Marshal(val); err == nil {
-			sum := sha256.Sum256(encoded)
-			digests[name] = "sha256:" + hex.EncodeToString(sum[:])
+		budget -= MaxInlineInputBytes
+		if budget < MaxInlineInputBytes {
+			return name
 		}
 	}
-	return digests
+	return ""
 }
 
 func composePrompt(req *Request, localFiles bool) (string, error) {
 	if req == nil {
 		return "", fmt.Errorf("request is required")
 	}
-	// Compute input digests before handoff rewrites oversized values into
-	// per-attempt scratch paths so digest comparison stays deterministic.
-	currentDigests := ComputeInputDigests(req.WorkDir, req.Inputs)
+	isResume := req.Session != nil && req.Session.Mode == "resume"
+	var currentDigests map[string]string
+	if isResume && len(req.Session.PriorInputDigests) > 0 {
+		// Handoff rewrites oversized inputs into per-attempt scratch paths.
+		currentDigests = ComputeInputDigests(req.WorkDir, req.Inputs)
+	}
 	if err := materializeInputHandoff(req, localFiles); err != nil {
 		return "", err
 	}
 	var sb strings.Builder
 	sb.WriteString(req.Task)
 
-	isResume := req.Session != nil && req.Session.Mode == "resume"
 	if isResume {
 		sb.WriteString("\n\nSession continuation: continue from the established session context with these incremental instructions. Do not repeat unchanged prior analysis.")
 	}
 
-	inputsToFormat := req.Inputs
-	var unchanged []string
-	if isResume && len(req.Session.PriorInputDigests) > 0 && len(req.Inputs) > 0 {
-		filtered := make(map[string]any, len(req.Inputs))
-		for _, name := range sortedInputNames(req.Inputs) {
-			if name == "workspace" {
-				continue
-			}
-			cur, hasCur := currentDigests[name]
-			prev, hasPrev := req.Session.PriorInputDigests[name]
-			if hasCur && hasPrev && cur != "" && cur == prev {
-				unchanged = append(unchanged, name)
-				continue
-			}
-			filtered[name] = req.Inputs[name]
-		}
-		inputsToFormat = filtered
-	}
-
-	if fv, ok := inputsToFormat["feature"]; ok {
-		featureText, err := formatFeature(req.WorkDir, fv, localFiles)
+	var featureText string
+	var featureFile bool
+	if value, ok := req.Inputs["feature"]; ok {
+		var err error
+		featureText, featureFile, err = formatFeature(req.WorkDir, value, localFiles)
 		if err != nil {
 			return "", err
 		}
-		sb.WriteString(featureText)
 	}
 
+	inputsToFormat := req.Inputs
+	var unchanged []string
+	if len(currentDigests) > 0 {
+		var priorCutoff string
+		if localFiles {
+			priorCutoff = priorInlineBudgetCutoff(req.Session.PriorInputDigests)
+		}
+		inputsToFormat = make(map[string]any, len(req.Inputs))
+		for _, name := range sortedInputNames(req.Inputs) {
+			value := req.Inputs[name]
+			// A previous prompt may have included only an attempt-local file
+			// reference. Always supply the current path for file handoffs.
+			file := isFileHandoff(value) || (name == "feature" && featureFile)
+			mayHaveBeenHandedOff := name != "feature" && priorCutoff != "" && name > priorCutoff
+			if cur := currentDigests[name]; !file && !mayHaveBeenHandedOff && cur != "" && cur == req.Session.PriorInputDigests[name] {
+				unchanged = append(unchanged, name)
+				continue
+			}
+			inputsToFormat[name] = value
+		}
+	}
+
+	if _, ok := inputsToFormat["feature"]; ok {
+		sb.WriteString(featureText)
+	}
 	sb.WriteString(FormatInputSections(req.WorkDir, inputsToFormat))
 	if len(unchanged) > 0 {
 		sb.WriteString("\n\nUnchanged inputs retained in session context: ")

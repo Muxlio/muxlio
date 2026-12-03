@@ -53,7 +53,7 @@ func materializeInputHandoff(req *Request, localFiles bool) error {
 	return nil
 }
 
-func sortedInputNames(inputs map[string]any) []string {
+func sortedInputNames[T any](inputs map[string]T) []string {
 	names := make([]string, 0, len(inputs))
 	for name := range inputs {
 		names = append(names, name)
@@ -363,11 +363,16 @@ func formatOneInput(workDir, name string, val any) string {
 	return fmt.Sprintf("\n\n--- %s ---\n%s", name, encoded)
 }
 
-func formatFeature(workDir string, feature any, localFiles bool) (string, error) {
-	if object, ok := feature.(map[string]any); ok {
-		if notInlined, _ := object["notInlined"].(bool); notInlined {
-			return formatOneInput(workDir, "feature", feature), nil
-		}
+func isFileHandoff(value any) bool {
+	object, _ := value.(map[string]any)
+	file, _ := object["notInlined"].(bool)
+	return file
+}
+
+// formatFeature returns the prompt section and whether it references a file.
+func formatFeature(workDir string, feature any, localFiles bool) (string, bool, error) {
+	if isFileHandoff(feature) {
+		return formatOneInput(workDir, "feature", feature), true, nil
 	}
 	switch v := feature.(type) {
 	case map[string]any:
@@ -398,24 +403,24 @@ func formatFeature(workDir string, feature any, localFiles bool) (string, error)
 		}
 		text := sb.String()
 		if len(text) <= MaxInlineInputBytes {
-			return text, nil
+			return text, false, nil
 		}
 		// Oversized feature object: materialize and point at the file.
 		next, _, err := handoffValue(workDir, "feature", v, localFiles, 0)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
-		return formatOneInput(workDir, "feature", next), nil
+		return formatOneInput(workDir, "feature", next), isFileHandoff(next), nil
 	case string:
 		if len(v) <= MaxInlineInputBytes {
-			return fmt.Sprintf("\n\nFeature input:\n%s", v), nil
+			return fmt.Sprintf("\n\nFeature input:\n%s", v), false, nil
 		}
 		next, _, err := handoffValue(workDir, "feature", v, localFiles, 0)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
-		return formatOneInput(workDir, "feature", next), nil
+		return formatOneInput(workDir, "feature", next), isFileHandoff(next), nil
 	default:
-		return "", nil
+		return "", false, nil
 	}
 }

@@ -667,3 +667,48 @@ func TestLateAccountingStaysWithTimedOutAttempt(t *testing.T) {
 		t.Fatalf("late usage must stay with first attempt: %+v, %v", attempts, err)
 	}
 }
+
+func TestManagedSessionRecoveryRestoresCommittedInputDigests(t *testing.T) {
+	store := state.New()
+	node := Node{ID: "step", Kind: KindExecute, Executor: "agent/example", SessionAffinity: "shared"}
+	p := &Plan{IRVersion: CurrentIRVersion, Name: "session-recovery", Root: "main",
+		Subgraphs: map[string]Subgraph{"main": {Nodes: []Node{node}}}}
+	e := NewEngineWithStore(p, workers.NewFake().WithSessionSupport(node.Executor), store)
+	runID, err := e.CreateRun(json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := workers.ExecuteRequest{Executor: node.Executor}
+	ms, err := e.prepareManagedSession(runID, "main", &node, nil, &req, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle := &contract.SessionHandle{ID: "fixture", Executor: node.Executor, RunnerVersion: "1",
+		OwnerWorker: "worker", OwnerEnvironment: "env", ExpiresAt: time.Now().Add(time.Hour)}
+	ms.binding.State = state.SessionBindingActive
+	ms.binding.LastCommittedTurn = 1
+	ms.binding.SelectedExecutor = node.Executor
+	ms.binding.Handle = handle
+	ms.binding.PriorInputDigests = contract.ComputeSessionInputDigests(map[string]any{"value": "old", "other": true})
+	if err := e.markManagedSessionInFlight(ms, "previous-attempt"); err != nil {
+		t.Fatal(err)
+	}
+	digests := contract.ComputeSessionInputDigests(map[string]any{"value": "new"})
+	if err := store.RecordSessionTurnReceipt(state.SessionTurnReceipt{
+		AttemptID: "previous-attempt", RunID: runID, ActivationID: "previous-activation",
+		LogicalKey: ms.logicalKey, SessionGeneration: ms.binding.Generation, TurnNumber: 2,
+		Mode: "resume", Executor: node.Executor, Handle: handle, ProviderCompleted: true,
+		OutputValidated: true, InputDigests: digests, RecordedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	req = workers.ExecuteRequest{Executor: node.Executor}
+	if _, err := e.prepareManagedSession(runID, "main", &node, nil, &req, nil); err != nil {
+		t.Fatal(err)
+	}
+	if req.Session == nil || req.Session.TurnNumber != 3 ||
+		req.Session.PriorInputDigests["value"] != digests["value"] ||
+		req.Session.PriorInputDigests["other"] != ms.binding.PriorInputDigests["other"] {
+		t.Fatalf("unexpected recovered session request: %+v", req.Session)
+	}
+}

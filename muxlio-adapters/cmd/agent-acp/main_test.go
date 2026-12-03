@@ -122,3 +122,35 @@ func TestInvalidInvocation(t *testing.T) {
 		})
 	}
 }
+
+func TestPersistentCreateRejectsInvalidIDBeforePrompt(t *testing.T) {
+	dir := t.TempDir()
+	program := filepath.Join(dir, "fixture-agent")
+	script := `#!/bin/sh
+IFS= read -r request
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+IFS= read -r request
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"invalid session"}}'
+if IFS= read -r request; then
+	printf '%s\n' "$request" > prompted
+	printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+fi
+`
+	if err := os.WriteFile(program, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(params{Program: program, Timeout: "5s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := execute(&adapter.Request{
+		Executor: "agent/acp", Workspace: dir, WorkDir: dir, HostExecutionAllowed: true,
+		Params: raw, Task: "run a turn", Session: &contract.SessionRequest{Mode: "create"},
+	})
+	if !strings.Contains(result.Error, "invalid session ID") || result.Session != nil || result.TurnCompleted {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "prompted")); !os.IsNotExist(err) {
+		t.Fatalf("ACP runner received a prompt for an invalid persistent session, stat error: %v", err)
+	}
+}
