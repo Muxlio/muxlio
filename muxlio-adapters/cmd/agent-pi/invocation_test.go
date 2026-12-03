@@ -80,12 +80,16 @@ func TestInvocationProjectTrustFollowsPolicy(t *testing.T) {
 
 func TestRunnerChecksRequirePinnedPiVersion(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", "")
+	t.Setenv("MUXLIO_PI_SESSION_DIR", "")
 	cli := filepath.Join(dir, "pi")
 	if err := os.WriteFile(cli, []byte("#!/bin/sh\necho 1.0.0\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	checks := runnerChecks(cli)
-	if len(checks) != 3 || !checks[0].Passed || !checks[1].Passed || checks[1].Version != supportedVersion || !checks[2].Passed {
+	if len(checks) != 5 || !checks[0].Passed || !checks[1].Passed || checks[1].Version != supportedVersion || !checks[2].Passed {
 		t.Fatalf("%+v", checks)
 	}
 	if err := os.WriteFile(cli, []byte("#!/bin/sh\necho 0.9.0\n"), 0o700); err != nil {

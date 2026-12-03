@@ -35,7 +35,7 @@ billing) without implementing a protocol yourself.
 
 `agent/pi` is shipped with releases but **not** enabled by `muxlio init`. Enable
 it explicitly in `executors` with operator authorization and host execution
-(`allow: true`). The adapter speaks Pi **RPC v1.0.0** over JSONL with
+(`allow: true`). The adapter speaks Pi RPC over JSONL with
 `progress` and `artifacts`; it requires trusted native execution and does not
 install or download Pi.
 
@@ -48,6 +48,35 @@ applies. With trusted policy and `workspaceWrite`, Pi may load approved
 project-local `.pi` configuration; otherwise project overrides that require trust
 are ignored (`--no-approve`). See `muxlio-adapters/cmd/agent-pi/SPEC.md` for the
 executor-facing contract.
+
+**Capability / version matrix (shipped manifest)**
+
+| Surface | `agent/pi` |
+| --- | --- |
+| Protocol | Pi RPC JSONL with runner `1.0.0` or `1.7.0` |
+| Setup | Opt-in `executors.agent/pi.allow: true`; operator provides `pi` and configuration |
+| `artifacts`, `progress`, `usage` | Supported |
+| `session` v2 | Supported (persistent Pi files under operator session dir) |
+| `cancel`, `remoteTask`, `typedResult` | Unsupported (explicit errors) |
+| Accounting | Canonical tokens when Pi reports usage; cost unknown |
+| Probe | Checks the binary, version, bounded local JSON syntax, and session path permissions. Effective configuration and provider/model availability remain unverified. |
+| Availability | The qualified Pi v1.0.0 missing-credential rejection can block a worker's default Pi binding. Quota classification is unavailable. |
+
+For session v2, give the worker persistent state via `PI_CODING_AGENT_SESSION_DIR`, `MUXLIO_PI_SESSION_DIR`, or its persistent home. Set `sessionConfigRevision` when changing the operator configuration used by existing sessions.
+
+In an ordinary SDK workflow's `build` callback, an execute step can use the operator's default Pi configuration:
+
+```ts
+const writeNote = task({
+  executor: 'agent/pi',
+  task: 'Write a short status note to the declared note file.',
+  outputs: { note: { mime: 'text/plain', path: 'note.txt' } },
+});
+const result = step('write-note', writeNote, {});
+return { note: result.note };
+```
+
+From `muxlio-core`, run `MUXLIO_PI_REAL=1 go test -v ./tests/integration -run '^TestPiRealConformance$' -count=1` to probe the operator's runner through the Muxlio worker. Add `MUXLIO_PI_REAL_GENERATE=1` to verify a live response and declared file.
 
 ### Generic local agents — Agent Client Protocol (ACP)
 

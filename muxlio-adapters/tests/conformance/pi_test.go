@@ -26,37 +26,32 @@ func piFixture() conformancetest.Fixture {
 		StrictRunnerVersion: true,
 		SuccessStream:       stream,
 		MalformedStreams:    []string{`{"type":"agent_end","willRetry":false}`},
-		Script:              piRPCScript(stream),
+		Script:              piRPCScript,
 	}
 }
 
-func piRPCScript(stream string) func(stream, stderr string, code int, scratch string) string {
-	return func(events, stderr string, code int, scratch string) string {
-		lines := strings.Split(events, "\n")
-		var body strings.Builder
-		for _, line := range lines {
-			line = strings.TrimSpace(line)
-			if line == "" {
-				continue
-			}
-			body.WriteString("printf '%s\\n' '")
-			body.WriteString(strings.ReplaceAll(line, "'", `'\''`))
-			body.WriteString("'\n")
+func piRPCScript(events, stderr string, code int, scratch string) string {
+	var body strings.Builder
+	for _, line := range strings.Split(events, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			fmt.Fprintf(&body, "printf '%%s\\n' '%s'\n", strings.ReplaceAll(line, "'", `'\''`))
 		}
-		return fmt.Sprintf(`IFS= read -r _
+	}
+	if stderr != "" {
+		fmt.Fprintf(&body, "printf '%%s\\n' '%s' >&2\n", strings.ReplaceAll(stderr, "'", `'\''`))
+	}
+	return fmt.Sprintf(`IFS= read -r _
 printf '%%s\n' '{"type":"response","id":"muxlio-state","command":"get_state","success":true,"data":{"model":{"provider":"fixture","id":"fixture-model","name":"Fixture Label"}}}'
 IFS= read -r _
 printf '%%s\n' '{"type":"response","id":"muxlio-baseline-stats","command":"get_session_stats","success":false}'
 IFS= read -r _
 printf '%%s\n' '{"type":"response","id":"muxlio-prompt","command":"prompt","success":true,"data":{"disposition":"started"}}'
-%sprintf '%%s\n' '%s' >&2
-printf 'report' > '%s'
+%sprintf 'report' > '%s'
 printf '{"ok":true}' > '%s'
 exit %d`,
-			body.String(),
-			strings.ReplaceAll(stderr, "'", `'\''`),
-			filepath.Join(scratch, "report.txt"),
-			filepath.Join(scratch, "value"),
-			code)
-	}
+		body.String(),
+		filepath.Join(scratch, "report.txt"),
+		filepath.Join(scratch, "value"),
+		code)
 }

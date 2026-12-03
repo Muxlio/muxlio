@@ -2,7 +2,7 @@
 
 The `agent/pi` executor is implemented in `main.go` with its contract in
 `adapter.json`. It requires operator authorization with `allow: true`, trusted
-native execution, and Pi **v1.0.0** RPC on the worker `PATH`.
+native execution, and Pi **v1.0.0 or v1.7.0** on the worker `PATH`.
 
 ## Operator configuration
 
@@ -18,7 +18,7 @@ Worker configuration surfaced to Pi:
 | Worker field | Role |
 | --- | --- |
 | `env` / `secretEnv` | Operator API keys and Pi-native environment controls |
-| `executablePath` / `executableSha256` | Optional pinned `pi` binary (worker F12) |
+| `executablePath` / `executableSha256` | Optional pin for the Muxlio adapter executable. Pi itself resolves from worker `PATH`. |
 | `sessionConfigRevision` | Opaque revision for durable sessions when enabled |
 | `authorization` | Execution policy and optional explicit model allowlist |
 
@@ -86,9 +86,48 @@ reported in an assistant response as distinct evidence. Cost stays unknown.
 Pi's tariff totals lack the provenance needed for canonical model pricing, and
 a configured zero rate says nothing about local operating cost.
 
-## Limitations
+## Readiness probe
+
+The non-generating probe (`agent-pi --muxlio-probe`) checks only what the worker can
+verify without starting inference, loading weights, or refreshing catalogs.
+
+| Check | Meaning |
+| --- | --- |
+| `binary` | `pi` is on the worker `PATH`. |
+| `version` | `pi --version` reports a supported release (`1.0.0` or `1.7.0`). |
+| `configuration` | Checks bounded JSON syntax of readable global `settings.json` and `models.json` when present. The effective selection, credentials, and project overrides remain unverified. |
+| `session-storage` | Checks write and search access on the closest existing parent of each durable session path. Session creation and resume require execution. |
+| `backend` | Records whether the runner version is qualified for JSONL RPC. RPC startup, provider/model availability, authentication, and quota remain unverified. |
+
+Malformed global configuration or inaccessible session storage marks the probe
+not ready. A passed backend check does not imply a model can run.
+
+## Failure and availability signals
+
+| Situation | Muxlio behavior |
+| --- | --- |
+| Pi **v1.0.0** rejects the correlated prompt with the qualified local missing-credential diagnostic for the configured provider | `authentication_failed` for the worker/executor binding when using its default selection on a fresh turn. An explicit model selection or resumed session receives an ordinary attempt failure. |
+| Credential-looking tool output or assistant text | Stays in its original event or output context. It has no effect on executor availability. |
+| Generic `HTTP 429`, ambiguous auth/network errors, missing model, or unsupported stop reasons | Ordinary execution failure. The adapter has no qualified quota signal for this release. |
+| Partial usage before failure | Interim Pi-reported counters remain in attempt accounting with partial coverage. A failed or interrupted turn may have side effects and does not advance the durable session binding. |
+
+The authentication check is tied to Pi's [prompt rejection path](https://github.com/earendil-works/pi/blob/v1.0.0/packages/coding-agent/src/modes/rpc/rpc-mode.ts#L368) and [local credential diagnostic](https://github.com/earendil-works/pi/blob/v1.0.0/packages/coding-agent/src/core/auth-guidance.ts#L20). The adapter omits raw Pi stderr and diagnostic paths from persisted logs.
+
+Unsupported capability requests (`cancel`, `remoteTask`, `typedResult`) fail
+explicitly. Mid-run cancel over RPC is not advertised.
+
+## Known limitations
+
 - No mid-run cancel over RPC.
 - Prompt or tool filtering is not an OS security boundary.
+- Provider quota exhaustion is not inferred without a qualified Pi signal; most
+  provider errors remain ordinary failures.
 
 Setup for inference servers, hardware, or Pi dependencies is out of scope for
 this document; consult Pi's own documentation for those concerns.
+
+## Opt-in real-run conformance
+
+From `muxlio-core`, run `MUXLIO_PI_REAL=1 go test -v ./tests/integration -run '^TestPiRealConformance$' -count=1` with an operator-installed `pi` on `PATH`. A missing runner skips the test and failing probe checks fail it. The probe reports the runner version and readiness evidence.
+
+Set `MUXLIO_PI_REAL_GENERATE=1` as well to have the Muxlio worker check a small prompt's terminal reply and declared file. This request can consume provider allowance. The test inherits the operator's home and `PI_CODING_AGENT_DIR`. To pass additional environment variables to the worker, set `MUXLIO_PI_REAL_ENV` to a space-separated list of their names. The test uses disposable work and session paths and reports a fingerprint of Pi's selected model identity when available. The Go test output shows which checks passed, failed, or skipped. Default CI skips this target.

@@ -200,7 +200,7 @@ func TestAgentPiProbeReportsRPCBackend(t *testing.T) {
 	cli, _ := piFakeCLI(t, "recovery")
 	bin := buildAgentPi(t)
 	cmd := exec.Command(bin, adapter.ProbeFlag)
-	cmd.Env = []string{"PATH=" + filepath.Dir(cli)}
+	cmd.Env = []string{"PATH=" + filepath.Dir(cli), "HOME=" + t.TempDir()}
 	raw, err := cmd.Output()
 	if err != nil {
 		t.Fatal(err)

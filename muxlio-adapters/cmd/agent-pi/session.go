@@ -30,9 +30,9 @@ type piSessionContext struct {
 }
 
 type piEffectiveConfig struct {
-	Provider         string `json:"provider"`
-	Model            string `json:"model"`
-	ProjectApproved  bool   `json:"projectApproved"`
+	Provider        string `json:"provider"`
+	Model           string `json:"model"`
+	ProjectApproved bool   `json:"projectApproved"`
 }
 
 type piSessionMetadata struct {
@@ -90,6 +90,10 @@ func resolvePiStateRoot(req *adapter.Request) (string, error) {
 		return "", fmt.Errorf("persistent Pi session cannot store state inside per-attempt scratch directory; configure agentHome or a persistent session mount")
 	}
 	return filepath.Join(home, ".muxlio", "pi-sessions"), nil
+}
+
+func piSessionDirs(stateRoot string) (sessions, metadata string) {
+	return filepath.Join(stateRoot, "agent", "sessions"), filepath.Join(stateRoot, ".muxlio-sessions")
 }
 
 func ensurePiWritableDir(dir string) error {
@@ -212,8 +216,7 @@ func preparePiSession(req *adapter.Request, workspaceDir, runnerVersion, executo
 	if err != nil {
 		return nil, err
 	}
-	sessionsDir := filepath.Join(stateRoot, "agent", "sessions")
-	metadataDir := filepath.Join(stateRoot, ".muxlio-sessions")
+	sessionsDir, metadataDir := piSessionDirs(stateRoot)
 	if err := ensurePiWritableDir(sessionsDir); err != nil {
 		return nil, fmt.Errorf("pi session storage unavailable: %w", err)
 	}

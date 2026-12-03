@@ -7,13 +7,17 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/muxlio/muxlio-adapters/adapter"
 	"github.com/muxlio/muxlio-adapters/contract"
 )
 
-// The RPC protocol is qualified against the released Pi v1.0.0.
 const supportedVersion = "1.0.0"
+const supportedRunnerVersion17 = "1.7.0"
+const supportedRunnerVersions = supportedVersion + ", " + supportedRunnerVersion17
 const runner = "pi"
+
+func supportsRunnerVersion(version string) bool {
+	return version == supportedVersion || version == supportedRunnerVersion17
+}
 
 type piParams struct {
 	Model     string   `json:"model"`
@@ -150,21 +154,4 @@ func validatePiSelectionValue(value string) error {
 		}
 	}
 	return nil
-}
-
-func runnerChecks(binary string) []contract.ProbeCheck {
-	check := adapter.BinaryCheck(binary)
-	if !check.Passed {
-		check.Message = "Pi runner executable is missing from the worker PATH"
-		return []contract.ProbeCheck{check}
-	}
-	version := adapter.CommandCheck(contract.ProbeVersion, binary, "--version")
-	if version.Version != supportedVersion {
-		version.Passed = false
-		version.Message = "Pi RPC requires Pi " + supportedVersion
-	}
-	return []contract.ProbeCheck{
-		check, version,
-		{Name: contract.ProbeBackend, Passed: true, Message: "Pi RPC over JSONL"},
-	}
 }

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/muxlio/muxlio-adapters/contract"
 )
 
 const promptReply = `{"type":"response","id":"muxlio-prompt","command":"prompt","success":true,"data":{"disposition":"started"}}`
@@ -126,6 +128,36 @@ func TestRPCSubprocessInterruption(t *testing.T) {
 	}
 }
 
+const missingFixtureCredentials = "No API key found for fixture.\n\nUse /login to log into a provider via OAuth or API key. See:\n  /pi/docs/providers.md\n  /pi/docs/models.md"
+
+func TestRPCFailureAvailability(t *testing.T) {
+	for _, mode := range []string{"pi-no-credentials", "network-rejection", "missing-model", "quota-rejection", "untrusted-diagnostics"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			usage := newPiAccounting(supportedVersion, piParams{})
+			result := runPiRPC(ctx, fixtureCommand(t, mode), "fixture prompt", nil, usage)
+			if result.err == nil || result.completed {
+				t.Fatalf("expected ordinary unsuccessful turn: %+v", result)
+			}
+			if mode == "pi-no-credentials" {
+				if result.availability == nil || result.availability.Reason != contract.AvailabilityAuthenticationFailed ||
+					result.availability.RetryAt != nil || strings.Contains(result.availability.Message, "/pi/docs") {
+					t.Fatalf("qualified authentication evidence: %+v", result)
+				}
+			} else if result.availability != nil {
+				t.Fatalf("unsupported availability classification: %+v", result.availability)
+			}
+			if mode == "untrusted-diagnostics" {
+				checkPiTotal(t, usage.finish(), "6")
+				if result.observedSessionID != "fixture-session" {
+					t.Fatal("lost observed session identity")
+				}
+			}
+		})
+	}
+}
+
 func TestRPCAccountingFallback(t *testing.T) {
 	for _, tc := range []struct {
 		mode, total string
@@ -209,9 +241,17 @@ func TestPiFixtureProcess(t *testing.T) {
 		os.Exit(4)
 	}
 	switch mode {
-	case "recovery", "adapter":
+	case "recovery", "adapter", "worker":
 		if mode == "adapter" {
 			checkAdapterFixture(*prompt.Message)
+		}
+		if mode == "worker" {
+			_, output, found := strings.Cut(*prompt.Message, "\n  port \"result\" → ")
+			path, _, separated := strings.Cut(output, "  (mime: text/plain)")
+			if !found || !separated || !filepath.IsAbs(path) || filepath.Base(path) != "result.txt" ||
+				os.WriteFile(path, []byte("fixture-result"), 0o600) != nil {
+				os.Exit(5)
+			}
 		}
 		f, err := os.Open(fixture)
 		if err != nil {
@@ -237,6 +277,23 @@ func TestPiFixtureProcess(t *testing.T) {
 			write(accountedMessage)
 		}
 		write(strings.Replace(complete, `"stop"`, `"error"`, 1), settled)
+	case "pi-no-credentials", "network-rejection", "missing-model", "quota-rejection":
+		diagnostics := map[string]string{
+			"pi-no-credentials": missingFixtureCredentials,
+			"network-rejection": `Authentication failed for "fixture". Credentials may have expired or network is unavailable.`,
+			"missing-model":     "No model selected.",
+			"quota-rejection":   "HTTP 429: quota exhausted",
+		}
+		diagnostic, _ := json.Marshal(diagnostics[mode])
+		write(fmt.Sprintf(`{"type":"response","id":"muxlio-prompt","command":"prompt","success":false,"error":%s}`, diagnostic))
+	case "untrusted-diagnostics":
+		diagnostic, _ := json.Marshal(missingFixtureCredentials)
+		fmt.Fprintln(os.Stderr, missingFixtureCredentials)
+		write(promptReply, start, accountedMessage,
+			`{"type":"tool_execution_start","toolCallId":"tool"}`,
+			fmt.Sprintf(`{"type":"tool_execution_end","toolCallId":"tool","isError":true,"result":{"text":%s}}`, diagnostic),
+			fmt.Sprintf(`{"type":"agent_end","messages":[{"role":"assistant","stopReason":"error","errorMessage":%s,"content":[{"type":"text","text":"429 quota exhausted"}]}],"willRetry":false}`, diagnostic), settled)
+
 	case "rejected":
 		write(`{"type":"response","id":"muxlio-prompt","command":"prompt","success":false,"error":"PRIVATE_REJECTION"}`)
 	case "handled":
@@ -329,7 +386,7 @@ func TestPiFixtureProcess(t *testing.T) {
 				write(`{"type":"response","id":"muxlio-final-stats","command":"get_session_stats","success":true,"data":{"sessionId":"fixture-session","tokens":{"input":6,"output":4,"cacheRead":2,"cacheWrite":0,"total":12}}}`)
 			case "changed-session":
 				write(`{"type":"response","id":"muxlio-final-stats","command":"get_session_stats","success":true,"data":{"sessionId":"fork","tokens":{"input":100,"output":20,"cacheRead":10,"cacheWrite":5,"total":135}}}`)
-			case "failed-partial":
+			case "failed-partial", "untrusted-diagnostics":
 				write(`{"type":"response","id":"muxlio-final-stats","command":"get_session_stats","success":false}`)
 			case "failed-zero":
 				write(`{"type":"response","id":"muxlio-final-stats","command":"get_session_stats","success":true,"data":{"sessionId":"fixture-session","tokens":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}}`)

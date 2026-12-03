@@ -67,8 +67,8 @@ func execute(ctx context.Context, req *adapter.Request) adapter.Response {
 	var runnerVersion string
 	args, err := adapter.AuthorizeRunner(req, binary, func(_ *contract.AuthorizationPolicy, version string) ([]string, error) {
 		runnerVersion = version
-		if version != supportedVersion {
-			return nil, fmt.Errorf("Pi RPC requires Pi %s", supportedVersion)
+		if !supportsRunnerVersion(version) {
+			return nil, fmt.Errorf("Pi RPC requires a supported runner version (%s)", supportedRunnerVersions)
 		}
 		return invocationArgs(req.Authorization, req.Params, nil, nil)
 	})
@@ -107,7 +107,12 @@ func execute(ctx context.Context, req *adapter.Request) adapter.Response {
 		finalAccounting := usage.finish()
 		resp := fail(result.err)
 		resp.Logs = result.diagnostics
-		resp.Availability = result.availability
+		// The availability contract blocks the whole worker/executor binding.
+		// A workflow-selected model or resumed session can have its own
+		// credentials independent of the worker's default Pi selection.
+		if params.Model == "" && (req.Session == nil || req.Session.Mode == "create") {
+			resp.Availability = result.availability
+		}
 		resp.FirstOutputAt = result.firstOutputAt
 		resp.Accounting = finalAccounting
 		return resp

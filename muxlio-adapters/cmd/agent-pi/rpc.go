@@ -111,6 +111,7 @@ type rpcRun struct {
 	usage                                   *piAccounting
 	tools                                   map[string]bool
 	terminal                                rpcMessage
+	configuredProvider                      string
 	observedSessionID, observedSessionFile  string
 	firstOutputAt                           *time.Time
 	diagnostics                             diagnosticTail
@@ -195,6 +196,7 @@ func (r *rpcRun) response(record rpcRecord) error {
 		if record.Data.Model != nil {
 			r.usage.model(record.Data.Model.Provider, record.Data.Model.ID, "selected", "pi-get-state")
 			if record.ID == stateID {
+				r.configuredProvider = record.Data.Model.Provider
 				r.diagnostics.add("Pi configured model " + record.Data.Model.Provider + "/" + record.Data.Model.ID)
 				if record.Data.Model.Name != "" && record.Data.Model.Name != record.Data.Model.ID {
 					r.diagnostics.add("Pi model name evidence present")
@@ -216,9 +218,11 @@ func (r *rpcRun) response(record rpcRecord) error {
 			r.finalState = true
 		}
 		return r.validateObservedSession()
-	case record.ID == promptID && record.Command == "prompt" && !r.accepted:
+	case record.ID == promptID && record.Command == "prompt" && r.promptStarted && !r.accepted:
 		if !*record.Success {
-			r.availability = piAvailability(record.Error)
+			if !r.active && !r.ended {
+				r.availability = piPromptAvailability(r.configuredProvider, record.Error)
+			}
 			return errors.New("Pi rejected the prompt")
 		}
 		if record.Data.Disposition != "started" {
@@ -408,7 +412,6 @@ func (r *rpcRun) finish() (string, error) {
 		return "", errors.New("Pi exited without an accepted and settled prompt")
 	}
 	if r.terminal.StopReason != "stop" || r.terminal.Error != "" {
-		r.availability = piAvailability(r.terminal.Error)
 		switch r.terminal.StopReason {
 		case "error", "aborted", "length", "toolUse", "deferred":
 			return "", fmt.Errorf("Pi terminal assistant stop reason: %s", r.terminal.StopReason)
@@ -482,7 +485,7 @@ func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string, sessionCtx *piS
 	}
 	defer stdout.Close()
 	cmd.Stdout = childStdout
-	var stderr stderrTail
+	var stderr stderrCount
 	cmd.Stderr = &stderr
 	cmd.WaitDelay = shutdownGrace
 	err = cmd.Start()
@@ -603,12 +606,10 @@ func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string, sessionCtx *piS
 	}
 	if ctx.Err() != nil {
 		runErr = fmt.Errorf("Pi attempt interrupted: %w", ctx.Err())
+		run.availability = nil
 	}
-	if stderr.total != 0 {
-		run.diagnostics.add(fmt.Sprintf("Pi wrote %d bytes to stderr (content omitted)", stderr.total))
-		if tail := adapter.Redact(string(stderr.data)); tail != "" {
-			adapter.AppendLogChunk("stderr", tail)
-		}
+	if stderr != 0 {
+		run.diagnostics.add(fmt.Sprintf("Pi diagnostic: %d bytes written to stderr (content omitted)", stderr))
 	}
 	var text string
 	completed := false
@@ -620,9 +621,6 @@ func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string, sessionCtx *piS
 	}
 	if runErr == nil && waitErr != nil {
 		runErr = fmt.Errorf("Pi RPC subprocess exited unsuccessfully: %w", waitErr)
-	}
-	if runErr != nil && ctx.Err() == nil && run.availability == nil {
-		run.availability = piAvailability(string(stderr.data))
 	}
 	if !run.statsUnattributable && run.accepted && (run.settled || run.abortIdle) {
 		usage.reconcile(run.baseline, run.finalStats, run.observedSessionID, runErr != nil)
@@ -647,28 +645,27 @@ func (d *diagnosticTail) add(message string) {
 	*d = diagnosticTail(tail)
 }
 
-type stderrTail struct {
-	data  []byte
-	total int64
+type stderrCount int64
+
+func (b *stderrCount) Write(p []byte) (int, error) {
+	*b += stderrCount(len(p))
+	return len(p), nil
 }
 
-func (b *stderrTail) Write(p []byte) (int, error) {
-	n := len(p)
-	b.total += int64(n)
-	if n >= diagnosticLimit {
-		b.data = append(b.data[:0], p[n-diagnosticLimit:]...)
-	} else {
-		if overflow := len(b.data) + n - diagnosticLimit; overflow > 0 {
-			b.data = b.data[:copy(b.data, b.data[overflow:])]
-		}
-		b.data = append(b.data, p...)
+// Pi 1.0.0 exposes this local credential-resolution diagnostic in its
+// correlated prompt rejection. Terminal provider errors are free-form, and
+// even Pi's other authentication diagnostic conflates credentials and network.
+func piPromptAvailability(provider, diagnostic string) *contract.Availability {
+	if provider == "unknown" || validatePiSelectionValue(provider) != nil {
+		return nil
 	}
-	return n, nil
-}
-
-func piAvailability(text string) *contract.Availability {
-	if strings.Contains(strings.ToLower(text), "no api key found") {
-		return adapter.AuthenticationFailed("provider authentication failed")
+	lines := strings.Split(diagnostic, "\n")
+	if len(lines) == 5 && lines[0] == "No API key found for "+provider+"." && lines[1] == "" &&
+		lines[2] == "Use /login to log into a provider via OAuth or API key. See:" &&
+		strings.HasPrefix(lines[3], "  ") && strings.HasSuffix(lines[3], "/providers.md") &&
+		strings.TrimSuffix(lines[4], "/models.md") == strings.TrimSuffix(lines[3], "/providers.md") &&
+		strings.HasSuffix(lines[4], "/models.md") {
+		return adapter.AuthenticationFailed("Pi could not resolve credentials for the selected provider")
 	}
-	return adapter.ClassifyAuthenticationFailure("", text)
+	return nil
 }
