@@ -113,13 +113,9 @@ func readingRegressed[T ~string](next, prior contract.Measure[T]) bool {
 		}
 	}
 	// A collected reading may undercut an earlier estimate. An estimate-only
-	// report would replace collected evidence, so it must not undercut it.
+	// report would replace collected evidence, so it must never supersede it.
 	if next.Collected == nil && next.Estimated != nil && prior.Collected != nil {
-		n, okN := new(big.Rat).SetString(string(next.Estimated.Value))
-		p, okP := new(big.Rat).SetString(string(prior.Collected.Value))
-		if okN && okP && n.Cmp(p) < 0 {
-			return true
-		}
+		return true
 	}
 	return false
 }

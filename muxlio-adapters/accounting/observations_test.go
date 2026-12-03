@@ -53,8 +53,10 @@ func TestCumulativeRejectsEstimateOnlyRegressionOfCollectedUsage(t *testing.T) {
 	if err := r.ObserveCumulative(Part{Scope: "turn", Entry: contract.AccountingEntry{ID: "turn", Tokens: &contract.TokenMeasures{Input: collected("100")}}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.ObserveCumulative(Part{Scope: "turn", Entry: contract.AccountingEntry{ID: "turn", Tokens: &contract.TokenMeasures{Input: estimated("50")}}}); err == nil {
-		t.Fatal("estimate-only report regressed confirmed metered usage")
+	for _, value := range []string{"50", "200"} {
+		if err := r.ObserveCumulative(Part{Scope: "turn", Entry: contract.AccountingEntry{ID: "turn", Tokens: &contract.TokenMeasures{Input: estimated(value)}}}); err == nil {
+			t.Fatalf("estimate-only report replaced confirmed metered usage at %s", value)
+		}
 	}
 	a, err := r.Snapshot()
 	if err != nil || a.Entries[0].Tokens.Input.Collected.Value != "100" {
