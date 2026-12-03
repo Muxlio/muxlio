@@ -134,8 +134,9 @@ func piStatsDelta(before, after *piStats, sessionID string) piCounters {
 	if before.SessionID != after.SessionID || (sessionID != "" && before.SessionID != sessionID) {
 		return delta
 	}
-	// Session file must be stable
-	if before.SessionFile != after.SessionFile {
+	// Session file must be stable once observed. Pi may omit the path on an
+	// early stats reply before it is reported by get_state.
+	if before.SessionFile != "" && after.SessionFile != "" && before.SessionFile != after.SessionFile {
 		return delta
 	}
 	

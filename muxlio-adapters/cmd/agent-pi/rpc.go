@@ -255,10 +255,20 @@ func (r *rpcRun) statsResponse(id string, line []byte) {
 		Data    *piStats `json:"data"`
 	}
 	if json.Unmarshal(line, &reply) != nil || !reply.Success || reply.Data == nil ||
-		reply.Data.SessionID == "" || reply.Data.SessionID != r.observedSessionID ||
-		reply.Data.SessionFile != r.observedSessionFile {
+		reply.Data.SessionID == "" || reply.Data.SessionID != r.observedSessionID {
 		r.diagnostics.add("Pi session stats unavailable")
 		reply.Data = nil
+	} else if file := reply.Data.SessionFile; file != "" {
+		switch {
+		case r.observedSessionFile != "" && file != r.observedSessionFile:
+			r.diagnostics.add("Pi session stats unavailable")
+			reply.Data = nil
+		case r.sessionCtx != nil && !isPiPathWithin(r.sessionCtx.sessionsDir, file):
+			r.diagnostics.add("Pi session stats unavailable")
+			reply.Data = nil
+		default:
+			r.observedSessionFile = file
+		}
 	}
 	if id == baselineStatsID {
 		if r.sessionCtx == nil && reply.Data != nil && !reply.Data.empty() {
