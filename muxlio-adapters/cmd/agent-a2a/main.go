@@ -100,6 +100,9 @@ type client struct {
 }
 
 func main() {
+	if adapter.ReportReleaseVersion(os.Args) {
+		return
+	}
 	if adapter.ProbeRequested(os.Args) {
 		adapter.RunProbe(contract.ProbeCheck{Name: contract.ProbeBackend, Passed: true, Message: "A2A 0.3 JSON-RPC; discovery, capabilities and authentication checked at invocation"})
 		return

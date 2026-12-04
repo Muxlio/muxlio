@@ -102,6 +102,10 @@ to select an operator-authorized workspace for a coordinator run.
 `
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "release-install" {
+		os.Exit(cmdReleaseInstall(os.Args[2:]))
+	}
+
 	if len(os.Args) < 2 {
 		fmt.Print(usage)
 		os.Exit(1)
@@ -835,6 +839,12 @@ func cmdRun(planPath, inputPath, fakeConfigPath, adaptersDir, dataDir, workspace
 
 	var exec workers.Executor
 	if adaptersDir != "" {
+		release, err := holdReleaseResource(adaptersDir, releaseAdapterDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer release()
 		workBase := filepath.Join(dataDir, "work")
 		if dataDir == "" {
 			workBase = filepath.Join(os.Getenv("HOME"), ".muxlio", "work")

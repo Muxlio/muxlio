@@ -428,11 +428,10 @@ func getSkillDir(root string) string {
 		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 			exe = resolved
 		}
-		candidates = append(candidates, filepath.Join(filepath.Dir(filepath.Dir(exe)), "share", "muxlio", "skills"))
+		candidates = append(candidates, filepath.Join(installationPrefix(exe), "share", "muxlio", "skills"))
 	}
 	candidates = append(candidates, filepath.Join(root, "share", "muxlio", "skills"))
-	// Source checkouts need not contain the historical DESIGN.md marker used
-	// by the upgrade command's repository lookup.
+	// Discover source checkouts by their core module.
 	if cwd, err := os.Getwd(); err == nil {
 		for dir, depth := cwd, 0; depth < 5; dir, depth = filepath.Dir(dir), depth+1 {
 			module, err := os.ReadFile(filepath.Join(dir, "muxlio-core", "go.mod"))
@@ -444,6 +443,9 @@ func getSkillDir(root string) string {
 	candidates = append(candidates, filepath.Join(root, "skills"))
 	for _, dir := range candidates {
 		if raw, err := os.ReadFile(filepath.Join(dir, "SKILL.md")); err == nil && len(raw) > 0 {
+			if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+				dir = resolved
+			}
 			return dir
 		}
 	}

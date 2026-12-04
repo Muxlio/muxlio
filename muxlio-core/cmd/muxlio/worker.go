@@ -41,7 +41,7 @@ func discoverCapabilities(dir string) ([]workers.RemoteCapability, error) {
 		if e.IsDir() || strings.HasPrefix(e.Name(), ".") || strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		info, err := e.Info()
+		info, err := os.Stat(filepath.Join(dir, e.Name()))
 		if err != nil {
 			continue
 		}
@@ -100,6 +100,12 @@ func cmdWorkerStart(coordinator, workerID, capabilities, capacityArg, adaptersDi
 	if dataDir == "" {
 		dataDir = filepath.Join(os.Getenv("HOME"), ".muxlio")
 	}
+	release, lockErr := holdReleaseResource(adaptersDir, releaseAdapterDir)
+	if lockErr != nil {
+		fmt.Fprintln(os.Stderr, lockErr)
+		return 1
+	}
+	defer release()
 	workerConfig, configErr := localWorkerSettings(dataDir)
 	if configErr != nil {
 		fmt.Fprintln(os.Stderr, configErr)

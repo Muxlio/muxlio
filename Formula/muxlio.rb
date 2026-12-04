@@ -12,7 +12,7 @@ class Muxlio < Formula
     # PDF bundlers from workspace devDependencies.
     ENV["PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"] = "1"
     system "npm", "ci", "--include=dev"
-    system "bash", "scripts/build-release.sh", prefix.to_s
+    system "bash", "scripts/build-release.sh", prefix.to_s, "package"
   end
 
   test do

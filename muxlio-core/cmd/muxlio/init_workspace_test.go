@@ -29,13 +29,22 @@ func TestSkillSourcePrefersDistributionOverWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Chdir(ws)
-	if got := getSkillDir(root); got != distributed {
+	normalize := func(path string) string {
+		if path == "" {
+			return ""
+		}
+		if resolved, err := filepath.EvalSymlinks(path); err == nil {
+			return resolved
+		}
+		return path
+	}
+	if got := getSkillDir(root); normalize(got) != normalize(distributed) {
 		t.Fatalf("workspace shadowed distributed skill: %s", got)
 	}
 	if err := os.Remove(filepath.Join(distributed, "SKILL.md")); err != nil {
 		t.Fatal(err)
 	}
-	if got := getSkillDir(root); got != filepath.Join(ws, "muxlio-skills") {
+	if got := getSkillDir(root); normalize(got) != normalize(filepath.Join(ws, "muxlio-skills")) {
 		t.Fatalf("development checkout lookup broken: %s", got)
 	}
 	if err := os.Remove(filepath.Join(ws, "muxlio-core", "go.mod")); err != nil {

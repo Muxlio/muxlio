@@ -711,6 +711,23 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 			return 1
 		}
 	}
+	if config != nil {
+		for _, resource := range []struct{ dir, path string }{
+			{config.Adapters, releaseAdapterDir},
+			{config.UI, "share/muxlio/ui"},
+		} {
+			release, err := holdReleaseResource(resource.dir, resource.path)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			defer release()
+		}
+	}
+	if err := checkActiveServiceBinary(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	artifactDriver, err := artifacts.FromEnvironment(filepath.Join(dataDir, "artifacts"))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: artifact storage configuration is invalid: %v\n", err)

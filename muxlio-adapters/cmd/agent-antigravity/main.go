@@ -36,6 +36,9 @@ import (
 )
 
 func main() {
+	if adapter.ReportReleaseVersion(os.Args) {
+		return
+	}
 	if adapter.ProbeRequested(os.Args) {
 		checks := runnerChecks(resolveAntigravityCLI(), "--version")
 		checks[2] = antigravityAuthenticationCheck()

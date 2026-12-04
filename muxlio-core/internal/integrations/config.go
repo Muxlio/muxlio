@@ -33,7 +33,7 @@ type Status struct {
 	Changed   bool   `json:"changed"`
 }
 
-func (o Options) Path() (string, error) {
+func (o Options) scopeBase() (string, error) {
 	if o.Scope != "user" && o.Scope != "project" {
 		return "", fmt.Errorf("select --scope user or --scope project explicitly")
 	}
@@ -46,6 +46,14 @@ func (o Options) Path() (string, error) {
 	}
 	if resolved, err := filepath.EvalSymlinks(base); err == nil {
 		base = resolved
+	}
+	return base, nil
+}
+
+func (o Options) Path() (string, error) {
+	base, err := o.scopeBase()
+	if err != nil {
+		return "", err
 	}
 	switch o.Client {
 	case "claude":
@@ -188,23 +196,29 @@ func digest(v any) string {
 	return hex.EncodeToString(hash[:])
 }
 
-func checkWritePath(path string) error {
-	// Refuse symlink targets so setup never redirects a write into another scope.
-	for dir := path; ; dir = filepath.Dir(dir) {
+// checkWritePathWithin refuses symlink components on the path from path up to base
+// (inclusive). Limiting the walk avoids false positives on system paths such as
+// macOS /tmp while still catching scope redirects under the chosen base.
+func checkWritePathWithin(path, base string) error {
+	path = filepath.Clean(path)
+	base = filepath.Clean(base)
+	for dir := path; ; {
 		if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("refusing symlink in client config path")
 		}
-		if filepath.Dir(dir) == dir {
+		if dir == base {
 			break
 		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
 	}
 	return nil
 }
 
 func atomicWrite(path string, raw []byte) error {
-	if err := checkWritePath(path); err != nil {
-		return err
-	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
@@ -310,8 +324,12 @@ func Apply(o Options, action string) (Status, error) {
 	if readErr != nil && !os.IsNotExist(readErr) || !bytes.Equal(latest, d.raw) {
 		return s, fmt.Errorf("client config changed during setup; retry after the other writer finishes")
 	}
+	scope, err := o.scopeBase()
+	if err != nil {
+		return s, err
+	}
 	for _, target := range []string{path, receipt} {
-		if err := checkWritePath(target); err != nil {
+		if err := checkWritePathWithin(target, scope); err != nil {
 			return s, err
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -27,8 +28,14 @@ func cmdUpgrade(args []string, globalDataDir string, globalJSON bool) int {
 		dest = defaultRuntime()
 	}
 	absDest, err := filepath.Abs(dest)
-	if err == nil {
-		dest = absDest
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	dest = absDest
+	if err := checkRuntimeOwnership(dest); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
 
 	// Find build script
@@ -48,52 +55,43 @@ func cmdUpgrade(args []string, globalDataDir string, globalJSON bool) int {
 		return 1
 	}
 
-	if !*jsonOut {
-		fmt.Printf("Upgrading Muxlio in %s to version %s...\n", dest, CurrentVersion)
-	}
-
 	cmd := exec.Command("bash", buildScript, dest)
 	cmd.Dir = repoDir
-	cmd.Stdout = os.Stdout
+	cmd.Env = append(os.Environ(), "MUXLIO_REPORT_RELEASE_VERSION=1")
 	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "error: upgrade build failed: %v\n", err)
+	out, err := cmd.Output()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: upgrade failed: %v\n", err)
 		return 1
 	}
-
-	// Write version and upgrade timestamp
-	versionPath := filepath.Join(dest, "version")
-	_ = os.WriteFile(versionPath, []byte(fmt.Sprintf("%s\nupgraded=%s\n", CurrentVersion, time.Now().UTC().Format(time.RFC3339))), 0o644)
-
-	// Refresh env file
-	envScriptPath := filepath.Join(dest, "env")
-	_ = os.WriteFile(envScriptPath, []byte(posixEnvScript(dest)), 0o600)
-
+	version := strings.TrimSpace(string(out))
 	if *jsonOut {
-		out, _ := json.MarshalIndent(map[string]any{
-			"upgraded": true,
-			"version":  CurrentVersion,
-			"prefix":   dest,
-			"time":     time.Now().UTC().Format(time.RFC3339),
-		}, "", "  ")
-		fmt.Println(string(out))
+		if err := json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"upgraded": true, "version": version, "prefix": dest, "time": time.Now().UTC().Format(time.RFC3339),
+		}); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
 		return 0
 	}
-
-	fmt.Printf("\n✓ Upgrade complete! Installed version: %s\n", CurrentVersion)
-	fmt.Printf("  Binary:  %s/bin/muxlio\n", dest)
-	fmt.Printf("  Data:    %s/data (preserved)\n", dest)
-	fmt.Printf("  Shell:   source %s\n", envScriptPath)
+	fmt.Printf("Installed Muxlio %s in %s. Start the service with 'muxlio service start'.\n", version, dest)
 	return 0
 }
 
 func findRepoDir() string {
-	// Try checking current directory or parent directories for package.json + DESIGN.md
-	cwd, err := os.Getwd()
-	if err == nil {
-		dir := cwd
-		for i := 0; i < 5; i++ {
-			if fileExists(filepath.Join(dir, "package.json")) && fileExists(filepath.Join(dir, "DESIGN.md")) {
+	for _, start := range []func() (string, error){os.Getwd, func() (string, error) {
+		exe, err := os.Executable()
+		return filepath.Dir(exe), err
+	}} {
+		dir, err := start()
+		if err != nil {
+			continue
+		}
+		for {
+			module, _ := os.ReadFile(filepath.Join(dir, "muxlio-core", "go.mod"))
+			if strings.HasPrefix(string(module), "module github.com/muxlio/muxlio-core\n") &&
+				fileExists(filepath.Join(dir, "scripts", "build-release.sh")) &&
+				fileExists(filepath.Join(dir, "VERSION")) {
 				return dir
 			}
 			parent := filepath.Dir(dir)
@@ -101,16 +99,6 @@ func findRepoDir() string {
 				break
 			}
 			dir = parent
-		}
-	}
-	// Try checking relative to executable
-	if exe, err := os.Executable(); err == nil {
-		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-			exe = resolved
-		}
-		dir := filepath.Dir(filepath.Dir(exe))
-		if fileExists(filepath.Join(dir, "package.json")) && fileExists(filepath.Join(dir, "DESIGN.md")) {
-			return dir
 		}
 	}
 	return ""

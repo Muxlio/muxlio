@@ -19,6 +19,9 @@ import (
 )
 
 func main() {
+	if adapter.ReportReleaseVersion(os.Args) {
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--reconcile-accounting" {
 		if err := runCursorReconciliation(); err != nil {
 			fmt.Fprintln(os.Stderr, err)

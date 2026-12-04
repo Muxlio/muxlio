@@ -118,7 +118,7 @@ func TestLegacyTimingSchemaMigratesWithoutInventingValues(t *testing.T) {
 	if err = s.RecordExecutionAttempt(state.ExecutionAttempt{ID: "legacy", RunID: "r", ActivationID: "a", RetryNumber: 1, State: "succeeded"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, stmt := range []string{`ALTER TABLE execution_attempts DROP COLUMN execution_duration_ms`, `ALTER TABLE activations DROP COLUMN attempt_base`, `DROP TABLE worker_execution_timings`} {
+	for _, stmt := range []string{`ALTER TABLE execution_attempts DROP COLUMN execution_duration_ms`, `ALTER TABLE activations DROP COLUMN attempt_base`, `DROP TABLE worker_execution_timings`, `PRAGMA user_version=0`} {
 		if _, err = s.db.Exec(stmt); err != nil {
 			t.Fatal(err)
 		}

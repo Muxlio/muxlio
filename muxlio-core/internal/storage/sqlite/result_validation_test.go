@@ -58,6 +58,9 @@ func TestResultValidationSurvivesReopen(t *testing.T) {
 	if _, err := st.db.Exec(`ALTER TABLE execution_attempts DROP COLUMN result_json`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := st.db.Exec(`PRAGMA user_version=0`); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}

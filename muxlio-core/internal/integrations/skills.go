@@ -70,7 +70,7 @@ func InstallSkill(source, destination string) (SkillResult, error) {
 			return err
 		}
 		target := filepath.Join(destination, rel)
-		if err := checkWritePath(target); err != nil {
+		if err := checkWritePathWithin(target, destination); err != nil {
 			return err
 		}
 		files = append(files, skillFile{target, raw})
@@ -87,7 +87,7 @@ func InstallSkill(source, destination string) (SkillResult, error) {
 			if (file.target == entrypoint) != entryLast {
 				continue
 			}
-			if err := writeSkillFile(file.target, file.raw, &result); err != nil {
+			if err := writeSkillFile(destination, file.target, file.raw, &result); err != nil {
 				return result, err
 			}
 			result.Installed = append(result.Installed, file.target)
@@ -106,8 +106,8 @@ func skillFrontmatter(raw []byte) ([]byte, []byte, error) {
 	return nil, nil, fmt.Errorf("skill or rule requires YAML frontmatter")
 }
 
-func writeSkillFile(path string, raw []byte, result *SkillResult) error {
-	if err := checkWritePath(path); err != nil {
+func writeSkillFile(base, path string, raw []byte, result *SkillResult) error {
+	if err := checkWritePathWithin(path, base); err != nil {
 		return err
 	}
 	previous, err := os.ReadFile(path)
@@ -116,7 +116,7 @@ func writeSkillFile(path string, raw []byte, result *SkillResult) error {
 			return nil
 		}
 		backup := fmt.Sprintf("%s.muxlio-backup-%x", path, sha256.Sum256(previous))
-		if err := checkWritePath(backup); err != nil {
+		if err := checkWritePathWithin(backup, base); err != nil {
 			return err
 		}
 		if existing, err := os.ReadFile(backup); err == nil {
@@ -158,6 +158,9 @@ func InstallClientSkill(source, base, client, scope string) (SkillResult, error)
 	if !filepath.IsAbs(base) || (scope != "user" && scope != "project") {
 		return result, fmt.Errorf("skill scope directory must be absolute and scope must be user or project")
 	}
+	if resolved, err := filepath.EvalSymlinks(base); err == nil {
+		base = resolved
+	}
 	var destination string
 	rule := ""
 	switch client {
@@ -188,14 +191,21 @@ func InstallClientSkill(source, base, client, scope string) (SkillResult, error)
 	default:
 		return result, fmt.Errorf("unsupported skill client %q", client)
 	}
+	if destination != "" {
+		if err := checkWritePathWithin(destination, base); err != nil {
+			return result, err
+		}
+	}
+	if rule != "" {
+		if err := checkWritePathWithin(rule, base); err != nil {
+			return result, err
+		}
+	}
 	result, err := InstallSkill(source, destination)
 	if err != nil {
 		return result, err
 	}
 	if rule != "" {
-		if err := checkWritePath(rule); err != nil {
-			return result, err
-		}
 		previous, err := os.ReadFile(rule)
 		if err == nil || os.IsNotExist(err) {
 			// Manual invocation avoids attaching orchestration to trivial requests.
@@ -216,7 +226,7 @@ func InstallClientSkill(source, base, client, scope string) (SkillResult, error)
 				return result, err
 			}
 			raw := []byte("---\n" + string(header) + "\n---\n" + strings.ReplaceAll(string(body), "(references/", "(../muxlio/references/"))
-			if err := writeSkillFile(rule, raw, &result); err != nil {
+			if err := writeSkillFile(base, rule, raw, &result); err != nil {
 				return result, err
 			}
 		} else if err != nil {
@@ -238,16 +248,28 @@ func InstallClientSkill(source, base, client, scope string) (SkillResult, error)
 		if path == destination {
 			continue
 		}
+		if resolved, err := filepath.EvalSymlinks(path); err == nil {
+			path = resolved
+		}
 		if _, err := os.Lstat(path); os.IsNotExist(err) {
 			continue
 		} else if err != nil {
 			return result, err
 		}
-		if err := checkWritePath(path); err != nil {
+		scope := base
+		if codex := os.Getenv("CODEX_HOME"); filepath.IsAbs(codex) {
+			if resolved, err := filepath.EvalSymlinks(codex); err == nil {
+				codex = resolved
+			}
+			if rel, err := filepath.Rel(codex, path); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				scope = codex
+			}
+		}
+		if err := checkWritePathWithin(path, scope); err != nil {
 			return result, err
 		}
 		archive := filepath.Join(base, ".muxlio-skill-backups")
-		if err := checkWritePath(archive); err != nil {
+		if err := checkWritePathWithin(archive, base); err != nil {
 			return result, err
 		}
 		if err := os.MkdirAll(archive, 0700); err != nil {

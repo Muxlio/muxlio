@@ -270,12 +270,7 @@ func leaseTimestamp(t time.Time) string {
 
 // Normalize old RFC3339Nano values before any lease predicate can run. Only
 // lease timestamps change; unrelated timestamp encodings remain untouched.
-func normalizeLeaseTimestamps(db *sql.DB) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+func normalizeLeaseTimestamps(tx *sql.Tx) error {
 	rows, err := tx.Query(`SELECT activation_id,lease_until FROM assignments WHERE lease_until NOT GLOB '????-??-??T??:??:??.?????????Z'`)
 	if err != nil {
 		return err
@@ -305,5 +300,5 @@ func normalizeLeaseTimestamps(db *sql.DB) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }

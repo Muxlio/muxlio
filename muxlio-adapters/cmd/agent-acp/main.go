@@ -32,6 +32,9 @@ func defaultProgram() string {
 }
 
 func main() {
+	if adapter.ReportReleaseVersion(os.Args) {
+		return
+	}
 	if adapter.ProbeRequested(os.Args) {
 		// ACP has no standard version/login-status command. Do not invent one or
 		// claim authentication was verified. Negotiation happens before prompting.

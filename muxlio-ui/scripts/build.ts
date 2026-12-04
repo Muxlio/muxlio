@@ -22,7 +22,8 @@ import { join, relative, dirname } from "node:path";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const source = join(root, "src");
-const destination = join(root, "dist");
+const releaseDestination = process.env.MUXLIO_UI_BUILD_DIR;
+const destination = releaseDestination || join(root, "dist");
 const fixtures = join(root, "test", ".generated");
 // Compile static component templates into the TypeScript browser build.
 const componentDirectory = join(source, "components");
@@ -91,9 +92,11 @@ for (const config of [
     { stdio: "inherit" },
   );
 }
-await rm(fixtures, { recursive: true, force: true });
-await mkdir(fixtures, { recursive: true });
-await rm(destination, { recursive: true, force: true });
+if (!releaseDestination) {
+  await rm(fixtures, { recursive: true, force: true });
+  await mkdir(fixtures, { recursive: true });
+  await rm(destination, { recursive: true, force: true });
+}
 await mkdir(destination, { recursive: true });
 async function build(directory) {
   for (const entry of await readdir(directory, { withFileTypes: true })) {
@@ -158,87 +161,101 @@ async function build(directory) {
     }
   }
 }
-await build(source);
-// Existing regression fixtures load scripts independently. Supply their shared
-// component dependencies without exposing generated fixtures to the HTTP server.
-const componentFiles = [
-  "template",
-  "view-template",
-  "feedback",
-  "execution-metadata",
-  "data-display",
-  "pagination",
-  "run-table",
-  "accounting-card",
-  "fields",
-  "form-dialog",
-];
-const componentExports = [
-  "componentBody",
-  "componentEscape",
-  "renderNotice",
-  "renderPlaceholder",
-  "renderStatusBadge",
-  "renderAttemptStatus",
-  "renderExecutionMetadata",
-  "renderDefinitionRow",
-  "renderSmallContent",
-  "renderViewTemplate",
-  "viewValue",
-  "renderComponent",
-  "renderEmptyState",
-  "renderDataTable",
-  "renderMetricCard",
-  "renderSummaryCards",
-  "renderPagination",
-  "renderRunTable",
-  "renderAccountingCard",
-  "renderInputField",
-  "renderTextField",
-  "openFormDialog",
-];
-const componentFixture =
-  "(function(){\n" +
-  stripTypeScriptTypes(registrySource) +
-  "\n" +
-  (
-    await Promise.all(
-      componentFiles.map((name) =>
-        readFile(join(fixtures, "components", name + ".js"), "utf8"),
-      ),
-    )
-  ).join("\n") +
-  "\nObject.assign(globalThis,{" +
-  componentExports.join(",") +
-  "});\n})();\n";
-await writeFile(join(fixtures, "components.js"), componentFixture);
-for (const name of [
-  "core",
-  "workspace",
-  "usage-summary",
-  "operations-hub",
-  "inspector",
-  "operations",
-  "live",
-  "transcript",
-  "analytics",
-  "markdown",
-]) {
-  const path = join(fixtures, name + ".js");
-  await writeFile(path, componentFixture + (await readFile(path, "utf8")));
+if (!releaseDestination) {
+  await build(source);
+  // Existing regression fixtures load scripts independently. Supply their shared
+  // component dependencies without exposing generated fixtures to the HTTP server.
+  const componentFiles = [
+    "template",
+    "view-template",
+    "feedback",
+    "execution-metadata",
+    "data-display",
+    "pagination",
+    "run-table",
+    "accounting-card",
+    "fields",
+    "form-dialog",
+  ];
+  const componentExports = [
+    "componentBody",
+    "componentEscape",
+    "renderNotice",
+    "renderPlaceholder",
+    "renderStatusBadge",
+    "renderAttemptStatus",
+    "renderExecutionMetadata",
+    "renderDefinitionRow",
+    "renderSmallContent",
+    "renderViewTemplate",
+    "viewValue",
+    "renderComponent",
+    "renderEmptyState",
+    "renderDataTable",
+    "renderMetricCard",
+    "renderSummaryCards",
+    "renderPagination",
+    "renderRunTable",
+    "renderAccountingCard",
+    "renderInputField",
+    "renderTextField",
+    "openFormDialog",
+  ];
+  const componentFixture =
+    "(function(){\n" +
+    stripTypeScriptTypes(registrySource) +
+    "\n" +
+    (
+      await Promise.all(
+        componentFiles.map((name) =>
+          readFile(join(fixtures, "components", name + ".js"), "utf8"),
+        ),
+      )
+    ).join("\n") +
+    "\nObject.assign(globalThis,{" +
+    componentExports.join(",") +
+    "});\n})();\n";
+  await writeFile(join(fixtures, "components.js"), componentFixture);
+  for (const name of [
+    "core",
+    "workspace",
+    "usage-summary",
+    "operations-hub",
+    "inspector",
+    "operations",
+    "live",
+    "transcript",
+    "analytics",
+    "markdown",
+  ]) {
+    const path = join(fixtures, name + ".js");
+    await writeFile(path, componentFixture + (await readFile(path, "utf8")));
+  }
 }
 
 // Production JavaScript is emitted by the TypeScript compiler. Individual
 // stripped scripts above are retained for existing source-extraction fixtures.
 execFileSync(
   process.execPath,
-  [compiler, "-p", join(root, "tsconfig.build.json")],
+  [
+    compiler,
+    "-p",
+    join(root, "tsconfig.build.json"),
+    "--outFile",
+    join(destination, "app.js"),
+  ],
   { stdio: "inherit" },
 );
 
 execFileSync(
   process.execPath,
-  [compiler, "-p", join(root, "tsconfig.canvas.json")],
+  [
+    compiler,
+    "-p",
+    join(root, "tsconfig.canvas.json"),
+    "--outFile",
+    join(destination, "canvas.js"),
+  ],
   { stdio: "inherit" },
 );
 // Reuse the workbench navigation so both pages keep identical links and icons.
@@ -282,7 +299,7 @@ await writeFile(
 
 execFileSync(
   process.execPath,
-  [compiler, "-p", join(root, "tsconfig.server.json")],
+  [compiler, "-p", join(root, "tsconfig.server.json"), "--outDir", destination],
   { stdio: "inherit" },
 );
 await rename(join(destination, "server.js"), join(destination, "server.mjs"));
@@ -302,3 +319,9 @@ await writeFile(
     )
   ).join("\n"),
 );
+
+if (releaseDestination) {
+  const version = process.env.MUXLIO_UI_RELEASE_VERSION;
+  if (!version) throw new Error("Missing UI release version");
+  await writeFile(join(destination, "version"), version + "\n");
+}

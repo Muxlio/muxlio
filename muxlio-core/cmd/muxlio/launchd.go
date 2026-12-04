@@ -70,7 +70,9 @@ func cmdServerInstall(args []string) int {
 		fmt.Fprintf(os.Stderr, "error: determining binary path: %v\n", err)
 		return 1
 	}
-	execPath, _ = filepath.EvalSymlinks(execPath)
+	if resolved, err := filepath.EvalSymlinks(execPath); err == nil {
+		execPath = filepath.Join(installationPrefix(resolved), "bin", filepath.Base(resolved))
+	}
 	home := os.Getenv("HOME")
 	if home == "" {
 		fmt.Fprintln(os.Stderr, "error: $HOME is not set")

@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"regexp"
@@ -16,6 +17,18 @@ import (
 const ProbeFlag = "--muxlio-probe"
 
 func ProbeRequested(args []string) bool { return len(args) == 2 && args[1] == ProbeFlag }
+
+// ReleaseVersion is stamped by the release build.
+var ReleaseVersion = "dev"
+
+// ReportReleaseVersion handles the installer query without probing the runner.
+func ReportReleaseVersion(args []string) bool {
+	if len(args) != 2 || args[1] != "--muxlio-release-version" {
+		return false
+	}
+	fmt.Println(ReleaseVersion)
+	return true
+}
 
 func RunProbe(checks ...contract.ProbeCheck) {
 	result := contract.ProbeResult{Ready: true}

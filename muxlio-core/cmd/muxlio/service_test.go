@@ -331,12 +331,16 @@ func TestServiceRemoteLifecycle(t *testing.T) {
 }
 
 func TestServiceRestart(t *testing.T) {
-	t.Run("queued", func(t *testing.T) { testServiceRestartCapacity(t, 0, false) })
-	t.Run("graceful", func(t *testing.T) { testServiceRestartCapacity(t, 3, false) })
-	t.Run("forced", func(t *testing.T) { testServiceRestartCapacity(t, 3, true) })
+	t.Run("queued", func(t *testing.T) { testServiceRestartCapacity(t, 0, false, false) })
+	t.Run("graceful", func(t *testing.T) { testServiceRestartCapacity(t, 3, false, false) })
+	t.Run("forced", func(t *testing.T) { testServiceRestartCapacity(t, 3, true, false) })
 }
 
-func testServiceRestartCapacity(t *testing.T, capacity int, force bool) {
+func TestReleaseActivationDrainsActiveRun(t *testing.T) {
+	testServiceRestartCapacity(t, 3, false, true)
+}
+
+func testServiceRestartCapacity(t *testing.T, capacity int, force, upgrade bool) {
 	root := t.TempDir()
 	adapters := filepath.Join(root, "installed", "libexec", "muxlio", "adapters")
 	workspace := filepath.Join(root, "authorized-workspace")
@@ -511,6 +515,10 @@ func testServiceRestartCapacity(t *testing.T, capacity int, force bool) {
 			return err == nil
 		})
 	}
+	versionPath := filepath.Join(runtimeDir, "version")
+	if upgrade {
+		write(versionPath, "old", 0600)
+	}
 	if capacity > 0 && !force {
 		type restartResult struct {
 			out []byte
@@ -518,6 +526,23 @@ func testServiceRestartCapacity(t *testing.T, capacity int, force bool) {
 		}
 		restarted := make(chan restartResult, 1)
 		go func() {
+			if upgrade {
+				lock, err := lockServiceForRelease(runtimeDir)
+				if err != nil {
+					restarted <- restartResult{err: err}
+					return
+				}
+				stage, err := os.MkdirTemp(runtimeDir, ".muxlio-stage.")
+				if err == nil {
+					err = os.WriteFile(filepath.Join(stage, "version"), []byte("new"), 0600)
+				}
+				if err == nil {
+					err = activateRelease(runtimeDir, stage, "", []string{"version"}, nil)
+				}
+				lock.Close()
+				restarted <- restartResult{err: err}
+				return
+			}
 			out, err := runCLI("restart")
 			restarted <- restartResult{out, err}
 		}()
@@ -561,6 +586,11 @@ func testServiceRestartCapacity(t *testing.T, capacity int, force bool) {
 		if err != nil || resp.StatusCode != http.StatusServiceUnavailable || !bytes.Contains(body, []byte("MUXLIO_SERVICE_DRAINING")) {
 			t.Fatalf("drain admission: status=%d body=%s err=%v", resp.StatusCode, body, err)
 		}
+		if upgrade {
+			if version, err := os.ReadFile(versionPath); err != nil || string(version) != "old" {
+				t.Fatalf("release switched before the active run finished: %q, %v", version, err)
+			}
+		}
 		write(releasePath, "", 0600)
 		completed := <-restarted
 		out, err = completed.out, completed.err
@@ -570,16 +600,28 @@ func testServiceRestartCapacity(t *testing.T, capacity int, force bool) {
 	if err != nil {
 		t.Fatalf("service restart (warm): %v: %s", err, out)
 	}
-	expected := "(graceful)"
-	if force {
-		expected = "(forced)"
-	}
-	if !bytes.Contains(out, []byte(expected)) {
-		t.Fatalf("expected restart outcome %s: %s", expected, out)
-	}
+	if upgrade {
+		if version, err := os.ReadFile(versionPath); err != nil || string(version) != "new" {
+			t.Fatalf("release did not switch after draining: %q, %v", version, err)
+		}
+		if receipt, err := os.ReadFile(filepath.Join(runtimeDir, "service.shutdown")); err != nil || string(receipt) != fmt.Sprintf("%d graceful", oldPID) {
+			t.Fatalf("missing graceful drain receipt: %q, %v", receipt, err)
+		}
+		if out, err := runCLI("start"); err != nil {
+			t.Fatalf("start after upgrade: %v: %s", err, out)
+		}
+	} else {
+		expected := "(graceful)"
+		if force {
+			expected = "(forced)"
+		}
+		if !bytes.Contains(out, []byte(expected)) {
+			t.Fatalf("expected restart outcome %s: %s", expected, out)
+		}
 
-	if !bytes.Contains(out, []byte("service started")) {
-		t.Fatalf("restart should start replacement service: %s", out)
+		if !bytes.Contains(out, []byte("service started")) {
+			t.Fatalf("restart should start replacement service: %s", out)
+		}
 	}
 	waitHealthy()
 	secondRaw, err := os.ReadFile(pidPath)

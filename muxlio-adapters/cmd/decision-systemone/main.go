@@ -33,6 +33,9 @@ const (
 )
 
 func main() {
+	if adapter.ReportReleaseVersion(os.Args) {
+		return
+	}
 	if adapter.ProbeRequested(os.Args) {
 		probe()
 		return

@@ -67,6 +67,9 @@ func (p *preview) String() string {
 }
 
 func main() {
+	if adapter.ReportReleaseVersion(os.Args) {
+		return
+	}
 	if adapter.ProbeRequested(os.Args) {
 		adapter.RunProbe(contract.ProbeCheck{Name: contract.ProbeVersion, Passed: true, Message: "direct process runner version 1"}, contract.ProbeCheck{Name: contract.ProbeBackend, Passed: true, Message: "host process execution; sandbox backend unavailable"})
 		return

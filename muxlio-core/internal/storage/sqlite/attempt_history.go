@@ -10,12 +10,7 @@ import (
 // Archive displaced scheduling rows in the write transaction that replaces
 // them. The request moves with the dispatch so late receipts can still be
 // validated against the original envelope.
-func installAttemptHistory(db *sql.DB) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+func installAttemptHistory(tx *sql.Tx) error {
 	for _, stmt := range []string{
 		`CREATE TABLE IF NOT EXISTS dispatch_history (
 			assignment_id TEXT NOT NULL, attempt_id TEXT NOT NULL, run_id TEXT NOT NULL,
@@ -49,7 +44,7 @@ func installAttemptHistory(db *sql.DB) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // LookupCompletionAssignment can recognize a retired worker for receipt replay.

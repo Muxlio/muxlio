@@ -80,6 +80,25 @@ This builds the current `main` branch and installs the CLI, MCP server, adapters
 and web UI. Homebrew handles the build dependencies; you do not clone the repo.
 Install and sign in to the agent CLIs your workflows will use separately.
 
+### Upgrade
+
+For a Homebrew installation, upgrade with Homebrew. For a self-contained
+installation, run `bash scripts/upgrade.sh` from the target source checkout
+or use `muxlio upgrade --prefix /path/to/runtime`. The source installer
+builds and checks the full release before draining the service. It keeps
+configuration, credentials, data, and user-installed adapters in place.
+Stop any separately launched workers or UI processes that use the installation
+before upgrading.
+
+After activation, run `muxlio service start` with your usual configuration.
+If the upgrade is interrupted, rerun it from the target checkout. The active
+release changes only after the bundle is ready.
+
+Keep an explicit database backup before a destructive migration. Muxlio checks
+the database schema before activation and at startup. To recover from an
+incompatible database, use a compatible release or restore a matching backup
+with the service stopped.
+
 ## Start with your own workflow
 
 With Muxlio installed, initialize the workspace where work should happen:

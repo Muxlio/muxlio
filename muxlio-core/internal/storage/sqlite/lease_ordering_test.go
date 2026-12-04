@@ -65,6 +65,9 @@ func TestLeaseTimestampOrdering(t *testing.T) {
 							if _, err := s.db.Exec(`UPDATE assignments SET lease_until=?`, deadline.UTC().Format(time.RFC3339Nano)); err != nil {
 								t.Fatal(err)
 							}
+							if _, err := s.db.Exec(`PRAGMA user_version=0`); err != nil {
+								t.Fatal(err)
+							}
 							if err := s.Close(); err != nil {
 								t.Fatal(err)
 							}
@@ -191,6 +194,9 @@ func TestLeaseTimestampUpgrade(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	}
+	if _, err := s.db.Exec(`PRAGMA user_version=0`); err != nil {
+		t.Fatal(err)
 	}
 	for reopen := 0; reopen < 2; reopen++ {
 		if err := s.Close(); err != nil {

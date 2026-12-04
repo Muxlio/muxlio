@@ -80,7 +80,7 @@ func loadServiceConfig(path string) (serviceConfig, error) {
 	if resolved, e := filepath.EvalSymlinks(exe); e == nil {
 		exe = resolved
 	}
-	prefix := filepath.Dir(filepath.Dir(exe))
+	prefix := installationPrefix(exe)
 	c := serviceConfig{WorkerCapacity: 1, RuntimeDir: root, Addr: "127.0.0.1:7600", Adapters: filepath.Join(prefix, "libexec", "muxlio", "adapters"), UI: filepath.Join(prefix, "share", "muxlio", "ui")}
 	if path == "" {
 		path = os.Getenv("MUXLIO_CONFIG")
@@ -470,6 +470,10 @@ func writeServiceShutdownStatus(runtimeDir string, graceful bool) {
 // stopRunningService stops the coordinator for c.RuntimeDir. When requireRunning
 // is false, a missing or stale PID is treated as success (for restart).
 func stopRunningService(c serviceConfig, requireRunning bool) int {
+	return stopService(c, requireRunning, false)
+}
+
+func stopService(c serviceConfig, requireRunning, requireGraceful bool) int {
 	pidPath := filepath.Join(c.RuntimeDir, "service.pid")
 	raw, err := os.ReadFile(pidPath)
 	if err != nil {
@@ -560,6 +564,10 @@ func stopRunningService(c serviceConfig, requireRunning bool) int {
 				status = "graceful"
 			case fmt.Sprintf("%d forced", pid):
 				status = "forced"
+			}
+			if requireGraceful && status != "graceful" {
+				fmt.Fprintf(os.Stderr, "service stopped (%s); upgrade requires a graceful drain\n", status)
+				return 1
 			}
 			fmt.Printf("service stopped (%s)\n", status)
 			return 0

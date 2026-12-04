@@ -39,6 +39,9 @@ import (
 )
 
 func main() {
+	if adapter.ReportReleaseVersion(os.Args) {
+		return
+	}
 	if adapter.ProbeRequested(os.Args) {
 		adapter.RunProbe(runnerChecks(resolveKiroCLI(), "whoami")...)
 		return

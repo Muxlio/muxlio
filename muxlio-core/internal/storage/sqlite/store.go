@@ -204,10 +204,6 @@ var schemaStmts = []string{
 	`CREATE INDEX IF NOT EXISTS idx_protected_effects_run_profile ON protected_effects(run_id, profile_name, state)`,
 	`CREATE INDEX IF NOT EXISTS idx_protected_effects_caller_profile ON protected_effects(caller_id, profile_name, state)`,
 	`CREATE TABLE IF NOT EXISTS exclusive_resources (resource_key TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, activation_id TEXT NOT NULL)`,
-	`PRAGMA journal_mode = WAL`,
-	`PRAGMA busy_timeout = 5000`,
-	`PRAGMA foreign_keys = ON`,
-	`PRAGMA synchronous = NORMAL`,
 	`CREATE TABLE IF NOT EXISTS admission_config (id INTEGER PRIMARY KEY CHECK(id=1), config_json TEXT NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS admission_reservations (activation_id TEXT PRIMARY KEY, slots INTEGER NOT NULL, executor TEXT NOT NULL, operator_key TEXT NOT NULL, provider_key TEXT NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS admission_turns (run_id TEXT PRIMARY KEY, turn INTEGER NOT NULL)`,
@@ -389,19 +385,69 @@ type Store struct {
 
 // Open opens or creates a coordinator database at path.
 func Open(path string) (*Store, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("muxlio: creating data dir: %w", err)
 	}
-	dsn := "file:" + filepath.ToSlash(path) + "?_pragma=busy_timeout(5000)"
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", sqliteDSN(path, "rwc"))
 	if err != nil {
 		return nil, fmt.Errorf("muxlio: opening sqlite: %w", err)
 	}
 	db.SetMaxOpenConns(1)
-	for _, stmt := range schemaStmts {
+	if err := initializeSchema(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Store{db: db}, nil
+}
+
+func initializeSchema(db *sql.DB) error {
+	version, err := compatibleSchemaVersion(db)
+	if err != nil {
+		return err
+	}
+	for _, stmt := range []string{
+		`PRAGMA journal_mode = WAL`,
+		`PRAGMA busy_timeout = 5000`,
+		`PRAGMA foreign_keys = ON`,
+		`PRAGMA synchronous = NORMAL`,
+	} {
 		if _, err := db.Exec(stmt); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("muxlio: applying sqlite schema: %w", err)
+			return err
+		}
+	}
+	if version == schemaVersion {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	version, err = compatibleSchemaVersion(tx)
+	if err != nil {
+		return err
+	}
+	if version == schemaVersion {
+		return nil
+	}
+	if err := migrateSchemaV1(tx); err != nil {
+		return fmt.Errorf("muxlio: migrating SQLite schema from %d to 1: %w", version, err)
+	}
+	if _, err := tx.Exec(`PRAGMA user_version = 1`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Version 1 upgrades existing unversioned stores using additive changes.
+func migrateSchemaV1(tx *sql.Tx) error {
+	for _, stmt := range schemaStmts {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("applying sqlite schema: %w", err)
 		}
 	}
 	// Older databases predate the assignment identity columns.
@@ -469,9 +515,8 @@ func Open(path string) (*Store, error) {
 		`ALTER TABLE schedule_fires ADD COLUMN trigger_kind TEXT NOT NULL DEFAULT 'scheduled'`,
 		`ALTER TABLE schedule_fires ADD COLUMN reason TEXT NOT NULL DEFAULT ''`,
 	} {
-		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumn(err) {
-			db.Close()
-			return nil, fmt.Errorf("muxlio: migrating sqlite schema: %w", err)
+		if _, err := tx.Exec(stmt); err != nil && !isDuplicateColumn(err) {
+			return fmt.Errorf("muxlio: migrating sqlite schema: %w", err)
 		}
 	}
 	for _, stmt := range []string{
@@ -482,28 +527,24 @@ func Open(path string) (*Store, error) {
 		`CREATE INDEX IF NOT EXISTS idx_runs_discovery_state ON runs(state,` + runTimestamp("created_at") + `,id)`,
 		`CREATE INDEX IF NOT EXISTS idx_trigger_deliveries_event_id ON trigger_deliveries(trigger_id, event_id, state, timestamp)`,
 	} {
-		if _, err := db.Exec(stmt); err != nil {
-			db.Close()
-			return nil, err
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
 		}
 	}
-	if _, err := db.Exec(`UPDATE executor_unavailability
+	if _, err := tx.Exec(`UPDATE executor_unavailability
 		SET retry_at=strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+1 hour'), retry_source=?
 		WHERE reason=? AND retry_source='' AND (retry_at IS NULL OR
 			julianday(retry_at)>julianday(updated_at, '+1 hour'))`,
 		state.RetrySourceCooldown, contract.AvailabilityQuotaExhausted); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("muxlio: migrating executor quota cooldowns: %w", err)
+		return fmt.Errorf("muxlio: migrating executor quota cooldowns: %w", err)
 	}
-	if err := installAttemptHistory(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("muxlio: migrating attempt history: %w", err)
+	if err := installAttemptHistory(tx); err != nil {
+		return fmt.Errorf("muxlio: migrating attempt history: %w", err)
 	}
-	if err := normalizeLeaseTimestamps(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("muxlio: migrating lease timestamps: %w", err)
+	if err := normalizeLeaseTimestamps(tx); err != nil {
+		return fmt.Errorf("muxlio: migrating lease timestamps: %w", err)
 	}
-	return &Store{db: db}, nil
+	return nil
 }
 
 func isDuplicateColumn(err error) bool {
