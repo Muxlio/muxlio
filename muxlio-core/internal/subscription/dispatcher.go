@@ -32,6 +32,10 @@ const (
 	hookBusyDeferral = 5 * time.Second
 )
 
+// errHookSlotBusy distinguishes internal hook-slot contention from a hook
+// return value so reserved errors cannot bypass MaxRetries.
+var errHookSlotBusy = errors.New("muxlio: local hook slot busy")
+
 // Run delivers independently of workflow execution. Persistence failures are
 // retried on the next poll; cursors advance only after durable enqueue.
 func (d *Dispatcher) Run(ctx context.Context) {
@@ -176,7 +180,7 @@ func (d *Dispatcher) Tick(ctx context.Context, now time.Time) error {
 		}
 		// A stuck hook from an earlier cancelled attempt holds the single local
 		// slot; that is internal contention, not a receiver failure.
-		if errors.Is(err, ErrLocalHookBusy) {
+		if errors.Is(err, errHookSlotBusy) {
 			if d.deferred == nil {
 				d.deferred = map[string]time.Time{}
 			}
@@ -222,7 +226,7 @@ func (d *Dispatcher) deliver(ctx context.Context, sub Subscription, record Deliv
 		select {
 		case d.hookBusy <- struct{}{}:
 		default:
-			return ErrLocalHookBusy
+			return errHookSlotBusy
 		}
 		done := make(chan error, 1)
 		go func() {
@@ -238,6 +242,9 @@ func (d *Dispatcher) deliver(ctx context.Context, sub Subscription, record Deliv
 		}()
 		select {
 		case err := <-done:
+			if errors.Is(err, ErrLocalHookBusy) {
+				return fmt.Errorf("local hook must not return %v", ErrLocalHookBusy)
+			}
 			return err
 		case <-ctx.Done():
 			return ctx.Err()

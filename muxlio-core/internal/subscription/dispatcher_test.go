@@ -405,6 +405,35 @@ func TestHookBusyAfterCancelDoesNotConsumeRetry(t *testing.T) {
 	close(release)
 }
 
+func TestHookBusyReturnCannotBypassMaxRetries(t *testing.T) {
+	s, err := sqlite.Open(filepath.Join(t.TempDir(), "hook-busy-sentinel.db"))
+	must(t, err)
+	defer s.Close()
+	sub := definition("local:busy-return")
+	must(t, s.CreateSubscription(sub))
+	must(t, s.EnqueueDelivery(subscription.Delivery{
+		ID: "one", SubscriptionID: sub.ID, State: subscription.StatePending, MaxRetries: 0,
+	}))
+	d := subscription.Dispatcher{Store: s, Events: s, Hooks: map[string]subscription.Hook{
+		"busy-return": func(context.Context, []byte, string) error { return subscription.ErrLocalHookBusy },
+	}}
+	now := time.Now().UTC()
+	must(t, d.Tick(context.Background(), now))
+	record, err := s.GetDelivery("one")
+	must(t, err)
+	if record.Attempts != 1 || record.State != subscription.StateDeadLetter {
+		t.Fatalf("hook busy sentinel bypassed retry budget: %+v", record)
+	}
+	for tick := 0; tick < 5; tick++ {
+		must(t, d.Tick(context.Background(), now.Add(time.Duration(tick+2)*time.Hour)))
+	}
+	record, err = s.GetDelivery("one")
+	must(t, err)
+	if record.Attempts != 1 || record.State != subscription.StateDeadLetter {
+		t.Fatalf("repeated ticks retried dead-lettered delivery: %+v", record)
+	}
+}
+
 func TestBusyHookDeliveriesDoNotStarveWebhooks(t *testing.T) {
 	s, err := sqlite.Open(filepath.Join(t.TempDir(), "starve.db"))
 	must(t, err)
