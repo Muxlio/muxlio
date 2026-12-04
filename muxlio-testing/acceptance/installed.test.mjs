@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, writeFile, cp, rm, realpath } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir, release } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:http';
@@ -14,6 +14,8 @@ const profile = process.env.MUXLIO_ACCEPTANCE_PROFILE;
 const clients = selectProfiles(profile);
 const source = process.env.MUXLIO_ACCEPTANCE_PREFIX;
 assert.ok(source, 'Build a release and set MUXLIO_ACCEPTANCE_PREFIX (acceptance is separate from unit CI)');
+// Keep links relative to the copied prefix and replace flat files when upgrading.
+const copyRelease = (from, to) => execFileSync('cp', ['-RPf', `${resolve(from)}/.`, to]);
 const delay = ms => new Promise(r => setTimeout(r, ms));
 function activation(skill, client) {
   assert.match(skill, client.projectOnly ? /alwaysApply: false/ : /name: muxlio/, 'client-configuration: skill activation metadata');
@@ -64,7 +66,8 @@ for (const client of clients) for (const scope of client.projectOnly ? ['project
     const home = join(root, 'home');
     const runtime = join(root, 'runtime');
     const stub = join(root, 'fixture-bin');
-    await Promise.all([cp(resolve(process.env.MUXLIO_ACCEPTANCE_UPGRADE_FROM ?? source), prefix, { recursive: true }), mkdir(workspace), mkdir(home), mkdir(stub)]);
+    copyRelease(process.env.MUXLIO_ACCEPTANCE_UPGRADE_FROM ?? source, prefix);
+    await Promise.all([mkdir(workspace), mkdir(home), mkdir(stub)]);
     // Pin Cursor's skill capability discovery independently of ambient installs.
     await writeFile(join(stub, 'cursor'), `#!/bin/sh\nprintf '%s\\n' '${client.version}'\n`, { mode: 0o700 });
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('MUXLIO_') && !['HOME', 'CODEX_HOME'].includes(key)));
@@ -192,7 +195,7 @@ for (const client of clients) for (const scope of client.projectOnly ? ['project
     stop();
     // Reinstall the release over the existing prefix, then rerun setup/repair.
     // This is a same-version upgrade; version-to-version probes are opt-in.
-    await cp(resolve(source), prefix, { recursive: true });
+    copyRelease(source, prefix);
     cli('init', '--client', client.name, '--scope', scope, '--data-dir', runtime, '--workspace', workspace);
     assert.equal(await readFile(configPath, 'utf8'), installed, 'upgrade: registration changed');
     // An upgrade may update instructions while preserving discovery/activation.

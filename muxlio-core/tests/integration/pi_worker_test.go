@@ -350,6 +350,7 @@ func testPiSessionAfterRestart(t *testing.T, executor *workers.ScriptExecutor, a
 		server := httptest.NewServer(api.NewWorkerProtocolHandler(coordinator))
 		workerCtx, cancel := context.WithCancel(ctx)
 		done := make(chan error, 1)
+		started := time.Now()
 		go func() {
 			done <- workers.RunRemoteWorker(workerCtx, workers.RemoteWorkerConfig{
 				CoordinatorURL: server.URL, WorkerID: workerID, Capacity: 1,
@@ -366,7 +367,25 @@ func testPiSessionAfterRestart(t *testing.T, executor *workers.ScriptExecutor, a
 			}
 			server.Close()
 		})
-		return coordinator, stop
+		t.Cleanup(stop)
+		// Workspace authorization requires a registered owner. Wait for this
+		// worker's registration even if the previous instance is still stored.
+		for {
+			registered, err := store.ListWorkers(started)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, worker := range registered {
+				if worker.ID == workerID {
+					return coordinator, stop
+				}
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("Pi session worker did not register: %v", ctx.Err())
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
 	}
 	coordinator, stopWorker := startWorker(store, executor)
 	defer stopWorker()

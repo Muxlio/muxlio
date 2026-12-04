@@ -100,6 +100,10 @@ func cmdWorkerStart(coordinator, workerID, capabilities, capacityArg, adaptersDi
 	if dataDir == "" {
 		dataDir = filepath.Join(os.Getenv("HOME"), ".muxlio")
 	}
+	if err := checkRuntimeActivation(dataDir); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	release, lockErr := holdReleaseResource(adaptersDir, releaseAdapterDir)
 	if lockErr != nil {
 		fmt.Fprintln(os.Stderr, lockErr)

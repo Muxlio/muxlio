@@ -717,6 +717,10 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 			return 1
 		}
 	}
+	if err := checkRuntimeActivation(dataDir); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	if config != nil {
 		for _, resource := range []struct{ dir, path string }{
 			{config.Adapters, releaseAdapterDir},

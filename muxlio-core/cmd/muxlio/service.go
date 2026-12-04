@@ -215,6 +215,10 @@ func cmdServiceStart(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	if err := checkServiceRuntimeActivation(c); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	if err := validateListenConfig(c.Addr, c.TLSCert, c.TLSKey); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
@@ -347,6 +351,10 @@ func cmdServiceStartRun(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	if err := checkServiceRuntimeActivation(c); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	if c.Token == "" {
 		if c.TokenFile != "" {
 			if raw, readErr := os.ReadFile(c.TokenFile); readErr == nil {
@@ -443,6 +451,10 @@ func cmdServiceRestart(args []string) int {
 	}
 	c, err := loadServiceConfig(*path)
 	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if err := checkServiceRuntimeActivation(c); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}

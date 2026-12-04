@@ -20,7 +20,9 @@ func integrationBinary() string {
 		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 			exe = resolved
 		}
-		candidate := filepath.Join(filepath.Dir(exe), "muxlio-mcp")
+		// Store the public entry point so registrations follow activation.
+		executableDir := filepath.Dir(exe)
+		candidate := filepath.Join(installationPrefix(exe), filepath.Base(executableDir), "muxlio-mcp")
 		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
 			return candidate
 		}

@@ -26,6 +26,12 @@ func compatibleSchemaVersion(db interface{ QueryRow(string, ...any) *sql.Row }) 
 	return version, nil
 }
 
+// CurrentSchemaVersion returns the schema version that this release supports.
+// Backups with a higher schema version cannot be restored by this release.
+func CurrentSchemaVersion() int {
+	return schemaVersion
+}
+
 // CheckCompatibility verifies an existing coordinator database without migrating
 // it or opening a coordinator epoch. A missing database is valid for a fresh install.
 func CheckCompatibility(path string) error {

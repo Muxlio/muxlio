@@ -56,6 +56,7 @@ Usage:
   muxlio env [--shell bash|zsh|fish]                  Display or export environment configuration
   muxlio doctor [--server URL]                        Run installation and environment health checks
   muxlio upgrade [--prefix dir]                       Upgrade Muxlio runtime from source repository
+  muxlio runtime backup|verify|restore|activate        Manage offline runtime recovery
   muxlio server start|install                         Start or install the coordinator server
   muxlio worker start --workspace dir                 Connect an outbound remote worker (auto-detects capabilities)
   muxlio service start [--config path]                Start supervised coordinator, worker and UI (background)
@@ -405,6 +406,9 @@ func main() {
 
 	case "test-event":
 		os.Exit(cmdTestEvent(forwardRemoteFlags(args[1:], serverFlag, tokenFlag, tokenFileFlag), dataDir))
+
+	case "runtime":
+		os.Exit(cmdRuntime(args[1:], dataDir))
 
 	case "service":
 		os.Exit(cmdService(args[1:]))
@@ -812,6 +816,11 @@ func cmdRun(planPath, inputPath, fakeConfigPath, adaptersDir, dataDir, workspace
 	// If --server is provided, compile locally and submit to the remote coordinator.
 	if serverArg != "" {
 		return cmdRunRemote(ctx, planPath, inputPath, dataDir, workspaceID, serverArg, tokenFlagVal, tokenFileFlagVal, jsonOut)
+	}
+
+	if err := checkRuntimeActivation(dataDir); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
 
 	p, err := loadPlan(planPath)

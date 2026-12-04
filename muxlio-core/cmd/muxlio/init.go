@@ -281,15 +281,28 @@ func cmdInit(args []string, globalDataDir string, globalJSON bool) int {
 	}
 	skillInstalledPaths := []string{}
 	skillPreservedPaths := []string{}
-	if source := getSkillDir(root); source != "" {
-		result, err := integrations.InstallSkill(source, filepath.Join(root, "skills"))
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "error: runtime skill:", err)
-			return 1
+	runtimeRelease, err := currentRelease(root)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error: locating runtime release:", err)
+		return 1
+	}
+	skillRoot := root
+	if runtimeRelease != "" {
+		skillRoot = runtimeRelease
+	}
+	if source := getSkillDir(skillRoot); source != "" {
+		// The release installer already published the runtime skill for a
+		// managed prefix. Init only needs to copy it into client discovery.
+		if runtimeRelease == "" {
+			result, err := integrations.InstallSkill(source, filepath.Join(root, "skills"))
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "error: runtime skill:", err)
+				return 1
+			}
+			skillInstalledPaths = append(skillInstalledPaths, result.Installed...)
+			skillPreservedPaths = append(skillPreservedPaths, result.Preserved...)
 		}
-		skillInstalledPaths = append(skillInstalledPaths, result.Installed...)
-		skillPreservedPaths = append(skillPreservedPaths, result.Preserved...)
-		result, err = integrations.InstallClientSkill(source, instructionBase, *agent, *scope)
+		result, err := integrations.InstallClientSkill(source, instructionBase, *agent, *scope)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "error: client skill:", err)
 			return 1
@@ -428,7 +441,9 @@ func getSkillDir(root string) string {
 		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 			exe = resolved
 		}
-		candidates = append(candidates, filepath.Join(installationPrefix(exe), "share", "muxlio", "skills"))
+		// Use the bundle beside the resolved executable. The public prefix
+		// of a versioned install contains per-file forwarding links.
+		candidates = append(candidates, filepath.Join(filepath.Dir(filepath.Dir(exe)), "share", "muxlio", "skills"))
 	}
 	candidates = append(candidates, filepath.Join(root, "share", "muxlio", "skills"))
 	// Discover source checkouts by their core module.
