@@ -254,6 +254,7 @@ func (m *Manager) EnsureRunEnvironment(ctx context.Context, run *state.Run, gene
 	}
 
 	if ctx.Err() != nil {
+		_ = m.cleanupEnvironment(context.Background(), env.ID, false)
 		return nil, ctx.Err()
 	}
 	if env.ProfileRevision != profRev {
@@ -337,6 +338,7 @@ func (m *Manager) EnsureRunEnvironment(ctx context.Context, run *state.Run, gene
 		})
 		if cErr != nil {
 			if ctx.Err() != nil {
+				_ = m.cleanupEnvironment(context.Background(), env.ID, false)
 				return nil, ctx.Err()
 			}
 			env.LastError = cErr.Error()
@@ -364,6 +366,7 @@ func (m *Manager) EnsureRunEnvironment(ctx context.Context, run *state.Run, gene
 	for {
 		if waitCtx.Err() != nil {
 			if ctx.Err() != nil {
+				_ = m.cleanupEnvironment(context.Background(), env.ID, false)
 				return nil, ctx.Err()
 			}
 			env.LastError = "sandbox worker failed readiness verification within timeout"
