@@ -1,0 +1,1 @@
+{"model":"jev-latest-20261201","answers":{"is_bug":{"type":"noul","noul":0.9439},"category":{"type":"choice","choice":"bug","probabilities":{"bug":0.9548,"feature":0.0058,"performance":0.0052,"unknown":0.0342}},"severity":{"type":"refusal"}},"usage":{"input_tokens":390,"output_tokens":8}}

@@ -1,0 +1,1 @@
+{"id":"gen-dec-01JDOCEXAMPLE","model":"typesafe/jev-1.14","provider":"TypeSafe","answers":{"is_bug":{"type":"noul","noul":0.94,"confidence":0.92},"category":{"type":"choice","choice":"bug"},"severity":{"type":"score","score":2.25},"safety_check":{"type":"refusal"}},"usage":{"prompt_tokens":450,"completion_tokens":0,"total_tokens":450,"cost":0.000225}}

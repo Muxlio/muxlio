@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/muxlio/muxlio-adapters/contract"
 )
@@ -63,11 +64,11 @@ func (r *Request) decodeResponse(reader io.Reader) (Output, error) {
 	}
 	for key, dst := range map[string]*string{"model": &out.ReportedModel, "provider": &out.UpstreamProvider, "id": &out.RequestID} {
 		value, present := fields[key]
-		if !present {
+		if !present || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
 			continue
 		}
 		text, ok := nonblank(value)
-		if !ok {
+		if !ok || len(text) > 512 || strings.ContainsFunc(text, unicode.IsControl) {
 			return Output{}, fmt.Errorf("invalid decision response metadata")
 		}
 		if r.protocol == OpenRouter || (key == "model" && r.protocol == TypeSafe) {

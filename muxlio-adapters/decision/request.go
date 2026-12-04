@@ -247,3 +247,19 @@ func (r *Request) Encode() ([]byte, error) {
 
 // Model returns the effective model selected for the invocation.
 func (r *Request) Model() string { return r.wire.Model }
+
+// InputStrings returns the question instruction strings from the wire request.
+// These are values the adapter sends to the provider and that should not be
+// reflected back in provider-reported metadata without sanitization.
+func (r *Request) InputStrings() []string {
+	if r == nil {
+		return nil
+	}
+	out := make([]string, 0, len(r.wire.Questions))
+	for _, q := range r.wire.Questions {
+		if q.Instructions != "" {
+			out = append(out, q.Instructions)
+		}
+	}
+	return out
+}

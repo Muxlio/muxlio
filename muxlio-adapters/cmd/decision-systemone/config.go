@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"net/netip"
@@ -26,9 +25,7 @@ type configuration struct {
 }
 
 type providerRouting struct {
-	Only           []string `json:"only,omitempty"`
-	Order          []string `json:"order,omitempty"`
-	Ignore         []string `json:"ignore,omitempty"`
+	Only           []string `json:"only"`
 	AllowFallbacks bool     `json:"allow_fallbacks"`
 }
 
@@ -94,35 +91,42 @@ func loadConfiguration() (configuration, error) {
 		return cfg, errors.New("invalid decision authentication mode")
 	}
 
-	if raw := os.Getenv("DECISION_OPENROUTER_ROUTING"); raw != "" {
+	if os.Getenv("DECISION_OPENROUTER_ROUTING") != "" {
+		return cfg, errors.New("invalid decision provider routing configuration")
+	}
+	if raw := os.Getenv("DECISION_OPENROUTER_UPSTREAMS"); raw != "" {
 		if cfg.provider.Protocol != decision.OpenRouter {
 			return cfg, errors.New("invalid decision provider routing configuration")
 		}
-		cfg.routing = &providerRouting{}
-		if !validRouting(raw, cfg.routing) {
-			return cfg, errors.New("invalid decision provider routing configuration")
+		upstreams, err := parseOpenRouterUpstreams(raw)
+		if err != nil {
+			return cfg, err
 		}
+		cfg.routing = &providerRouting{Only: upstreams, AllowFallbacks: false}
 	}
 	return cfg, nil
 }
 
-func validRouting(raw string, routing *providerRouting) bool {
-	if len(raw) > 16<<10 || decision.ValidateJSON([]byte(raw)) != nil || !strings.HasPrefix(strings.TrimSpace(raw), "{") {
-		return false
+func parseOpenRouterUpstreams(raw string) ([]string, error) {
+	if len(raw) > 16<<10 || decision.ValidateJSON([]byte(raw)) != nil || !strings.HasPrefix(strings.TrimSpace(raw), "[") {
+		return nil, errors.New("invalid decision provider routing configuration")
 	}
-	decoder := json.NewDecoder(bytes.NewBufferString(raw))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(routing) != nil || routing.AllowFallbacks {
-		return false
+	var items []json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &items); err != nil || len(items) == 0 {
+		return nil, errors.New("invalid decision provider routing configuration")
 	}
-	for _, list := range [][]string{routing.Only, routing.Order, routing.Ignore} {
-		for _, slug := range list {
-			if !providerSlug.MatchString(slug) {
-				return false
-			}
+	upstreams := make([]string, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for _, item := range items {
+		var slug string
+		if err := json.Unmarshal(item, &slug); err != nil || strings.TrimSpace(slug) == "" ||
+			strings.TrimSpace(slug) != slug || !providerSlug.MatchString(slug) || seen[slug] {
+			return nil, errors.New("invalid decision provider routing configuration")
 		}
+		seen[slug] = true
+		upstreams = append(upstreams, slug)
 	}
-	return true
+	return upstreams, nil
 }
 
 func (cfg configuration) validateModel(model string) error {

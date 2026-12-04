@@ -35,6 +35,7 @@ func configure(t *testing.T, endpoint string) {
 	for key, value := range map[string]string{
 		"DECISION_PROVIDER": "typesafe", "DECISION_ENDPOINT": endpoint, "DECISION_MODEL": "test-model",
 		"DECISION_AUTH_MODE": "none", "DECISION_CREDENTIAL_ENV": "", "DECISION_OPENROUTER_ROUTING": "",
+		"DECISION_OPENROUTER_UPSTREAMS": "",
 	} {
 		t.Setenv(key, value)
 	}
@@ -110,7 +111,7 @@ func TestPOSTWithVerifiedTLS(t *testing.T) {
 	t.Setenv("DECISION_AUTH_MODE", "bearer")
 	t.Setenv("DECISION_CREDENTIAL_ENV", "SYSTEMONE_TEST_TOKEN")
 	t.Setenv("SYSTEMONE_TEST_TOKEN", "private-token")
-	t.Setenv("DECISION_OPENROUTER_ROUTING", `{"only":["vendor"]}`)
+	t.Setenv("DECISION_OPENROUTER_UPSTREAMS", `["vendor"]`)
 	input := strings.Replace(requestJSON, `"provider":"typesafe"`, `"provider":"openrouter","model":"override"`, 1)
 
 	if result := invoke(input, decisionClient()); result.Error == "" || requests.Load() != 0 {

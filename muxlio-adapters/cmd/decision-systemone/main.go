@@ -122,10 +122,17 @@ func run(ctx context.Context, stdin io.Reader, client *http.Client) contract.Res
 	if err != nil || len(body) > maxRequestBytes {
 		return failure("decision request could not be encoded within the size limit")
 	}
-	return postDecision(ctx, client, cfg, invocation, body, token, req.Secrets)
+	// Collect sensitive input strings that must not be reflected in provider metadata.
+	// These include the token, explicit secrets, question instructions (sent to the
+	// provider in the wire body), and the executor task name.
+	sensitiveInputs := invocation.InputStrings()
+	if req.Task != "" {
+		sensitiveInputs = append(sensitiveInputs, req.Task)
+	}
+	return postDecision(ctx, client, cfg, invocation, body, token, req.Secrets, sensitiveInputs)
 }
 
-func postDecision(ctx context.Context, client *http.Client, cfg configuration, invocation *decision.Request, body []byte, token string, secrets map[string]string) contract.Result {
+func postDecision(ctx context.Context, client *http.Client, cfg configuration, invocation *decision.Request, body []byte, token string, secrets map[string]string, sensitiveInputs []string) contract.Result {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.endpoint.String(), io.NopCloser(bytes.NewReader(body)))
 	if err != nil {
 		return failure("invalid decision HTTP request")
@@ -162,17 +169,44 @@ func postDecision(ctx context.Context, client *http.Client, cfg configuration, i
 		return failure("invalid decision provider response")
 	}
 	output := result.Outputs[decision.OutputPort].(decision.Output)
-	// Remote metadata is free-form and can echo arbitrary input or credentials.
-	output.ReportedModel, output.UpstreamProvider, output.RequestID = "", "", ""
-	// Remaining strings are bounded by the authored answers. Reject credential
-	// reflections there too, including credentials embedded in authored labels.
+	// Strip any provider-reported metadata fields (reportedModel, upstreamProvider,
+	// requestId) that contain a credential or any sensitive input string (question
+	// instructions, task). These fields are optional; callers must not rely on them
+	// for correctness.
+	metadataContainsSensitive := func(s string) bool {
+		if containsCredential(s, token, secrets) {
+			return true
+		}
+		for _, input := range sensitiveInputs {
+			if input != "" && strings.Contains(s, input) {
+				return true
+			}
+		}
+		return false
+	}
+	if metadataContainsSensitive(output.ReportedModel) {
+		output.ReportedModel = ""
+	}
+	if metadataContainsSensitive(output.UpstreamProvider) {
+		output.UpstreamProvider = ""
+	}
+	if metadataContainsSensitive(output.RequestID) {
+		output.RequestID = ""
+	}
+	// Bound output strings and reject any credential reflection in answers,
+	// including in authored labels (choice keys, score legend, criteria values).
+	answersEncoded, err := json.Marshal(output.Answers)
+	var answersValue any
+	if err != nil || contract.DecodeJSON(answersEncoded, &answersValue) != nil {
+		return failure("invalid decision output")
+	}
+	if containsCredential(answersValue, token, secrets) {
+		return failure("decision output contains a protected value")
+	}
 	encoded, err := json.Marshal(output)
 	var value any
 	if err != nil || contract.DecodeJSON(encoded, &value) != nil {
 		return failure("invalid decision output")
-	}
-	if containsCredential(value, token, secrets) {
-		return failure("decision output contains a protected value")
 	}
 	result.Outputs[decision.OutputPort] = value
 	return result
