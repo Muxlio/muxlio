@@ -20,10 +20,9 @@ import (
 
 func decisionSystemOneFixture() conformancetest.Fixture {
 	return conformancetest.Fixture{
-		Executor:         "decision-systemone",
-		Binary:           "decision-systemone",
-		UsageUnavailable: true,
-		Lifecycle:        decisionSystemOneLifecycle,
+		Executor:  "decision-systemone",
+		Binary:    "decision-systemone",
+		Lifecycle: decisionSystemOneLifecycle,
 	}
 }
 
@@ -37,7 +36,7 @@ const decisionRequest = `{
   "outputs":{"decision":{"mime":"application/json"}}
 }`
 
-const decisionAnswer = `{"answers":{"check":{"type":"noul","noul":0.75}}}`
+const decisionAnswer = `{"answers":{"check":{"type":"noul","noul":0.75}},"usage":{"input_tokens":120,"output_tokens":30}}`
 
 func decisionSystemOneLifecycle(t *testing.T, binary string, m *contract.AdapterManifest) {
 	t.Helper()
@@ -48,6 +47,9 @@ func decisionSystemOneLifecycle(t *testing.T, binary string, m *contract.Adapter
 	}
 	if m.ProbeVersion == "" {
 		t.Error("decision-systemone must declare probeVersion")
+	}
+	if !m.Supports(contract.CapabilityUsage) {
+		t.Error("decision-systemone must declare usage capability")
 	}
 
 	invokeBinary := func(env map[string]string, input string, args ...string) ([]byte, int) {
@@ -134,6 +136,22 @@ func decisionSystemOneLifecycle(t *testing.T, binary string, m *contract.Adapter
 		}
 		if result.Outputs == nil || result.Outputs["decision"] == nil {
 			t.Fatal("missing decision output")
+		}
+		if result.Accounting == nil || !result.Accounting.Final {
+			t.Fatal("success must return final per-attempt accounting")
+		}
+		if _, err := contract.CanonicalAccounting(*result.Accounting); err != nil {
+			t.Fatalf("accounting must be canonical: %v", err)
+		}
+		if len(result.Accounting.Entries) != 1 || result.Accounting.Entries[0].Tokens == nil {
+			t.Fatal("expected token entry from provider usage")
+		}
+		tokens := result.Accounting.Entries[0].Tokens
+		if tokens.Input.Collected == nil || string(tokens.Input.Collected.Value) != "120" {
+			t.Fatalf("input tokens = %v, want 120", tokens.Input)
+		}
+		if tokens.Output.Collected == nil || string(tokens.Output.Collected.Value) != "30" {
+			t.Fatalf("output tokens = %v, want 30", tokens.Output)
 		}
 	})
 

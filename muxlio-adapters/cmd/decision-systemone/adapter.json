@@ -4,5 +4,8 @@
   "executor": "decision-systemone",
   "executorVersion": "1",
   "requiresHostExecution": true,
-  "probeVersion": "1"
+  "probeVersion": "1",
+  "capabilities": {
+    "usage": true
+  }
 }
