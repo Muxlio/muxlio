@@ -129,6 +129,7 @@ func (e *Engine) reconcileEffect(req workers.ExecuteRequest, a state.ExecutionAt
 		a.State, a.FinishedAt = "failed", time.Now()
 		a.Failure = diagnostic.Redact(workers.RedactSecrets(result.Error, req.Secrets))
 		a.OperationRef, a.AwaitReconciliationReason = result.RemoteTask, ""
+		a.Result = &state.AttemptResult{AutomaticRetryStopped: true}
 		if err := e.store.RecordExecutionAttempt(a); err != nil {
 			return workers.ExecuteResult{}, false, err
 		}

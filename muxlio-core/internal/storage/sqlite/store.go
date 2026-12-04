@@ -277,7 +277,7 @@ var schemaStmts = []string{
 	`CREATE TABLE IF NOT EXISTS input_requests (run_id TEXT NOT NULL, request_id TEXT NOT NULL, activation_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, schema_json TEXT, expires_at TEXT, permissions_json TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'pending', response_json TEXT, responder_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, fulfilled_at TEXT, idempotency_key TEXT NOT NULL DEFAULT '', PRIMARY KEY(run_id, request_id), FOREIGN KEY(run_id) REFERENCES runs(id))`,
 	`CREATE INDEX IF NOT EXISTS idx_input_requests_run ON input_requests(run_id, state)`,
 	`CREATE TABLE IF NOT EXISTS log_chunks (run_id TEXT NOT NULL, activation_id TEXT NOT NULL, stream TEXT NOT NULL, seq INTEGER NOT NULL, data BLOB NOT NULL, timestamp TEXT NOT NULL, PRIMARY KEY(activation_id,stream,seq), FOREIGN KEY(run_id) REFERENCES runs(id))`,
-	`CREATE TABLE IF NOT EXISTS execution_attempts (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, activation_id TEXT NOT NULL, retry_number INTEGER NOT NULL, executor TEXT NOT NULL, state TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT NOT NULL, failure TEXT NOT NULL DEFAULT '', execution_duration_ms INTEGER, accounting_json TEXT, accounting_revision INTEGER NOT NULL DEFAULT 0, accounting_final INTEGER NOT NULL DEFAULT 0, accounting_hash TEXT, accounting_assignment TEXT, accounting_generation INTEGER, remote_accounting_revision TEXT, remote_accounting_hash TEXT, operation_attempt_id TEXT NOT NULL DEFAULT '', operation_action TEXT NOT NULL DEFAULT '', auth_revision TEXT NOT NULL DEFAULT '', FOREIGN KEY(run_id) REFERENCES runs(id))`,
+	`CREATE TABLE IF NOT EXISTS execution_attempts (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, activation_id TEXT NOT NULL, retry_number INTEGER NOT NULL, executor TEXT NOT NULL, state TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT NOT NULL, failure TEXT NOT NULL DEFAULT '', execution_duration_ms INTEGER, accounting_json TEXT, accounting_revision INTEGER NOT NULL DEFAULT 0, accounting_final INTEGER NOT NULL DEFAULT 0, accounting_hash TEXT, accounting_assignment TEXT, accounting_generation INTEGER, remote_accounting_revision TEXT, remote_accounting_hash TEXT, operation_attempt_id TEXT NOT NULL DEFAULT '', operation_action TEXT NOT NULL DEFAULT '', auth_revision TEXT NOT NULL DEFAULT '', retry_not_before TEXT, FOREIGN KEY(run_id) REFERENCES runs(id))`,
 	`CREATE TABLE IF NOT EXISTS worker_execution_timings (attempt_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, run_id TEXT NOT NULL, activation_id TEXT NOT NULL, worker_id TEXT NOT NULL, duration_ms INTEGER CHECK(duration_ms>=0), PRIMARY KEY(attempt_id,assignment_id,generation))`,
 	`CREATE INDEX IF NOT EXISTS idx_execution_attempts_run ON execution_attempts(run_id, activation_id, retry_number)`,
 	`CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL, published_at TEXT)`,
@@ -493,6 +493,9 @@ func migrateSchemaV1(tx *sql.Tx) error {
 		// Wall time of successful worker process/invocation start; distinct from admit started_at.
 		`ALTER TABLE execution_attempts ADD COLUMN worker_started_at TEXT`,
 		`ALTER TABLE execution_attempts ADD COLUMN auth_revision TEXT NOT NULL DEFAULT ''`,
+		// Absolute earliest dispatch time for the automatic retry after a
+		// failed attempt; persisted once so restarts cannot restart backoff.
+		`ALTER TABLE execution_attempts ADD COLUMN retry_not_before TEXT`,
 		`ALTER TABLE trigger_deliveries ADD COLUMN dedup_until TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE trigger_deliveries ADD COLUMN original_delivery_id INTEGER`,
 		`ALTER TABLE trigger_deliveries ADD COLUMN body_digest TEXT NOT NULL DEFAULT ''`,
@@ -1914,7 +1917,7 @@ func (s *Store) RecordExecutionAttempt(a state.ExecutionAttempt) error {
 		}
 		operationRefJSON = string(raw)
 	}
-	_, err = tx.Exec(`INSERT INTO execution_attempts(id,run_id,activation_id,retry_number,executor,state,started_at,finished_at,failure,result_json,execution_duration_ms,effect,idempotency_key,operation_ref_json,await_reconciliation_reason,accounting_json,accounting_revision,accounting_final,accounting_hash,operation_attempt_id,operation_action,worker_started_at,auth_revision) VALUES(?,?,?,?,?,?,?,?,?,?,COALESCE((SELECT SUM(duration_ms) FROM worker_execution_timings WHERE attempt_id=?),?),?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,finished_at=excluded.finished_at,failure=excluded.failure,result_json=COALESCE(excluded.result_json,execution_attempts.result_json),execution_duration_ms=COALESCE((SELECT SUM(duration_ms) FROM worker_execution_timings WHERE attempt_id=excluded.id),excluded.execution_duration_ms,execution_attempts.execution_duration_ms),effect=COALESCE(NULLIF(execution_attempts.effect,''),excluded.effect),idempotency_key=COALESCE(NULLIF(execution_attempts.idempotency_key,''),excluded.idempotency_key),operation_ref_json=COALESCE(excluded.operation_ref_json,execution_attempts.operation_ref_json),await_reconciliation_reason=CASE WHEN excluded.state IN ('failed','succeeded','cancelled','resolved') THEN excluded.await_reconciliation_reason WHEN excluded.await_reconciliation_reason<>'' THEN excluded.await_reconciliation_reason ELSE execution_attempts.await_reconciliation_reason END,accounting_json=COALESCE(excluded.accounting_json,execution_attempts.accounting_json),accounting_revision=CASE WHEN excluded.accounting_revision>execution_attempts.accounting_revision THEN excluded.accounting_revision ELSE execution_attempts.accounting_revision END,accounting_final=MAX(execution_attempts.accounting_final,excluded.accounting_final),accounting_hash=COALESCE(excluded.accounting_hash,execution_attempts.accounting_hash),operation_attempt_id=COALESCE(NULLIF(execution_attempts.operation_attempt_id,''),excluded.operation_attempt_id),operation_action=COALESCE(NULLIF(execution_attempts.operation_action,''),excluded.operation_action),worker_started_at=COALESCE(execution_attempts.worker_started_at,excluded.worker_started_at),auth_revision=COALESCE(NULLIF(execution_attempts.auth_revision,''),excluded.auth_revision)`, a.ID, a.RunID, a.ActivationID, a.RetryNumber, a.Executor, a.State, rfc3339(a.StartedAt), rfc3339(a.FinishedAt), a.Failure, resultJSON, a.ID, a.ExecutionDurationMS, a.Effect, a.IdempotencyKey, operationRefJSON, a.AwaitReconciliationReason, accountingJSON, accountingRevision, accountingFinal, accountingHash, a.OperationAttemptID, a.OperationAction, optionalRFC3339(a.WorkerStartedAt), a.AuthRevision)
+	_, err = tx.Exec(`INSERT INTO execution_attempts(id,run_id,activation_id,retry_number,executor,state,started_at,finished_at,failure,result_json,execution_duration_ms,effect,idempotency_key,operation_ref_json,await_reconciliation_reason,accounting_json,accounting_revision,accounting_final,accounting_hash,operation_attempt_id,operation_action,worker_started_at,auth_revision,retry_not_before) VALUES(?,?,?,?,?,?,?,?,?,?,COALESCE((SELECT SUM(duration_ms) FROM worker_execution_timings WHERE attempt_id=?),?),?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,finished_at=excluded.finished_at,failure=excluded.failure,result_json=COALESCE(excluded.result_json,execution_attempts.result_json),execution_duration_ms=COALESCE((SELECT SUM(duration_ms) FROM worker_execution_timings WHERE attempt_id=excluded.id),excluded.execution_duration_ms,execution_attempts.execution_duration_ms),effect=COALESCE(NULLIF(execution_attempts.effect,''),excluded.effect),idempotency_key=COALESCE(NULLIF(execution_attempts.idempotency_key,''),excluded.idempotency_key),operation_ref_json=COALESCE(excluded.operation_ref_json,execution_attempts.operation_ref_json),await_reconciliation_reason=CASE WHEN excluded.state IN ('failed','succeeded','cancelled','resolved') THEN excluded.await_reconciliation_reason WHEN excluded.await_reconciliation_reason<>'' THEN excluded.await_reconciliation_reason ELSE execution_attempts.await_reconciliation_reason END,accounting_json=COALESCE(excluded.accounting_json,execution_attempts.accounting_json),accounting_revision=CASE WHEN excluded.accounting_revision>execution_attempts.accounting_revision THEN excluded.accounting_revision ELSE execution_attempts.accounting_revision END,accounting_final=MAX(execution_attempts.accounting_final,excluded.accounting_final),accounting_hash=COALESCE(excluded.accounting_hash,execution_attempts.accounting_hash),operation_attempt_id=COALESCE(NULLIF(execution_attempts.operation_attempt_id,''),excluded.operation_attempt_id),operation_action=COALESCE(NULLIF(execution_attempts.operation_action,''),excluded.operation_action),worker_started_at=COALESCE(execution_attempts.worker_started_at,excluded.worker_started_at),auth_revision=COALESCE(NULLIF(execution_attempts.auth_revision,''),excluded.auth_revision),retry_not_before=COALESCE(execution_attempts.retry_not_before,excluded.retry_not_before)`, a.ID, a.RunID, a.ActivationID, a.RetryNumber, a.Executor, a.State, rfc3339(a.StartedAt), rfc3339(a.FinishedAt), a.Failure, resultJSON, a.ID, a.ExecutionDurationMS, a.Effect, a.IdempotencyKey, operationRefJSON, a.AwaitReconciliationReason, accountingJSON, accountingRevision, accountingFinal, accountingHash, a.OperationAttemptID, a.OperationAction, optionalRFC3339(a.WorkerStartedAt), a.AuthRevision, optionalRFC3339(a.RetryNotBefore))
 	if err != nil {
 		return err
 	}
@@ -1947,6 +1950,9 @@ func (s *Store) RecordExecutionAttempt(a state.ExecutionAttempt) error {
 	}
 	if a.AwaitReconciliationReason != "" {
 		payload["awaitReconciliationReason"] = a.AwaitReconciliationReason
+	}
+	if a.RetryNotBefore != nil {
+		payload["retryNotBefore"] = a.RetryNotBefore
 	}
 	if err := appendEvent(tx, a.RunID, state.EventExecutionAttempt, a.ActivationID, payload); err != nil {
 		return err
@@ -2036,7 +2042,7 @@ func (s *Store) listExecutionAttemptPage(runID, activationID string, offset, lim
 func (s *Store) listExecutionAttemptPageOrdered(runID, activationID string, offset, limit int, details bool, attemptID string, analyticsOrder bool) ([]state.ExecutionAttempt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	query := `SELECT id,run_id,activation_id,retry_number,executor,state,started_at,finished_at,failure,result_json,execution_duration_ms,effect,idempotency_key,operation_ref_json,await_reconciliation_reason,accounting_json,operation_attempt_id,operation_action,worker_started_at,COALESCE((SELECT COALESCE(workspace_id,json_extract(NULLIF(plan_json,''),'$.workspaceId')) FROM runs WHERE runs.id=execution_attempts.run_id),''),auth_revision FROM execution_attempts WHERE run_id=?`
+	query := `SELECT id,run_id,activation_id,retry_number,executor,state,started_at,finished_at,failure,result_json,execution_duration_ms,effect,idempotency_key,operation_ref_json,await_reconciliation_reason,accounting_json,operation_attempt_id,operation_action,worker_started_at,COALESCE((SELECT COALESCE(workspace_id,json_extract(NULLIF(plan_json,''),'$.workspaceId')) FROM runs WHERE runs.id=execution_attempts.run_id),''),auth_revision,retry_not_before FROM execution_attempts WHERE run_id=?`
 	args := []any{runID}
 	if activationID != "" {
 		query += ` AND activation_id=?`
@@ -2073,7 +2079,8 @@ func (s *Store) listExecutionAttemptPageOrdered(runID, activationID string, offs
 		var resultJSON, accountingJSON sql.NullString
 		var execDuration sql.NullInt64
 		var operationRefJSON, effect, idempotencyKey, awaitReconciliation sql.NullString
-		if err := rows.Scan(&a.ID, &a.RunID, &a.ActivationID, &a.RetryNumber, &a.Executor, &a.State, &started, &finished, &a.Failure, &resultJSON, &execDuration, &effect, &idempotencyKey, &operationRefJSON, &awaitReconciliation, &accountingJSON, &a.OperationAttemptID, &a.OperationAction, &workerStarted, &a.WorkspaceID, &a.AuthRevision); err != nil {
+		var retryNotBefore sql.NullString
+		if err := rows.Scan(&a.ID, &a.RunID, &a.ActivationID, &a.RetryNumber, &a.Executor, &a.State, &started, &finished, &a.Failure, &resultJSON, &execDuration, &effect, &idempotencyKey, &operationRefJSON, &awaitReconciliation, &accountingJSON, &a.OperationAttemptID, &a.OperationAction, &workerStarted, &a.WorkspaceID, &a.AuthRevision, &retryNotBefore); err != nil {
 			return nil, err
 		}
 		a.StartedAt, err = time.Parse(time.RFC3339Nano, started)
@@ -2121,6 +2128,13 @@ func (s *Store) listExecutionAttemptPageOrdered(runID, activationID string, offs
 		}
 		if awaitReconciliation.Valid {
 			a.AwaitReconciliationReason = awaitReconciliation.String
+		}
+		if retryNotBefore.Valid && retryNotBefore.String != "" {
+			t, parseErr := time.Parse(time.RFC3339Nano, retryNotBefore.String)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			a.RetryNotBefore = &t
 		}
 		if err != nil {
 			return nil, err

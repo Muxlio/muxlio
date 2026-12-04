@@ -10,13 +10,13 @@ import (
 )
 
 func TestRetryDelayThrottlingAndBounds(t *testing.T) {
-	if got := retryDelay(&RetryPolicy{}, 1, errors.New("HTTP 429 rate limit")); got != time.Second {
+	if got := retryDelay(&RetryPolicy{}, 1, errors.New("HTTP 429 rate limit"), nil); got != time.Second {
 		t.Fatalf("throttle delay=%v", got)
 	}
-	if got := retryDelay(&RetryPolicy{BackoffSeconds: 2, MaxBackoffSeconds: 5}, 20, errors.New("failed")); got != 5*time.Second {
+	if got := retryDelay(&RetryPolicy{BackoffSeconds: 2, MaxBackoffSeconds: 5}, 20, errors.New("failed"), nil); got != 5*time.Second {
 		t.Fatalf("bounded delay=%v", got)
 	}
-	if got := retryDelay(&RetryPolicy{}, 1, errors.New("ordinary failure")); got != 0 {
+	if got := retryDelay(&RetryPolicy{}, 1, errors.New("ordinary failure"), nil); got != 0 {
 		t.Fatalf("unexpected delay=%v", got)
 	}
 }

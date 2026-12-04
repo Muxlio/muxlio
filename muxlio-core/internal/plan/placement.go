@@ -85,7 +85,9 @@ func (e *Engine) executorAdmissionBlock(executor string, node *Node) (*state.Exe
 	if store == nil || executor == "" || workers.IsAnyAgent(executor) {
 		return nil, nil
 	}
-	now := time.Now()
+	// The injected clock keeps admission blocks consistent with the durable
+	// retry eligibility under deterministic tests.
+	now := e.clock()
 	if workerID := e.knownAvailabilityWorkerID(); workerID != "" {
 		u, err := store.GetExecutorUnavailability(state.ExecutorBinding{WorkerID: workerID, Executor: executor})
 		if err != nil {

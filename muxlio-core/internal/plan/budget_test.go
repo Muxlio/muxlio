@@ -396,3 +396,42 @@ func budgetAccounting(kind, value string, estimated bool) *contract.Accounting {
 	}
 	return &contract.Accounting{Revision: 1, Final: true, Entries: []contract.AccountingEntry{entry}, Coverage: []contract.MeterCoverage{{Key: key, State: "complete"}}}
 }
+
+// TestRecoveredRetryRespectsExhaustedRunBudget restarts a run whose hard
+// attempt budget is already consumed: the ineligible retry is never paced
+// and never dispatched.
+func TestRecoveredRetryRespectsExhaustedRunBudget(t *testing.T) {
+	store := state.New()
+	id := activationID("run", nil, "node")
+	finished := time.Now().UTC()
+	for i := 1; i <= 2; i++ {
+		if err := store.RecordExecutionAttempt(state.ExecutionAttempt{
+			ID: logicalAttemptID(id, i), RunID: "run", ActivationID: id, RetryNumber: i,
+			State: "failed", Failure: fmt.Sprintf("failure %d", i), Executor: "primary", Effect: "retryable",
+			FinishedAt: finished, StartedAt: finished, RetryNotBefore: retryNotBeforePtr(finished.Add(time.Hour)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	limit := 2
+	start := finished
+	clock := &manualClock{now: start}
+	exec := &scriptedExecutor{}
+	sleeper := &recordingSleeper{clock: clock}
+	e := newRetryEngine(store, exec, clock, sleeper)
+	e.plan.Limits = &RunLimits{MaxAttempts: &limit}
+	node := &Node{ID: "node", Executor: "primary", Retry: &RetryPolicy{MaxAttempts: 4, Effect: "retryable", BackoffSeconds: 60}}
+	_, err := e.executeExecute("run", node, nil, &EvalContext{})
+	if err == nil || !strings.Contains(err.Error(), "maxAttempts") {
+		t.Fatalf("err = %v, want the hard attempt budget to stop the recovered run", err)
+	}
+	if got := sleeper.waited(); got != 0 {
+		t.Fatalf("budget-exhausted recovery waited %v for an inadmissible retry", got)
+	}
+	if calls := exec.dispatched(); len(calls) != 0 {
+		t.Fatalf("budget-exhausted recovery dispatched: %+v", calls)
+	}
+	if rows := attemptRows(t, store); len(rows) != 2 {
+		t.Fatalf("attempts changed: %+v", rows)
+	}
+}

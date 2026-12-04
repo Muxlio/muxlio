@@ -150,12 +150,14 @@ func (f *ValueValidationFailure) Error() string {
 // AttemptResult separates executor completion from semantic result validity and
 // retains returned ports (including artifact references) on validation failure.
 type AttemptResult struct {
-	Session            *contract.SessionHandle `json:"session,omitempty"`
-	Diagnostic         *diagnostic.Diagnostic  `json:"diagnostic,omitempty"`
-	Availability       *contract.Availability  `json:"availability,omitempty"`
-	ExecutionSucceeded bool                    `json:"executionSucceeded"`
-	Outputs            map[string]any          `json:"outputs,omitempty"`
-	ValidationFailure  *ValueValidationFailure `json:"validationFailure,omitempty"`
+	// AutomaticRetryStopped records that a failed outcome ended the retry loop.
+	AutomaticRetryStopped bool                    `json:"automaticRetryStopped,omitempty"`
+	Session               *contract.SessionHandle `json:"session,omitempty"`
+	Diagnostic            *diagnostic.Diagnostic  `json:"diagnostic,omitempty"`
+	Availability          *contract.Availability  `json:"availability,omitempty"`
+	ExecutionSucceeded    bool                    `json:"executionSucceeded"`
+	Outputs               map[string]any          `json:"outputs,omitempty"`
+	ValidationFailure     *ValueValidationFailure `json:"validationFailure,omitempty"`
 }
 
 // ExecutionAttempt records one interpreter call to an executor.
@@ -213,6 +215,14 @@ type ExecutionAttempt struct {
 	// is surfaced verbatim to the operator so they know why the attempt is
 	// pending reconciliation.
 	AwaitReconciliationReason string `json:"awaitReconciliationReason,omitempty"`
+
+	// RetryNotBefore is the absolute earliest time the automatic retry that
+	// follows this failed attempt may be dispatched. It is computed once at
+	// failure time (backoff plus any provider reset deadline) so a coordinator
+	// restart resumes the remaining wait instead of restarting the backoff or
+	// dispatching before the original eligibility. The completion time represents
+	// immediate eligibility. Nil also permits reading older checkpoints.
+	RetryNotBefore *time.Time `json:"retryNotBefore,omitempty"`
 }
 
 // AttemptDispatch identifies the scheduling record and its last known owner.

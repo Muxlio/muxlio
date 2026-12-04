@@ -152,6 +152,7 @@ func (e *Engine) pollRemote(req workers.ExecuteRequest, a state.ExecutionAttempt
 				return workers.ExecuteResult{}, fmt.Errorf("remote poll changed task identity")
 			}
 			a.State, a.FinishedAt, a.Failure = "failed", time.Now(), diagnostic.Redact(workers.RedactSecrets(result.Error, req.Secrets))
+			a.Result = &state.AttemptResult{AutomaticRetryStopped: true}
 			a.OperationRef = result.RemoteTask
 			if err := e.store.RecordExecutionAttempt(a); err != nil {
 				return workers.ExecuteResult{}, err

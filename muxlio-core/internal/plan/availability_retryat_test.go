@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -42,5 +43,41 @@ func TestResolveAvailableExecutorStillBlocksAuth(t *testing.T) {
 	}}, workers.NewFake(), store)
 	if _, err := engine.resolveAvailableExecutor("agent/primary", &Node{ID: "step", Kind: KindExecute, Executor: "agent/primary"}); err == nil {
 		t.Fatal("auth block without RetryAt must still reject admission")
+	}
+}
+
+func TestProviderResetLaterThanBackoffSurvivesRestart(t *testing.T) {
+	for _, next := range []string{"primary", "fallback"} {
+		t.Run(next, func(t *testing.T) {
+			store := state.New()
+			start := time.Now()
+			reset := start.Add(3 * time.Second)
+			clock := &manualClock{now: start}
+			node := retryTestNode(1)
+			deadline := reset
+			if next == "fallback" {
+				node.FallbackExecutors = []string{next}
+				deadline = start.Add(time.Second)
+			}
+			exec := &scriptedExecutor{
+				failures:     map[string]int{"primary": 1},
+				availability: &contract.Availability{Reason: contract.AvailabilityQuotaExhausted, RetryAt: &reset},
+			}
+			crash := &recordingSleeper{clock: clock, crashAfter: 1, err: context.Canceled}
+			runUntilCrash(t, newRetryEngine(store, exec, clock, crash), node, context.Canceled)
+			rows := attemptRows(t, store)
+			if len(rows) != 1 || rows[0].RetryNotBefore == nil || !rows[0].RetryNotBefore.Equal(deadline) {
+				t.Fatalf("incorrect eligibility in failed checkpoint: %+v", rows)
+			}
+			clock.Advance(500 * time.Millisecond)
+			sleeper := &recordingSleeper{clock: clock}
+			wantWait := deadline.Sub(clock.Now())
+			if _, err := newRetryEngine(store, exec, clock, sleeper).executeExecute("run", node, nil, &EvalContext{}); err != nil {
+				t.Fatal(err)
+			}
+			if calls := exec.dispatched(); sleeper.waited() != wantWait || len(calls) != 2 || calls[1].Executor != next {
+				t.Fatalf("wait = %v, dispatches = %+v", sleeper.waited(), calls)
+			}
+		})
 	}
 }

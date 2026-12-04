@@ -932,6 +932,10 @@ func preserveAwaitReconciliationReasonOnReplay(state string) bool {
 }
 
 func (s *Memory) RecordExecutionAttempt(a ExecutionAttempt) error {
+	if a.RetryNotBefore != nil {
+		deadline := *a.RetryNotBefore
+		a.RetryNotBefore = &deadline
+	}
 	if a.OperationRef != nil {
 		ref := *a.OperationRef
 		a.OperationRef = &ref
@@ -978,6 +982,9 @@ func (s *Memory) RecordExecutionAttempt(a ExecutionAttempt) error {
 			}
 			if s.attempts[i].AuthRevision != "" {
 				a.AuthRevision = s.attempts[i].AuthRevision
+			}
+			if s.attempts[i].RetryNotBefore != nil {
+				a.RetryNotBefore = s.attempts[i].RetryNotBefore
 			}
 			priorAccounting := s.attempts[i].Accounting
 			if a.Accounting != nil && priorAccounting != nil {
@@ -1044,6 +1051,9 @@ func (s *Memory) RecordExecutionAttempt(a ExecutionAttempt) error {
 	if a.WorkerStartedAt != nil {
 		payload["workerStartedAt"] = *a.WorkerStartedAt
 	}
+	if a.RetryNotBefore != nil {
+		payload["retryNotBefore"] = a.RetryNotBefore
+	}
 	payload["effect"] = a.Effect
 	payload["idempotencyKey"] = a.IdempotencyKey
 	payload["operationRef"] = a.OperationRef
@@ -1103,6 +1113,10 @@ func (s *Memory) ListExecutionAttempts(runID, activationID string) ([]ExecutionA
 	var result []ExecutionAttempt
 	for _, a := range s.attempts {
 		if a.RunID == runID && (activationID == "" || a.ActivationID == activationID) {
+			if a.RetryNotBefore != nil {
+				deadline := *a.RetryNotBefore
+				a.RetryNotBefore = &deadline
+			}
 			if a.OperationRef != nil {
 				ref := *a.OperationRef
 				a.OperationRef = &ref

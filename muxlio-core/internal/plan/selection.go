@@ -98,7 +98,7 @@ func (e *Engine) prepareExecutionAttempt(req workers.ExecuteRequest, node *Node,
 		return req, time.Time{}, fmt.Errorf("muxlio: execution policy: %w", err)
 	}
 	coordinatorlog.RegisterSecrets(guarded.Secrets)
-	started := time.Now()
+	started := e.clock()
 	status := "running"
 	if _, queued := e.executor.(workers.QueuedExecutor); queued {
 		status = "queued"

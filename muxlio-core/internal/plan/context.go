@@ -111,6 +111,35 @@ func (e *Engine) wait(delay time.Duration) error {
 	}
 }
 
+// clock returns the current time. Tests substitute a deterministic clock so
+// durable retry eligibility can be exercised without real delays.
+func (e *Engine) clock() time.Time {
+	if e.nowFn != nil {
+		return e.nowFn()
+	}
+	return time.Now()
+}
+
+// waitUntil uses the existing cancellable timer and gates dispatch on resume.
+func (e *Engine) waitUntil(notBefore time.Time) error {
+	wait := e.wait
+	if e.waitFn != nil {
+		wait = e.waitFn
+	}
+	for {
+		if err := e.checkpoint(); err != nil {
+			return err
+		}
+		remaining := notBefore.Sub(e.clock())
+		if remaining <= 0 {
+			return nil
+		}
+		if err := wait(remaining); err != nil {
+			return err
+		}
+	}
+}
+
 // Parent service shutdown interrupts execution for durable recovery. Explicit
 // scope cancellation and the run's deadline instead commit cancellation intent.
 func (e *Engine) scopeInterrupted() bool {

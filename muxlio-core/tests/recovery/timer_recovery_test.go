@@ -1,11 +1,13 @@
 package recovery
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/muxlio/muxlio-core/internal/plan"
+	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -92,4 +94,75 @@ func TestTimerRecoveryAcrossCoordinatorRestart(t *testing.T) {
 
 func floatPtr(f float64) *float64 {
 	return &f
+}
+
+// Recovery of a failed execution uses its checkpoint directly. The timer
+// subsystem owns workflow waits and must have no timer to fire for a retry.
+func TestElapsedRetryEligibilityAcrossCoordinatorRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "coordinator.db")
+	first, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	p := &plan.Plan{
+		Name: "retry-workflow", IRVersion: "1.0", Root: "root",
+		Subgraphs: map[string]plan.Subgraph{"root": {Nodes: []plan.Node{{
+			ID: "step", Kind: plan.KindExecute, Executor: "example",
+			Retry: &plan.RetryPolicy{MaxAttempts: 2, BackoffSeconds: 30, Effect: "pure"},
+		}}}},
+	}
+	if _, err := p.ComputeDigest(); err != nil {
+		t.Fatal(err)
+	}
+	exec := workers.NewFake()
+	runID, err := plan.NewEngineWithStore(p, exec, first).CreateRun([]byte("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	actID := runID + ":step"
+	if err := first.SetRunState(runID, plan.RunRunning); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.CreateActivation(&state.Activation{
+		ID: actID, RunID: runID, NodeID: "step", State: plan.ActRunning,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eligible := time.Now().Add(-time.Second)
+	if err := first.RecordExecutionAttempt(state.ExecutionAttempt{
+		ID: actID + "-attempt-1", RunID: runID, ActivationID: actID, RetryNumber: 1,
+		Executor: "example", State: "failed", Effect: "pure", Failure: "execution failed",
+		StartedAt: eligible.Add(-2 * time.Second), FinishedAt: eligible.Add(-time.Second), RetryNotBefore: &eligible,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if timers, err := reopened.DueTimers(time.Now().Add(time.Hour)); err != nil || len(timers) != 0 {
+		t.Fatalf("unexpected workflow timers: %v, %v", timers, err)
+	}
+	recovered, err := plan.RecoverRuns(reopened, exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := recovered[runID]
+	if engine == nil {
+		t.Fatal("run missing from recovery")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	engine.Context = ctx
+	if err := engine.Run(runID); err != nil {
+		t.Fatal(err)
+	}
+	if calls := exec.Calls(); len(calls) != 1 || calls[0].AttemptID != actID+"-attempt-2" {
+		t.Fatalf("recovered calls: %+v", calls)
+	}
 }

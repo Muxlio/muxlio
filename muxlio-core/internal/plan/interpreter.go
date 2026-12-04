@@ -95,6 +95,10 @@ type Engine struct {
 	cancelRequested      bool
 	paused               bool
 	resumeCh             chan struct{}
+	// nowFn/waitFn substitute a deterministic clock in tests of durable
+	// retry scheduling; nil means real wall clock and real timers.
+	nowFn  func() time.Time
+	waitFn func(time.Duration) error
 }
 
 // NewEngine creates an interpreter with an in-memory store.
@@ -884,7 +888,11 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 	recoveredBase := 0
 	protectedReplayOf := ""
 	explicitRetryBase := 0
+	var failedAttempt *state.ExecutionAttempt
 	if act, err := e.store.GetActivation(actID); err == nil {
+		// Manual retry starts a new retry sequence and overrides the previous
+		// sequence's pacing. Durable admission budgets and effect evidence
+		// still apply.
 		explicitRetryBase = act.AttemptBase
 	}
 	resumeAfter := 0
@@ -928,7 +936,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 			}
 			return result.Outputs, nil
 		}
-		if a.State == "resolved" {
+		if a.State == "resolved" && a.RetryNotBefore == nil {
 			// Resolution may have committed immediately before coordinator loss.
 			// Never reuse its fenced dispatch identity for the next operation.
 			recoveredBase = a.RetryNumber
@@ -994,13 +1002,14 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 			}
 			return nil, fmt.Errorf("muxlio: %s", msg)
 		}
-		if a.State == "failed" {
+		if a.State == "failed" || a.State == "resolved" {
 			resumeAfter = a.RetryNumber
 			if a.Failure != "" {
 				resumeFailure = fmt.Errorf("muxlio: %s", a.Failure)
 			} else {
 				resumeFailure = fmt.Errorf("muxlio: attempt %s failed", a.ID)
 			}
+			failedAttempt = &a
 			break
 		}
 	}
@@ -1015,6 +1024,10 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		return nil, err
 	}
 	var lastErr error
+	// retryNotBefore is the absolute earliest dispatch time for the next
+	// automatic retry; maintained from failure to failure so every wait is
+	// anchored to a durable instant.
+	var retryNotBefore time.Time
 	attemptBase := recoveredBase
 	if explicitRetryBase > attemptBase {
 		attemptBase = explicitRetryBase
@@ -1027,12 +1040,28 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		maxAttempts = max(maxAttempts, firstAttempt)
 	} else if resumeAfter > attemptBase {
 		firstAttempt = resumeAfter - attemptBase + 1
-		if firstAttempt > maxAttempts {
+		if firstAttempt > maxAttempts || (failedAttempt.Result != nil && failedAttempt.Result.AutomaticRetryStopped) {
 			if resumeFailure == nil {
 				resumeFailure = fmt.Errorf("muxlio: execution attempt budget is exhausted")
 			}
 			return nil, resumeFailure
 		}
+		// Persisted eligibility gates the recovered retry. The deadline is
+		// absolute, so a restart waits only the remaining time and never
+		// restarts the backoff window or dispatches before the original
+		// eligibility. Attempts recorded before this field existed derive
+		// the anchor deterministically from the durable completion
+		// timestamp and the pinned retry policy.
+		if failedAttempt.RetryNotBefore != nil {
+			retryNotBefore = *failedAttempt.RetryNotBefore
+		} else {
+			var availability *contract.Availability
+			if failedAttempt.Result != nil {
+				availability = failedAttempt.Result.Availability
+			}
+			retryNotBefore = failedAttempt.FinishedAt.Add(retryDelay(node.Retry, resumeAfter-attemptBase, resumeFailure, availability))
+		}
+		lastErr = resumeFailure
 	}
 	placementWait := e.placementWaitEnabled()
 	placementChoice := ""
@@ -1044,7 +1073,10 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 			return nil, err
 		}
 		if attempt > 1 && !reattaching && !suppressPacing {
-			if err := e.wait(retryDelay(node.Retry, attempt-1, lastErr)); err != nil {
+			if err := e.checkRetryBudget(runID); err != nil {
+				return nil, err
+			}
+			if err := e.waitUntil(retryNotBefore); err != nil {
 				return nil, err
 			}
 		}
@@ -1059,9 +1091,12 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 			executor = resumedAttempt.Executor
 		} else if protectedInv != nil && protectedInv.enabled {
 			executor = protectedInv.resolvedExecutor
-		} else if !placementWait && (req.Session == nil || retryManagedSession) && attempt > 1 && len(node.FallbackExecutors) > 0 && (req.Effect == "" || req.Effect == "retryable" || req.Effect == "pure" || req.Effect == "none") {
-			fallbackIndex := min(attempt-2, len(node.FallbackExecutors)-1)
-			executor = node.FallbackExecutors[fallbackIndex]
+		} else if keyedExecutor != "" {
+			executor = keyedExecutor
+		} else if placementWait && pinnedSessionExecutor != "" {
+			executor = pinnedSessionExecutor
+		} else if !placementWait {
+			executor = retryExecutor(node, req, retryManagedSession, attempt)
 		}
 		placementCands := []string{executor}
 		if placementWait && !reattaching && !workers.IsAnyAgent(executor) {
@@ -1153,17 +1188,29 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 			// Pre-existing unavailability is a failed attempt so retry rules can
 			// select FallbackExecutors on the next iteration instead of aborting.
 			if errors.Is(prepareErr, state.ErrExecutorUnavailable) {
-				finished := time.Now()
+				finished := e.clock()
 				if started.IsZero() {
 					started = finished
+				}
+				sameNext := reusesRetryExecutor(node, req, executor, attempt+1, placementWait, retryManagedSession, keyedExecutor != "" || (pinnedSessionExecutor != "" && !retryManagedSession) || (protectedInv != nil && protectedInv.enabled))
+				var availability *contract.Availability
+				if row, err := e.executorAdmissionBlock(executor, node); err == nil && row != nil {
+					availability = &contract.Availability{Reason: row.Reason, RetryAt: row.RetryAt}
+				}
+				var notBefore time.Time
+				if attempt < maxAttempts {
+					notBefore = nextRetryNotBefore(node.Retry, finished, attempt, prepareErr, availability, sameNext)
 				}
 				if recordErr := e.admitAttempt(state.ExecutionAttempt{
 					ID: req.AttemptID, RunID: runID, ActivationID: actID, RetryNumber: attemptBase + attempt,
 					Executor: executor, State: "failed", StartedAt: started, FinishedAt: finished,
 					Failure: prepareErr.Error(), Effect: req.Effect, IdempotencyKey: idempotencyKey,
+					RetryNotBefore: retryNotBeforePtr(notBefore),
+					Result:         &state.AttemptResult{Availability: availability},
 				}); recordErr != nil {
 					return nil, recordErr
 				}
+				retryNotBefore = notBefore
 				lastErr = prepareErr
 				continue
 			}
@@ -1322,10 +1369,17 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 			if retryInterruptedSession {
 				attemptState = "failed"
 			}
-			if recordErr := e.store.RecordExecutionAttempt(state.ExecutionAttempt{ID: req.AttemptID, RunID: runID, ActivationID: actID, RetryNumber: attemptBase + attempt, Executor: executor, State: attemptState, StartedAt: started, FinishedAt: time.Now(), Failure: failureMsg, Accounting: result.Accounting, ExecutionDurationMS: result.ExecutionDurationMS, WorkerStartedAt: result.WorkerStartedAt, Effect: req.Effect, IdempotencyKey: idempotencyKey, OperationRef: result.RemoteTask, AwaitReconciliationReason: held}); recordErr != nil {
+			finished := e.clock()
+			var interruptNotBefore time.Time
+			if retryInterruptedSession && attempt < maxAttempts {
+				sameNext := reusesRetryExecutor(node, req, executor, attempt+1, placementWait, retryManagedSession, keyedExecutor != "" || (protectedInv != nil && protectedInv.enabled))
+				interruptNotBefore = nextRetryNotBefore(node.Retry, finished, attempt, errors.New(failureMsg), result.Availability, sameNext)
+			}
+			if recordErr := e.store.RecordExecutionAttempt(state.ExecutionAttempt{ID: req.AttemptID, RunID: runID, ActivationID: actID, RetryNumber: attemptBase + attempt, Executor: executor, State: attemptState, StartedAt: started, FinishedAt: finished, Failure: failureMsg, Accounting: result.Accounting, ExecutionDurationMS: result.ExecutionDurationMS, WorkerStartedAt: result.WorkerStartedAt, Effect: req.Effect, IdempotencyKey: idempotencyKey, OperationRef: result.RemoteTask, AwaitReconciliationReason: held, RetryNotBefore: retryNotBeforePtr(interruptNotBefore)}); recordErr != nil {
 				return nil, recordErr
 			}
 			lastErr = fmt.Errorf("muxlio: %s", failureMsg)
+			retryNotBefore = interruptNotBefore
 			if retryInterruptedSession && attempt < maxAttempts {
 				continue
 			}
@@ -1356,7 +1410,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		attemptResult := &state.AttemptResult{Session: result.Session, Availability: result.Availability, ExecutionSucceeded: failure == "", Outputs: result.Outputs}
 		if _, queued := e.executor.(workers.QueuedExecutor); !queued && result.Availability != nil {
 			if store, ok := e.store.(workers.AvailabilityStore); ok {
-				_ = workers.RecordAvailability(store, e.availabilityWorkerID(), executor, result.Availability, time.Now())
+				_ = workers.RecordAvailability(store, e.availabilityWorkerID(), executor, result.Availability, e.clock())
 			}
 		}
 		var validationErr error
@@ -1373,6 +1427,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		if sessionFinErr := e.finalizeManagedSessionAttempt(managedSession, runID, actID, req.AttemptID, executor, result, err, admissionExpired, failure == "" && validationErr == nil, failure); sessionFinErr != nil {
 			return nil, sessionFinErr
 		}
+		finished := e.clock()
 		attemptState := "succeeded"
 		if safeRedispatch && !sessionNotStarted && (req.Effect == "reconcile" || req.Effect == "reconcilable") {
 			// Keep the durable not-applied checkpoint if shutdown interrupts the
@@ -1454,9 +1509,30 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 			attemptState = "awaiting_reconciliation"
 		}
 		e.finalizeProtectedInvocation(protectedInv, runID, logicalAttemptID(actID, attemptBase+attempt), attemptState, result, admissionExpired || sessionNotStarted, failure)
-		if recordErr := e.store.RecordExecutionAttempt(state.ExecutionAttempt{ID: logicalAttemptID(actID, attemptBase+attempt), RunID: runID, ActivationID: actID, RetryNumber: attemptBase + attempt, Executor: executor, State: attemptState, StartedAt: started, FinishedAt: time.Now(), Failure: failure, Result: attemptResult, Accounting: result.Accounting, ExecutionDurationMS: result.ExecutionDurationMS, WorkerStartedAt: result.WorkerStartedAt, Effect: req.Effect, IdempotencyKey: idempotencyKey, OperationRef: result.RemoteTask, AwaitReconciliationReason: heldReason}); recordErr != nil {
+		// A retry follows when neither the session policy, the attempt budget
+		// nor a reconciliation hold terminates the loop. Persist the absolute
+		// eligibility deadline now: a crash during the backoff window must
+		// resume from this instant, not restart the window.
+		classifiable := err
+		if classifiable == nil && result.Error != "" {
+			classifiable = errors.New(result.Error)
+		}
+		if classifiable == nil && validationErr != nil {
+			classifiable = validationErr
+		}
+		retryFollows := failure != "" && attempt < maxAttempts && attemptState != "awaiting_reconciliation" &&
+			(req.Session == nil || retryManagedSession || admissionExpired) &&
+			(safeRedispatch || (req.Effect != "reconcile" && req.Effect != "reconcilable"))
+		attemptResult.AutomaticRetryStopped = attemptState == "failed" && !retryFollows
+		var failedNotBefore time.Time
+		if retryFollows {
+			sameNext := reusesRetryExecutor(node, req, executor, attempt+1, placementWait, retryManagedSession, keyedExecutor != "" || (pinnedSessionExecutor != "" && !retryManagedSession) || (protectedInv != nil && protectedInv.enabled))
+			failedNotBefore = nextRetryNotBefore(node.Retry, finished, attempt, classifiable, result.Availability, sameNext)
+		}
+		if recordErr := e.store.RecordExecutionAttempt(state.ExecutionAttempt{ID: logicalAttemptID(actID, attemptBase+attempt), RunID: runID, ActivationID: actID, RetryNumber: attemptBase + attempt, Executor: executor, State: attemptState, StartedAt: started, FinishedAt: finished, Failure: failure, Result: attemptResult, Accounting: result.Accounting, ExecutionDurationMS: result.ExecutionDurationMS, WorkerStartedAt: result.WorkerStartedAt, Effect: req.Effect, IdempotencyKey: idempotencyKey, OperationRef: result.RemoteTask, AwaitReconciliationReason: heldReason, RetryNotBefore: retryNotBeforePtr(failedNotBefore)}); recordErr != nil {
 			return nil, recordErr
 		}
+		retryNotBefore = failedNotBefore
 		if e.plan.Limits != nil {
 			attempts, err := e.store.ListExecutionAttempts(runID, "")
 			if err != nil {
@@ -1469,21 +1545,21 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 
 		if err != nil {
 			lastErr = fmt.Errorf("muxlio: executor %q attempt %d failed: %s", executor, attempt, diagnostic.Redact(workers.RedactSecrets(err.Error(), guarded.Secrets)))
-			if (req.Session != nil && !retryManagedSession && !admissionExpired) || attempt == maxAttempts || (!safeRedispatch && (req.Effect == "reconcile" || req.Effect == "reconcilable")) {
+			if !retryFollows {
 				return nil, lastErr
 			}
 			continue
 		}
 		if result.Error != "" {
 			lastErr = fmt.Errorf("muxlio: executor %q attempt %d returned error: %s", executor, attempt, diagnostic.Redact(workers.RedactSecrets(result.Error, guarded.Secrets)))
-			if (req.Session != nil && !retryManagedSession) || attempt == maxAttempts || (!safeRedispatch && (req.Effect == "reconcile" || req.Effect == "reconcilable")) {
+			if !retryFollows {
 				return nil, lastErr
 			}
 			continue
 		}
 		if validationErr != nil {
 			lastErr = fmt.Errorf("muxlio: executor %q output validation: %w", executor, validationErr)
-			if (req.Session != nil && !retryManagedSession) || attempt == maxAttempts || (!safeRedispatch && (req.Effect == "reconcile" || req.Effect == "reconcilable")) {
+			if !retryFollows {
 				return nil, lastErr
 			}
 			continue
@@ -1493,14 +1569,55 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 	return nil, lastErr
 }
 
+// retryExecutor selects the configured fallback from the retry ordinal.
+func retryExecutor(node *Node, req workers.ExecuteRequest, retryManagedSession bool, attempt int) string {
+	if attempt > 1 && len(node.FallbackExecutors) > 0 && (req.Session == nil || retryManagedSession) {
+		switch req.Effect {
+		case "", "retryable", "pure", "none":
+			return node.FallbackExecutors[min(attempt-2, len(node.FallbackExecutors)-1)]
+		}
+	}
+	return node.Executor
+}
+
+func reusesRetryExecutor(node *Node, req workers.ExecuteRequest, executor string, nextAttempt int, placementWait, retryManagedSession, pinned bool) bool {
+	if pinned {
+		return true
+	}
+	if placementWait {
+		// Placement applies availability when choosing among the candidates.
+		return len(node.FallbackExecutors) == 0 || (req.Session != nil && !retryManagedSession)
+	}
+	return retryExecutor(node, req, retryManagedSession, nextAttempt) == executor
+}
+
+func nextRetryNotBefore(policy *RetryPolicy, finished time.Time, failedAttempts int, failure error, availability *contract.Availability, sameExecutorNext bool) time.Time {
+	notBefore := finished.Add(retryDelay(policy, failedAttempts, failure, availability))
+	if sameExecutorNext && availability != nil && availability.RetryAt != nil && availability.RetryAt.After(notBefore) {
+		notBefore = *availability.RetryAt
+	}
+	return notBefore
+}
+
+func retryNotBeforePtr(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	return &t
+}
+
 // Explicit retry policy supplies bounded exponential pacing. Throttled
 // providers also receive a short default delay before a configured fallback.
-func retryDelay(policy *RetryPolicy, failedAttempts int, failure error) time.Duration {
+func retryDelay(policy *RetryPolicy, failedAttempts int, failure error, availability *contract.Availability) time.Duration {
 	if policy == nil || failedAttempts < 1 {
 		return 0
 	}
 	base := policy.BackoffSeconds
-	if base <= 0 && failure != nil {
+	if base <= 0 && availability != nil {
+		if availability.Reason == contract.AvailabilityQuotaExhausted {
+			base = 1
+		}
+	} else if base <= 0 && failure != nil {
 		message := strings.ToLower(failure.Error())
 		if strings.Contains(message, "429") || strings.Contains(message, "rate limit") || strings.Contains(message, "throttl") || strings.Contains(message, "overloaded") {
 			base = 1

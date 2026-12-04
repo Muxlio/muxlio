@@ -114,6 +114,22 @@ func (e *Engine) admitAttempt(a state.ExecutionAttempt) error {
 	return e.store.RecordExecutionAttempt(a)
 }
 
+// checkRetryBudget rejects a doomed retry before waiting for eligibility.
+func (e *Engine) checkRetryBudget(runID string) error {
+	limits := e.plan.Limits
+	if limits == nil {
+		return nil
+	}
+	attempts, err := e.store.ListExecutionAttempts(runID, "")
+	if err != nil {
+		return err
+	}
+	if limits.MaxAttempts != nil && len(attempts) >= *limits.MaxAttempts {
+		return budgetExceeded("maxAttempts")
+	}
+	return e.checkAccounting(attempts, false)
+}
+
 func (e *Engine) checkAccounting(attempts []state.ExecutionAttempt, admission bool) error {
 	l := e.plan.Limits
 	if l == nil {
