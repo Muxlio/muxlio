@@ -229,12 +229,12 @@ class RecordingContext {
       concurrencyKeys: opts.concurrencyKeys,
       task: opts.task,
       params: opts.params,
-      inputs,
-      outputs: outputDecls,
       timeoutSeconds: opts.timeoutSeconds,
       queueTimeoutSeconds: opts.queueTimeoutSeconds,
       retry: opts.retry,
     };
+    if (Object.keys(inputs).length > 0) node.inputs = inputs;
+    if (Object.keys(outputDecls).length > 0) node.outputs = outputDecls;
     if (opts.fallbackExecutors?.length) {
       node.fallbackExecutors = opts.fallbackExecutors;
     }

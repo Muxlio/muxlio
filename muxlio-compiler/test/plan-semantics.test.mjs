@@ -15,6 +15,18 @@ test('async numeric property access preserves the key for runtime object or arra
   assert.equal(value.expr.name, 'values');
 });
 
+test('async compilation omits empty execute collections for SDK digest parity', async () => {
+  const { plan } = await defineAsyncWorkflow({
+    name: 'parity',
+    run: async ctx => {
+      await ctx.execute('s', { executor: 'a', fallbackExecutors: [] });
+      return {};
+    },
+  });
+  const node = JSON.parse(JSON.stringify(plan.subgraphs.root.nodes[0]));
+  assert.deepEqual(node, { id: 's', kind: 'execute', executor: 'a' });
+});
+
 test('async compilation sorts requiredExecutors for canonical digests', async () => {
   const { plan } = await defineAsyncWorkflow({
     name: 'exec-order',
