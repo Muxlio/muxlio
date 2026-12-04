@@ -810,3 +810,53 @@ func TestLifecycleRestartWithOnePausedMapChild(t *testing.T) {
 	}
 	lifecycleEffects(t, ledger, 2)
 }
+
+func TestLifecycleCancelledAssignmentRemainsFencedAfterCoordinatorKill(t *testing.T) {
+	dir := t.TempDir()
+	p := lifecyclePlan()
+	p.Subgraphs["root"].Nodes[0].Outputs = nil
+	cfg := lifecycleProcessConfig{Kind: "coordinator", DB: filepath.Join(dir, "state.db"), Blobs: filepath.Join(dir, "blobs"), Ready: filepath.Join(dir, "ready"), Plan: p}
+	kill := lifecycleStartProcess(t, cfg)
+	var ready lifecycleReady
+	lifecycleWait(t, "coordinator startup", func() bool {
+		raw, _ := os.ReadFile(cfg.Ready)
+		return json.Unmarshal(raw, &ready) == nil
+	})
+	store := lifecycleOpen(t, cfg.DB)
+	lifecycleWait(t, "persisted unclaimed dispatch", func() bool {
+		unclaimed, err := store.UnclaimedDispatch(ready.RunID + ":work")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return unclaimed
+	})
+	if err := store.RegisterWorker(state.Worker{ID: "worker", Capacity: 1, Capabilities: []state.WorkerCapability{{Name: "test/lifecycle"}}, LastSeen: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	var assignment *state.Dispatch
+	lifecycleWait(t, "claimed dispatch", func() bool {
+		var err error
+		assignment, _, err = store.ClaimDispatch("worker", time.Now().Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return assignment != nil
+	})
+	if ok, err := store.CancelRunWithWork(ready.RunID, []string{plan.RunRunning}); err != nil || !ok {
+		t.Fatalf("cancel = %v, %v", ok, err)
+	}
+	kill()
+	reopened := lifecycleOpen(t, cfg.DB)
+	c := api.NewCoordinator(reopened)
+	engines, err := plan.RecoverRuns(reopened, c)
+	if err != nil || engines[ready.RunID] != nil {
+		t.Fatalf("cancelled run recovered: %v, %v", engines, err)
+	}
+	assignments, err := reopened.ListAssignments(ready.RunID)
+	if err != nil || len(assignments) != 1 || assignments[0].State != "cancelled" {
+		t.Fatalf("assignments = %+v, %v", assignments, err)
+	}
+	if err := reopened.RetryRun(ready.RunID); err == nil {
+		t.Fatal("retry accepted without settling the claimed effect")
+	}
+}

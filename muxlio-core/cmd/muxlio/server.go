@@ -530,8 +530,9 @@ func (r *serverRunner) Run(runID string) error {
 				if r.ctx.Err() != nil {
 					return provErr
 				}
-				_ = r.store.SetRunError(runID, provErr)
-				_, _ = r.store.TransitionRunState(runID, []string{plan.RunCreated, plan.RunRunning, plan.RunWaiting, plan.RunPaused}, plan.RunFailed)
+				if err := r.store.SetRunErrorWithWork(runID, provErr); err != nil {
+					return errors.Join(provErr, fmt.Errorf("persist environment startup failure: %w", err))
+				}
 				if failedRun, gErr := r.store.GetRun(runID); gErr == nil && failedRun != nil {
 					_ = c.EnvironmentManager.OnRunTerminal(r.ctx, failedRun, 1)
 				}
@@ -614,11 +615,11 @@ func (r *serverRunner) ControlRun(runID, action string) error {
 			return r.StartPersistedRun(runID)
 		}
 	case "cancel":
-		if run.State == plan.RunSucceeded || run.State == plan.RunFailed || run.State == plan.RunCancelled {
+		if run.State == plan.RunSucceeded || run.State == plan.RunFailed {
 			r.mu.Unlock()
 			return fmt.Errorf("cannot cancel run in state %q", run.State)
 		}
-		changed, err := r.store.TransitionRunState(runID, []string{plan.RunCreated, plan.RunRunning, plan.RunWaiting, plan.RunPaused}, plan.RunCancelled)
+		changed, err := r.store.CancelRunWithWork(runID, []string{plan.RunCreated, plan.RunRunning, plan.RunWaiting, plan.RunPaused})
 		if err != nil {
 			r.mu.Unlock()
 			return err
@@ -627,13 +628,9 @@ func (r *serverRunner) ControlRun(runID, action string) error {
 			r.mu.Unlock()
 			return errors.New("run state changed before cancellation could be applied")
 		}
-		if err := r.store.CancelRunWork(runID); err != nil {
-			r.mu.Unlock()
-			return fmt.Errorf("run cancelled but worker assignments could not be revoked: %w", err)
-		}
 		if engine != nil {
 			engine.Cancel()
-		} else if run.SubmissionMetadata.EnvironmentProfile != "" {
+		} else if run.State != plan.RunCancelled && run.SubmissionMetadata.EnvironmentProfile != "" {
 			if c := r.Coordinator(); c != nil && c.EnvironmentManager != nil {
 				cancelledRun := *run
 				cancelledRun.State = plan.RunCancelled

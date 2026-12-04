@@ -27,12 +27,6 @@ type WorkerReadyProbe interface {
 	ListWorkers(since time.Time) ([]state.Worker, error)
 }
 
-// RunFencer cancels and fences active assignments for a run during cleanup or lifetime expiry.
-type RunFencer interface {
-	CancelRunWork(runID string) error
-	TransitionRunState(runID string, from []string, to string) (bool, error)
-}
-
 // Manager coordinates F10 run-scoped Docker Sandbox provisioning and F11
 // recovery, retention, hard-lifetime enforcement, and ordered cleanup.
 type Manager struct {
@@ -509,10 +503,8 @@ func (m *Manager) OnRunTerminal(ctx context.Context, run *state.Run, generation 
 		now.Before(env.ExpiresAt) {
 		// Fence assignments and revoke worker credentials so retained sandbox cannot
 		// mutate run results, while keeping the sandbox inspectable until RetainUntil!
-		if fencer, ok := m.Store.(RunFencer); ok {
-			if err := fencer.CancelRunWork(run.ID); err != nil {
-				return m.scheduleCleanupRetry(env, now, err)
-			}
+		if err := m.Store.CancelRunWork(run.ID); err != nil {
+			return m.scheduleCleanupRetry(env, now, err)
 		}
 		held, err := m.settleArtifactDrain(env, now, false, retentionArtifactHold)
 		if held || err != nil {
@@ -659,18 +651,12 @@ func (m *Manager) cleanupEnvironment(ctx context.Context, envID string, forceOve
 	// 1 & 2. Stop new assignments & fence active work before revoking transfer or destroying.
 	env.State = state.EnvStateCleaningUp
 	env.UpdatedAt = now
-	if err := m.Store.SaveEnvironment(*env); err != nil {
+	if err := m.Store.SaveEnvironmentWithWorkFence(*env); err != nil {
 		return err
 	}
 	if m.UnbindWorkspace != nil && env.BoundWorkspaceID != "" {
 		m.UnbindWorkspace(env.BoundWorkspaceID)
 	}
-	if fencer, ok := m.Store.(RunFencer); ok {
-		if err := fencer.CancelRunWork(env.RunID); err != nil {
-			return m.scheduleCleanupRetry(env, now, err)
-		}
-	}
-
 	held, err := m.settleArtifactDrain(env, now, forceOverride, "waiting for assignment artifact uploads before cleanup")
 	if held || err != nil {
 		return err
@@ -796,16 +782,21 @@ func (m *Manager) ReconcileAll(ctx context.Context) error {
 
 		// 1. Hard lifetime expiration (even for running / waiting / paused runs!).
 		if !now.Before(env.ExpiresAt) {
-			m.invalidateEnvironmentSessions(env.RunID, env.WorkerID, env.ID, "environment_lifetime_expired", now)
 			if run != nil && !state.IsTerminalState(run.State) {
-				if fencer, ok := m.Store.(RunFencer); ok {
-					_ = fencer.CancelRunWork(env.RunID)
-					_, _ = fencer.TransitionRunState(env.RunID, []string{"created", "running", "waiting", "paused"}, "failed")
+				changed, err := m.Store.TransitionRunStateWithWork(env.RunID, []string{"created", "running", "waiting", "paused"}, "failed")
+				if err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
+					continue
 				}
-				_ = m.Store.AppendEvent(env.RunID, "environment.lifetime_expired", env.ID, map[string]any{
-					"expiresAt": env.ExpiresAt.Format(time.RFC3339),
-				})
+				if changed {
+					_ = m.Store.AppendEvent(env.RunID, "environment.lifetime_expired", env.ID, map[string]any{
+						"expiresAt": env.ExpiresAt.Format(time.RFC3339),
+					})
+				}
 			}
+			m.invalidateEnvironmentSessions(env.RunID, env.WorkerID, env.ID, "environment_lifetime_expired", now)
 			if m.CancelEngine != nil {
 				m.CancelEngine(env.RunID)
 			}

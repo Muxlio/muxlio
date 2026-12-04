@@ -71,6 +71,7 @@ func TestCancelledInputRetryHTTP(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		call("cancel", `{}`, "admin", 200)
 		runner.wg.Wait()
+		call("cancel", `{}`, "admin", 200)
 		call("retry", `{}`, "admin", 200)
 		renewed := waitPending(old.RequestID)
 		if string(renewed.Schema) != string(old.Schema) || len(renewed.Permissions) != 1 || renewed.Permissions[0] != "approve" {

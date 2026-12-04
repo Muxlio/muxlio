@@ -46,10 +46,9 @@ type dispatchStore interface {
 	RecordWorkerAccountingSnapshot(state.Assignment, contract.Accounting) (bool, error)
 	WorkerResult(string) ([]byte, error)
 	LookupWorkerAssignment(string, string) (*state.Assignment, error)
-	RecordWorkerDiagnostic(string, []byte) error
+	RecordFencedWorkerCompletion(state.Assignment, string, []byte, bool) error
 	RecordWorkerExecutionDuration(state.Assignment, int64) error
 	WorkerDiagnostic(string) ([]byte, error)
-	AckWorkerCompletionWithoutResult(state.Assignment, string, int64) (bool, error)
 }
 
 // Coordinator implements the worker protocol over durable worker and dispatch state.
@@ -355,9 +354,10 @@ func (c *Coordinator) checkDispatchAuthority(runID string, req workers.ExecuteRe
 
 type workerCompletionEvidence struct {
 	workers.ExecuteResult
-	Diagnostic    *diagnostic.Diagnostic `json:"diagnostic,omitempty"`
-	ReceiptDigest string                 `json:"receiptDigest,omitempty"`
-	Assignment    *state.Assignment      `json:"assignment,omitempty"`
+	Diagnostic       *diagnostic.Diagnostic `json:"diagnostic,omitempty"`
+	ReceiptDigest    string                 `json:"receiptDigest,omitempty"`
+	Assignment       *state.Assignment      `json:"assignment,omitempty"`
+	ExecutorReturned *bool                  `json:"executorReturned,omitempty"`
 }
 
 func (c *Coordinator) Complete(workerID string, req WorkerCompletion) error {
@@ -542,9 +542,9 @@ func (c *Coordinator) CompleteWithDisposition(workerID string, req WorkerComplet
 			return state.CompletionCommitted, nil
 		}
 	}
-	// A fenced turn can prove the conversation advanced. Only matching
-	// uncertain bindings are eligible for session reconciliation.
-	if receipt != nil && receipt.ProviderCompleted && known.State == "uncertain" {
+	// A fenced turn can prove the conversation advanced. Only bindings
+	// that still identify that exact turn are eligible for reconciliation.
+	if receipt != nil && receipt.ProviderCompleted && (known.State == "uncertain" || known.State == "cancelled") {
 		if store, ok := c.store.(state.SessionBindingStore); ok {
 			bindings, err := store.ListSessionBindings(assignment.RunID)
 			if err != nil {
@@ -565,11 +565,13 @@ func (c *Coordinator) CompleteWithDisposition(workerID string, req WorkerComplet
 	}
 	assignment.State = req.State
 	evidence.Assignment = &assignment
+	executorReturned := !req.EvidenceOnly
+	evidence.ExecutorReturned = &executorReturned
 	raw, err = json.Marshal(evidence)
 	if err != nil {
 		return "", err
 	}
-	return c.recordDiagnosticCompletion(assignment, req.State, raw)
+	return c.recordDiagnosticCompletion(assignment, req.State, raw, executorReturned)
 }
 
 func (c *Coordinator) duplicateCompletion(assignmentID string, saved []byte) (string, error) {
@@ -598,15 +600,12 @@ func (c *Coordinator) recordExecutionDuration(a state.Assignment, duration *int6
 	return c.store.RecordWorkerExecutionDuration(a, *duration)
 }
 
-func (c *Coordinator) recordDiagnosticCompletion(a state.Assignment, terminalState string, raw []byte) (string, error) {
-	if err := c.store.RecordWorkerDiagnostic(a.AttemptID, raw); err != nil {
-		return "", err
-	}
+func (c *Coordinator) recordDiagnosticCompletion(a state.Assignment, terminalState string, raw []byte, executorReturned bool) (string, error) {
 	ackState := terminalState
 	if ackState == "succeeded" {
 		ackState = "cancelled"
 	}
-	if _, err := c.store.AckWorkerCompletionWithoutResult(a, ackState, a.Generation); err != nil {
+	if err := c.store.RecordFencedWorkerCompletion(a, ackState, raw, executorReturned); err != nil {
 		return "", err
 	}
 	return state.CompletionDiagnostic, nil

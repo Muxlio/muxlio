@@ -50,6 +50,17 @@ func RecoverRuns(store state.Store, executor workers.Executor) (map[string]*Engi
 	if err != nil {
 		return nil, err
 	}
+
+	// Reconcile cancelled runs whose work was not fully fenced before a crash.
+	// Recheck the state during fencing in case the run has since been retried.
+	for _, run := range runs {
+		if run.State == RunCancelled {
+			if _, err := store.CancelRunWithWork(run.ID, nil); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	engines := make(map[string]*Engine)
 runsToRecover:
 	for _, run := range runs {

@@ -108,11 +108,34 @@ func (s *Store) ReserveEnvironment(env state.ManagedEnvironment, maxConcurrent i
 func (s *Store) SaveEnvironment(env state.ManagedEnvironment) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return saveEnvironment(s.db, env)
+}
+
+func (s *Store) SaveEnvironmentWithWorkFence(env state.ManagedEnvironment) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := saveEnvironment(tx, env); err != nil {
+		return err
+	}
+	if err := cancelRunWorkTx(tx, env.RunID, env.UpdatedAt); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func saveEnvironment(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, env state.ManagedEnvironment) error {
 	lost := 0
 	if env.LostOutputs {
 		lost = 1
 	}
-	_, err := s.db.Exec(
+	_, err := db.Exec(
 		`INSERT INTO managed_environments (`+managedEnvCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(id) DO UPDATE SET
 		 provider_resource_id=excluded.provider_resource_id,

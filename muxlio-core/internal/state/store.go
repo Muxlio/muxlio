@@ -123,6 +123,12 @@ type Store interface {
 	GetLogChunks(runID, activationID string) ([]LogChunk, error)
 	ListAssignments(runID string) ([]Assignment, error)
 	CancelRunWork(runID string) error
+	// CancelRunWithWork records cancellation and fences outstanding work atomically.
+	// An already-cancelled run returns true and any remaining work is fenced.
+	CancelRunWithWork(runID string, from []string) (bool, error)
+	// TransitionRunStateWithWork records the requested terminal state and fences
+	// work in the same commit, including when that state was already recorded.
+	TransitionRunStateWithWork(runID string, from []string, to string) (bool, error)
 	RecordExecutionAttempt(a ExecutionAttempt) error
 	RecordAccountingSnapshot(attemptID string, snapshot contract.Accounting) error
 	RecordRemoteAccountingUpdate(queryAttemptID string, update contract.RemoteAccountingUpdate) error

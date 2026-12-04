@@ -383,8 +383,14 @@ func (e *Engine) Run(runID string) (runErr error) {
 	defer func() { end(runErr != nil) }()
 	defer func() {
 		if err := e.context().Err(); err != nil && e.scopeInterrupted() {
-			_, _ = e.store.TransitionRunState(runID, []string{RunCreated, RunRunning, RunWaiting, RunPaused}, RunCancelled)
-			_ = e.store.CancelRunWork(runID)
+			cancelled, persistErr := e.store.CancelRunWithWork(runID, []string{RunCreated, RunRunning, RunWaiting, RunPaused})
+			if persistErr != nil {
+				runErr = errors.Join(runErr, fmt.Errorf("persist run cancellation: %w", persistErr))
+				return
+			}
+			if !cancelled {
+				return
+			}
 			reason := "run cancellation requested"
 			if errors.Is(err, context.DeadlineExceeded) {
 				reason = "run deadline exceeded"

@@ -61,6 +61,7 @@ func (e ManagedEnvironment) ConsumesQuota() bool {
 type EnvironmentStore interface {
 	ReserveEnvironment(env ManagedEnvironment, maxConcurrent int) (ManagedEnvironment, bool, error)
 	SaveEnvironment(env ManagedEnvironment) error
+	SaveEnvironmentWithWorkFence(env ManagedEnvironment) error
 	GetEnvironment(id string) (*ManagedEnvironment, error)
 	GetRunEnvironment(runID string, generation int) (*ManagedEnvironment, error)
 	ListEnvironments(profileName string, activeOnly bool) ([]ManagedEnvironment, error)

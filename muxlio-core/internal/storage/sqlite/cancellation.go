@@ -3,10 +3,84 @@ package sqlite
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
+	"github.com/muxlio/muxlio-core/internal/coordinatorlog"
+	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
+
+// CancelRunWithWork atomically transitions a run to "cancelled" and fences all
+// outstanding work in a single transaction. It is idempotent: if the run is
+// already cancelled it re-applies fencing so a crash between the original
+// state transition and work revocation is healed. Returns false when the
+// current state does not permit cancellation.
+func (s *Store) CancelRunWithWork(runID string, from []string) (bool, error) {
+	return s.TransitionRunStateWithWork(runID, from, "cancelled")
+}
+
+func (s *Store) TransitionRunStateWithWork(runID string, from []string, next string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return false, errors.New("store closed")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	// Acquire the write lock before reading so a separate Store cannot commit
+	// a claim or a completion between the read and the write-lock upgrade.
+	if _, err := tx.Exec(`UPDATE runs SET state=state WHERE 0`); err != nil {
+		return false, err
+	}
+
+	var current string
+	if err := tx.QueryRow(`SELECT state FROM runs WHERE id=?`, runID).Scan(&current); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("muxlio: run %q not found", runID)
+		}
+		return false, err
+	}
+
+	if current != next && state.IsTerminalState(current) {
+		return false, nil
+	}
+
+	if current != next {
+		allowed := false
+		for _, f := range from {
+			if current == f {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return false, nil
+		}
+		if _, err := tx.Exec(`UPDATE runs SET state=?, updated_at=? WHERE id=?`, next, rfc3339(time.Now()), runID); err != nil {
+			return false, err
+		}
+		if event := state.EventTypeForRunState(next); event != "" {
+			if err := appendEvent(tx, runID, event, runID, nil); err != nil {
+				return false, err
+			}
+		}
+	}
+
+	if err := cancelRunWorkTx(tx, runID, time.Now()); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	if current != next {
+		coordinatorlog.RunStateChanged(runID, current, next)
+	}
+	return true, nil
+}
 
 // CancelAttemptWork fences one attempt without revoking siblings or claiming
 // that the worker process or its external effects have stopped.
@@ -155,4 +229,46 @@ func (s *Store) ExpireExecutingAttempt(attemptID string, now time.Time) (bool, e
 		return false, err
 	}
 	return true, tx.Commit()
+}
+
+// Cleanup state prevents a stale engine from enqueueing work after its fence.
+const environmentWorkClosedSQL = `COALESCE((SELECT state IN ('cleaning_up','cleanup_pending','retaining','destroyed')
+	FROM managed_environments WHERE run_id=d.run_id ORDER BY generation DESC LIMIT 1),0)`
+
+func checkRunWorkOpen(tx *sql.Tx, runID string) error {
+	var closed bool
+	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM runs WHERE id=d.run_id AND state IN ('cancelled','failed','succeeded'))
+		OR `+environmentWorkClosedSQL+` FROM (SELECT ? AS run_id) d`, runID).Scan(&closed); err != nil {
+		return err
+	}
+	if closed {
+		return fmt.Errorf("muxlio: work is fenced for run %q", runID)
+	}
+	return nil
+}
+
+func reconcileFencedRunWork(tx *sql.Tx) error {
+	rows, err := tx.Query(`SELECT d.run_id FROM (SELECT id AS run_id,state FROM runs) d WHERE d.state='cancelled' OR ` + environmentWorkClosedSQL)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := cancelRunWorkTx(tx, id, time.Now()); err != nil {
+			return err
+		}
+	}
+	return nil
 }

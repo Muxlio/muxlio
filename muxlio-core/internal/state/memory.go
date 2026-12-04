@@ -523,12 +523,17 @@ func (s *Memory) ScheduleTimer(id, runID, activationID string, due time.Time, pa
 		}
 	}
 	raw, _ := marshalPayload(payload)
+	timerState := "pending"
+	run, act := s.runs[runID], s.activations[activationID]
+	if (run != nil && run.State == "cancelled") || (act != nil && act.RunID == runID && act.State == "cancelled") {
+		timerState = "cancelled"
+	}
 	s.timers = append(s.timers, &Timer{
 		ID:           id,
 		RunID:        runID,
 		ActivationID: activationID,
 		DueAt:        due,
-		State:        "pending",
+		State:        timerState,
 		Payload:      raw,
 	})
 	return nil
@@ -833,9 +838,69 @@ func (s *Memory) ListAssignments(runID string) ([]Assignment, error) {
 func (s *Memory) CancelRunWork(runID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.cancelRunWorkLocked(runID)
+	return nil
+}
+
+// CancelRunWithWork atomically transitions a run to "cancelled" and fences all
+// outstanding work. It is idempotent: calling it on an already-cancelled run
+// re-applies fencing to heal a crash between the state transition and
+// work revocation. Returns false only when the run is already succeeded or failed.
+func (s *Memory) CancelRunWithWork(runID string, from []string) (bool, error) {
+	return s.TransitionRunStateWithWork(runID, from, "cancelled")
+}
+
+func (s *Memory) TransitionRunStateWithWork(runID string, from []string, next string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, ok := s.runs[runID]
+	if !ok {
+		return false, fmt.Errorf("muxlio: run %q not found", runID)
+	}
+	if run.State != next && IsTerminalState(run.State) {
+		return false, nil
+	}
+	if run.State != next {
+		allowed := false
+		for _, f := range from {
+			if run.State == f {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return false, nil
+		}
+		run.State = next
+		run.UpdatedAt = time.Now()
+		if event := EventTypeForRunState(next); event != "" {
+			s.appendEventLocked(runID, event, runID, nil)
+		}
+	}
+	s.cancelRunWorkLocked(runID)
+	return true, nil
+}
+
+// cancelRunWorkLocked fences all outstanding work for a run. Must be called
+// with s.mu held.
+func (s *Memory) cancelRunWorkLocked(runID string) {
 	for _, req := range s.inputRequests {
 		if req.RunID == runID && req.State == InputRequestPending {
 			req.State = InputRequestCancelled
+		}
+	}
+	for i := range s.attempts {
+		attempt := &s.attempts[i]
+		assignment := s.assignments[attempt.ActivationID]
+		if attempt.RunID != runID || assignment == nil || assignment.AttemptID != attempt.ID ||
+			attempt.AwaitReconciliationReason != "" || !preserveAwaitReconciliationReasonOnReplay(attempt.State) ||
+			attempt.State == "detached" || ReplaySafeEffect(attempt.Effect, attempt.IdempotencyKey) {
+			continue
+		}
+		switch assignment.State {
+		case "active", "uncertain", "cancelled":
+			attempt.AwaitReconciliationReason = UncertainRetryReason
+			s.appendEventLocked(runID, EventReconciliationRequired, attempt.ActivationID, map[string]any{"attemptId": attempt.ID})
 		}
 	}
 	for _, assignment := range s.assignments {
@@ -855,7 +920,6 @@ func (s *Memory) CancelRunWork(runID string) error {
 			timer.State = "cancelled"
 		}
 	}
-	return nil
 }
 
 func preserveAwaitReconciliationReasonOnReplay(state string) bool {
@@ -891,6 +955,9 @@ func (s *Memory) RecordExecutionAttempt(a ExecutionAttempt) error {
 			wasAwaitingReconciliation = s.attempts[i].AwaitReconciliationReason != "" || s.attempts[i].State == "awaiting_reconciliation"
 			if err := ValidateAttemptOwnership(s.attempts[i], a); err != nil {
 				return err
+			}
+			if a.State == "cancelled" && a.AwaitReconciliationReason == "" {
+				a.AwaitReconciliationReason = s.attempts[i].AwaitReconciliationReason
 			}
 			if a.RunID == "" {
 				a.RunID = s.attempts[i].RunID
@@ -1056,6 +1123,19 @@ func (s *Memory) ListExecutionAttempts(runID, activationID string) ([]ExecutionA
 func (s *Memory) ClaimAssignment(a Assignment) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if run := s.runs[a.RunID]; run != nil && IsTerminalState(run.State) {
+		return 0, fmt.Errorf("muxlio: run %q is terminal", a.RunID)
+	}
+	var latestEnv ManagedEnvironment
+	for _, env := range s.managedEnvironments {
+		if env.RunID == a.RunID && env.Generation > latestEnv.Generation {
+			latestEnv = env
+		}
+	}
+	switch latestEnv.State {
+	case EnvStateCleaningUp, EnvStateCleanupPending, EnvStateRetaining, EnvStateDestroyed:
+		return 0, fmt.Errorf("muxlio: work is fenced for run %q", a.RunID)
+	}
 	var generation int64
 	if existing, ok := s.assignments[a.ActivationID]; ok {
 		generation = existing.Generation + 1
@@ -1073,6 +1153,9 @@ func (s *Memory) CompleteAssignment(activationID string, generation int64) (bool
 	defer s.mu.Unlock()
 	a, ok := s.assignments[activationID]
 	if !ok || a.Generation != generation || a.State != "active" {
+		return false, nil
+	}
+	if run := s.runs[a.RunID]; run != nil && IsTerminalState(run.State) {
 		return false, nil
 	}
 	a.State = "completed"
@@ -1342,6 +1425,14 @@ func (m *Memory) SaveEnvironment(env ManagedEnvironment) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.managedEnvironments[env.ID] = cloneManagedEnv(env)
+	return nil
+}
+
+func (m *Memory) SaveEnvironmentWithWorkFence(env ManagedEnvironment) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.managedEnvironments[env.ID] = cloneManagedEnv(env)
+	m.cancelRunWorkLocked(env.RunID)
 	return nil
 }
 

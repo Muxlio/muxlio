@@ -552,6 +552,9 @@ func (s *Store) StartCoordinator() (int64, error) {
 	if _, err = tx.Exec(`INSERT INTO coordinator_meta(key,value) VALUES('epoch',1) ON CONFLICT(key) DO UPDATE SET value=value+1`); err != nil {
 		return 0, err
 	}
+	if err := reconcileFencedRunWork(tx); err != nil {
+		return 0, err
+	}
 	if _, err = tx.Exec(`UPDATE assignments SET state='uncertain' WHERE state='active'`); err != nil {
 		return 0, err
 	}
@@ -591,6 +594,9 @@ func (s *Store) ClaimAssignment(a state.Assignment) (int64, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
+	if err := checkRunWorkOpen(tx, a.RunID); err != nil {
+		return 0, err
+	}
 	var generation int64
 	err = tx.QueryRow(`SELECT generation FROM assignments WHERE activation_id=?`, a.ActivationID).Scan(&generation)
 	if err != nil && err != sql.ErrNoRows {
@@ -635,6 +641,9 @@ func (s *Store) CompleteWorkerAssignment(a state.Assignment, terminalState strin
 		return false, err
 	}
 	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE assignments SET state=state WHERE 0`); err != nil {
+		return false, err
+	}
 	if terminalState != "succeeded" && terminalState != "failed" && terminalState != "cancelled" {
 		return false, fmt.Errorf("invalid worker completion state %q", terminalState)
 	}
@@ -687,7 +696,7 @@ func (s *Store) CompleteWorkerAssignment(a state.Assignment, terminalState strin
 		}
 	}
 	var cancelled int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM runs WHERE id=? AND state='cancelled'`, a.RunID).Scan(&cancelled); err != nil {
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM runs WHERE id=? AND state IN ('cancelled','failed','succeeded')`, a.RunID).Scan(&cancelled); err != nil {
 		return false, err
 	}
 	if cancelled != 0 {
@@ -897,6 +906,9 @@ func (s *Store) EnqueueDispatch(d state.Dispatch) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := checkRunWorkOpen(tx, d.RunID); err != nil {
+		return err
+	}
 	authorized, err := authorizedDispatchArtifacts(tx, d.RunID, request.Inputs, d.ArtifactInputCeiling)
 	if err != nil {
 		return err
@@ -1058,7 +1070,7 @@ func (s *Store) ClaimDispatchForEpoch(workerID string, lease time.Time, epoch in
 	if err != nil {
 		return nil, 0, err
 	}
-	rows, err := tx.Query(`SELECT d.assignment_id,d.run_id,d.activation_id,d.attempt_id,d.executor,d.request_json FROM dispatches d LEFT JOIN admission_turns t ON t.run_id=d.run_id WHERE d.state='pending' AND d.run_id IN (SELECT id FROM runs WHERE state IN ('created','running','waiting')) ORDER BY COALESCE(t.turn,0),d.rowid`)
+	rows, err := tx.Query(`SELECT d.assignment_id,d.run_id,d.activation_id,d.attempt_id,d.executor,d.request_json FROM dispatches d LEFT JOIN admission_turns t ON t.run_id=d.run_id WHERE d.state='pending' AND NOT (` + environmentWorkClosedSQL + `) AND d.run_id IN (SELECT id FROM runs WHERE state IN ('created','running','waiting')) ORDER BY COALESCE(t.turn,0),d.rowid`)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1285,7 +1297,10 @@ func (s *Store) ScheduleTimer(id, runID, activationID string, due time.Time, pay
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err = s.db.Exec(`INSERT INTO timers(id,run_id,activation_id,due_at,state,payload_json) VALUES(?,?,?,?,'pending',?) ON CONFLICT(id) DO NOTHING`, id, runID, activationID, rfc3339(due), raw)
+	_, err = s.db.Exec(`INSERT INTO timers(id,run_id,activation_id,due_at,state,payload_json) VALUES(?,?,?,?,CASE WHEN EXISTS (SELECT 1 FROM runs WHERE id=? AND state='cancelled')
+		OR EXISTS (SELECT 1 FROM activations WHERE id=? AND run_id=? AND state='cancelled')
+		THEN 'cancelled' ELSE 'pending' END,?) ON CONFLICT(id) DO NOTHING`,
+		id, runID, activationID, rfc3339(due), runID, activationID, runID, raw)
 	return err
 }
 
@@ -1685,7 +1700,19 @@ func (s *Store) CancelRunWork(runID string) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := prepareArtifactFenceTx(tx, runID, "", time.Now()); err != nil {
+	if err := cancelRunWorkTx(tx, runID, time.Now()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// cancelRunWorkTx fences all outstanding work for a run inside an existing
+// transaction. The caller is responsible for locking and committing.
+func cancelRunWorkTx(tx *sql.Tx, runID string, now time.Time) error {
+	if _, err := holdUncertainAttempts(tx, runID, true); err != nil {
+		return err
+	}
+	if err := prepareArtifactFenceTx(tx, runID, "", now); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE assignments SET state='cancelled', generation=generation+1 WHERE run_id=? AND state IN ('active','uncertain')`, runID); err != nil {
@@ -1726,7 +1753,7 @@ func (s *Store) CancelRunWork(runID string) error {
 	if _, err := tx.Exec(`UPDATE input_requests SET state='cancelled' WHERE run_id=? AND state='pending'`, runID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) RecordExecutionAttempt(a state.ExecutionAttempt) error {
@@ -1753,6 +1780,18 @@ func (s *Store) RecordExecutionAttempt(a state.ExecutionAttempt) error {
 	}
 	if err := state.ValidateAttemptOwnership(prior, a); err != nil {
 		return err
+	}
+	if a.State == "cancelled" && (prior.State == "running" || prior.State == "queued") {
+		var committed bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM worker_results WHERE attempt_id=?)`, a.ID).Scan(&committed); err != nil {
+			return err
+		}
+		if committed {
+			return nil
+		}
+	}
+	if a.State == "cancelled" && a.AwaitReconciliationReason == "" {
+		a.AwaitReconciliationReason = prior.AwaitReconciliationReason
 	}
 	var resultJSON any
 	var accountingJSON, accountingHash any
@@ -2307,7 +2346,7 @@ func (s *Store) RetryRun(id string) error {
 	if held > 0 {
 		return fmt.Errorf("run has attempts awaiting reconciliation; resolve their external outcomes before retrying")
 	}
-	if held, err := holdUncertainAttempts(tx, id); err != nil {
+	if held, err := holdUncertainAttempts(tx, id, false); err != nil {
 		return err
 	} else if held {
 		if err := tx.Commit(); err != nil {
@@ -2453,13 +2492,14 @@ func retryClearWork(tx *sql.Tx, runID string, activationIDs []string) error {
 // holdUncertainAttempts marks unfinished attempts whose assignment outcome is
 // uncertain and whose effect is not replay-safe as awaiting reconciliation.
 // Retrying them under a new attempt identity could repeat an external effect.
-func holdUncertainAttempts(tx *sql.Tx, runID string) (bool, error) {
+func holdUncertainAttempts(tx *sql.Tx, runID string, fencing bool) (bool, error) {
 	rows, err := tx.Query(`SELECT e.id,e.activation_id,e.effect,e.idempotency_key,d.request_json
 		FROM execution_attempts e JOIN assignments a ON a.attempt_id=e.id AND a.activation_id=e.activation_id
 		LEFT JOIN dispatches d ON d.attempt_id=e.id
-		WHERE e.run_id=? AND a.state='uncertain'
+		WHERE e.run_id=? AND (a.state='uncertain' OR (? AND a.state IN ('active','cancelled')))
+		AND e.await_reconciliation_reason=''
 		AND e.state NOT IN ('succeeded','failed','cancelled','resolved','detached')
-		AND NOT EXISTS (SELECT 1 FROM worker_results w WHERE w.attempt_id=e.id)`, runID)
+		AND NOT EXISTS (SELECT 1 FROM worker_results w WHERE w.attempt_id=e.id)`, runID, fencing)
 	if err != nil {
 		return false, err
 	}
@@ -2542,6 +2582,15 @@ func (s *Store) UpdateRunPlan(id string, planJSON json.RawMessage, digest string
 }
 
 func (s *Store) SetRunError(id string, runErr error) error {
+	return s.setRunError(id, runErr, false)
+}
+
+// SetRunErrorWithWork fails the run and fences its outstanding work atomically.
+func (s *Store) SetRunErrorWithWork(id string, runErr error) error {
+	return s.setRunError(id, runErr, true)
+}
+
+func (s *Store) setRunError(id string, runErr error, fence bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
@@ -2572,6 +2621,11 @@ func (s *Store) SetRunError(id string, runErr error) error {
 	}
 	if err := appendEvent(tx, id, state.EventRunFailed, id, map[string]any{"error": runErr.Error()}); err != nil {
 		return err
+	}
+	if fence {
+		if err := cancelRunWorkTx(tx, id, time.Now()); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
@@ -3080,7 +3134,13 @@ func (s *Store) LookupWorkerAssignment(workerID, assignmentID string) (*state.As
 func (s *Store) RecordWorkerDiagnostic(attemptID string, payload []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec(`INSERT INTO worker_diagnostics(attempt_id,payload_json,recorded_at) SELECT ?,?,?
+	return recordWorkerDiagnostic(s.db, attemptID, payload)
+}
+
+func recordWorkerDiagnostic(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, attemptID string, payload []byte) error {
+	_, err := db.Exec(`INSERT INTO worker_diagnostics(attempt_id,payload_json,recorded_at) SELECT ?,?,?
 		WHERE NOT EXISTS (SELECT 1 FROM worker_diagnostics WHERE attempt_id=? AND payload_json=?)`, attemptID, payload, rfc3339(time.Now()), attemptID, payload)
 	return err
 }
@@ -3099,6 +3159,17 @@ func (s *Store) WorkerDiagnostic(attemptID string) ([]byte, error) {
 // AckWorkerCompletionWithoutResult finalizes a revoked or stale assignment without
 // recording an activation result.
 func (s *Store) AckWorkerCompletionWithoutResult(a state.Assignment, terminalState string, workerGeneration int64) (bool, error) {
+	return s.recordFencedWorkerCompletion(a, terminalState, workerGeneration, nil, true)
+}
+
+// RecordFencedWorkerCompletion keeps diagnostic evidence and any release of
+// executor-owned resources in the same commit.
+func (s *Store) RecordFencedWorkerCompletion(a state.Assignment, terminalState string, payload []byte, executorReturned bool) error {
+	_, err := s.recordFencedWorkerCompletion(a, terminalState, a.Generation, payload, executorReturned)
+	return err
+}
+
+func (s *Store) recordFencedWorkerCompletion(a state.Assignment, terminalState string, workerGeneration int64, payload []byte, executorReturned bool) (bool, error) {
 	if terminalState != "succeeded" && terminalState != "failed" && terminalState != "cancelled" {
 		return false, fmt.Errorf("invalid worker completion state %q", terminalState)
 	}
@@ -3109,6 +3180,35 @@ func (s *Store) AckWorkerCompletionWithoutResult(a state.Assignment, terminalSta
 		return false, err
 	}
 	defer tx.Rollback()
+	if payload != nil {
+		if err := recordWorkerDiagnostic(tx, a.AttemptID, payload); err != nil {
+			return false, err
+		}
+		var completion workers.ExecuteResult
+		if err := decodePersistedValue(string(payload), &completion); err != nil {
+			return false, err
+		}
+		if ref := completion.RemoteTask; ref != nil && ref.Pending {
+			raw, err := json.Marshal(ref)
+			if err != nil {
+				return false, err
+			}
+			// A detached operation can outlive the returning executor. Keep its
+			// reference and hold a fresh invocation until the outcome is known.
+			if _, err := tx.Exec(`UPDATE execution_attempts SET
+				operation_ref_json=COALESCE(operation_ref_json,?),
+				await_reconciliation_reason=COALESCE(NULLIF(await_reconciliation_reason,''),?)
+				WHERE id=? AND run_id=? AND activation_id=? AND operation_attempt_id=''
+				AND state NOT IN ('detached','succeeded','failed','resolved')
+				AND NOT EXISTS (SELECT 1 FROM worker_results WHERE attempt_id=execution_attempts.id)`,
+				string(raw), state.UncertainRetryReason, a.AttemptID, a.RunID, a.ActivationID); err != nil {
+				return false, err
+			}
+		}
+	}
+	if !executorReturned {
+		return false, tx.Commit()
+	}
 	res, err := tx.Exec(`UPDATE assignments SET state=? WHERE activation_id=? AND run_id=? AND worker_id=? AND assignment_id=? AND attempt_id=? AND generation=? AND state='cancelled'`, terminalState, a.ActivationID, a.RunID, a.WorkerID, a.AssignmentID, a.AttemptID, workerGeneration+1)
 	if err != nil {
 		return false, err

@@ -224,3 +224,51 @@ func (p *recordingProvider) Destroy(_ context.Context, sandboxName, expectedOwne
 	delete(p.sandboxes, sandboxName)
 	return nil
 }
+func TestEnvironmentLifetimeFencesWorkBeforeCancellingEngine(t *testing.T) {
+	for name, open := range map[string]func(*testing.T) StoreDeps{
+		"memory": func(*testing.T) StoreDeps { return state.New() },
+		"sqlite": func(t *testing.T) StoreDeps {
+			store, err := sqlite.Open(filepath.Join(t.TempDir(), "expiry.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			return store
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := open(t)
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			now := time.Now()
+			must(store.CreateRun(&state.Run{ID: "run"}))
+			must(store.SaveEnvironment(state.ManagedEnvironment{
+				ID: "env", RunID: "run", Generation: 1, State: state.EnvStateProvisioning,
+				SandboxName: "sandbox", OwnershipMarker: "marker", ExpiresAt: now.Add(-time.Second),
+			}))
+			must(store.CreateActivation(&state.Activation{ID: "act", RunID: "run", NodeID: "node", State: "running"}))
+			provider := &recordingProvider{sandboxes: map[string]string{"sandbox": "marker"}}
+			cancelled := false
+			manager := &Manager{Store: store, Provider: provider, CancelEngine: func(id string) {
+				cancelled = true
+				run, err := store.GetRun(id)
+				if err != nil || run.State != "failed" {
+					t.Fatalf("run before engine cancellation = %+v, %v", run, err)
+				}
+				act, err := store.GetActivation("act")
+				if err != nil || act.State != "cancelled" {
+					t.Fatalf("activation before engine cancellation = %+v, %v", act, err)
+				}
+			}}
+			must(manager.ReconcileAll(context.Background()))
+			env, err := store.GetEnvironment("env")
+			if err != nil || env == nil || env.State != state.EnvStateDestroyed || !cancelled {
+				t.Fatalf("expired environment = %+v, engine cancelled = %v, error = %v", env, cancelled, err)
+			}
+		})
+	}
+}

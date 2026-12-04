@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -75,6 +76,13 @@ func TestCancelledScopeCannotBeResurrected(t *testing.T) {
 	}
 	if err := s.SetActivationOutputs("child", map[string]any{"late": true}); err != nil {
 		t.Fatal(err)
+	}
+	if err := s.ScheduleTimer("late", "run", "child", time.Now(), nil); err != nil {
+		t.Fatal(err)
+	}
+	timer, err := s.GetTimer("late")
+	if err != nil || timer.State != "cancelled" {
+		t.Fatalf("timer=%+v err=%v", timer, err)
 	}
 	act, _ := s.GetActivation("child")
 	if act.State != "cancelled" || act.Outputs != nil {
@@ -357,5 +365,406 @@ func TestAlreadyCancelledDispatchIsNotATimeout(t *testing.T) {
 	}
 	if expired, err := s.ExpireExecutingAttempt("early", time.Now()); err != nil || expired {
 		t.Fatalf("cancel before the execution deadline looked like a timeout: %v %v", expired, err)
+	}
+}
+
+// TestCancelRunWithWorkIsAtomic verifies that the run-state transition and work
+// revocation happen in a single transaction: a run re-opened after the call must
+// be cancelled with no live assignments or claimable dispatches.
+func TestCancelRunWithWorkIsAtomic(t *testing.T) {
+	s := openTemp(t)
+	if err := s.CreateRun(&state.Run{ID: "run"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateActivation(&state.Activation{ID: "act", NodeID: "node", RunID: "run", State: "running"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RegisterWorker(state.Worker{ID: "worker", Capacity: 2, Capabilities: []state.WorkerCapability{{Name: "test"}}, LastSeen: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(workers.ExecuteRequest{Executor: "test"})
+	if err := s.EnqueueDispatch(state.Dispatch{AssignmentID: "a", ActivationID: "act", RunID: "run", AttemptID: "attempt", Executor: "test", Request: raw}); err != nil {
+		t.Fatal(err)
+	}
+	d, _, err := s.ClaimDispatch("worker", time.Now().Add(time.Minute))
+	if err != nil || d == nil {
+		t.Fatalf("claim=%+v %v", d, err)
+	}
+
+	changed, err := s.CancelRunWithWork("run", []string{"created", "running", "waiting", "paused"})
+	if err != nil || !changed {
+		t.Fatalf("CancelRunWithWork: changed=%v err=%v", changed, err)
+	}
+
+	run, err := s.GetRun("run")
+	if err != nil || run.State != "cancelled" {
+		t.Fatalf("run=%+v err=%v", run, err)
+	}
+	assignments, err := s.ListAssignments("run")
+	if err != nil || len(assignments) != 1 || assignments[0].State != "cancelled" {
+		t.Fatalf("assignments=%+v err=%v", assignments, err)
+	}
+	// No new claim should be possible after atomic cancellation.
+	d2, _, err := s.ClaimDispatch("worker", time.Now().Add(time.Minute))
+	if err != nil || d2 != nil {
+		t.Fatalf("cancelled dispatch still claimable: %+v %v", d2, err)
+	}
+}
+
+// TestCancelRunWithWorkIdempotentOnAlreadyCancelled verifies the crash-gap
+// recovery path: re-applying CancelRunWithWork on a run already in "cancelled"
+// fences any work that was left by a crash between the original transition and
+// the original work revocation.
+func TestCancelRunWithWorkIdempotentOnAlreadyCancelled(t *testing.T) {
+	s := openTemp(t)
+	if err := s.CreateRun(&state.Run{ID: "run"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateActivation(&state.Activation{ID: "act", NodeID: "node", RunID: "run", State: "running"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RegisterWorker(state.Worker{ID: "worker", Capacity: 2, Capabilities: []state.WorkerCapability{{Name: "test"}}, LastSeen: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(workers.ExecuteRequest{Executor: "test"})
+	if err := s.EnqueueDispatch(state.Dispatch{AssignmentID: "a", ActivationID: "act", RunID: "run", AttemptID: "attempt", Executor: "test", Request: raw}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ClaimDispatch("worker", time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a crash: transition the run to cancelled but skip CancelRunWork.
+	if _, err := s.db.Exec(`UPDATE runs SET state='cancelled' WHERE id='run'`); err != nil {
+		t.Fatal(err)
+	}
+
+	// CancelRunWithWork on an already-cancelled run must fence outstanding work.
+	changed, err := s.CancelRunWithWork("run", []string{"created", "running", "waiting", "paused"})
+	if err != nil || !changed {
+		t.Fatalf("idempotent CancelRunWithWork: changed=%v err=%v", changed, err)
+	}
+	assignments, err := s.ListAssignments("run")
+	if err != nil || len(assignments) != 1 || assignments[0].State != "cancelled" {
+		t.Fatalf("assignments after idempotent cancel=%+v err=%v", assignments, err)
+	}
+	// No new dispatch claim possible after idempotent fencing.
+	d, _, err := s.ClaimDispatch("worker", time.Now().Add(time.Minute))
+	if err != nil || d != nil {
+		t.Fatalf("stranded dispatch still claimable after idempotent fencing: %+v %v", d, err)
+	}
+}
+
+// TestCancelRunWithWorkReturnsAlreadyTerminalRunsAsNoOp verifies that
+// succeeded and failed runs are not affected.
+func TestCancelRunWithWorkReturnsAlreadyTerminalRunsAsNoOp(t *testing.T) {
+	for _, terminal := range []string{"succeeded", "failed"} {
+		t.Run(terminal, func(t *testing.T) {
+			s := openTemp(t)
+			if err := s.CreateRun(&state.Run{ID: "run"}); err != nil {
+				t.Fatal(err)
+			}
+			// Drive the run to a terminal state using SetRunState.
+			if err := s.SetRunState("run", terminal); err != nil {
+				t.Fatal(err)
+			}
+			changed, err := s.CancelRunWithWork("run", []string{"created", "running", "waiting", "paused"})
+			if err != nil || changed {
+				t.Fatalf("terminal run modified: changed=%v err=%v", changed, err)
+			}
+			run, _ := s.GetRun("run")
+			if run.State != terminal {
+				t.Fatalf("terminal state mutated: %q", run.State)
+			}
+		})
+	}
+}
+
+// TestCancelRunWithWorkSerializesAgainstConcurrentClaim verifies that after an
+// atomic cancel, a concurrent worker claim for the same run is blocked.
+func TestCancelRunWithWorkSerializesAgainstConcurrentClaim(t *testing.T) {
+	s := openTemp(t)
+	if err := s.CreateRun(&state.Run{ID: "run"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RegisterWorker(state.Worker{ID: "worker", Capacity: 2, Capabilities: []state.WorkerCapability{{Name: "test"}}, LastSeen: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(workers.ExecuteRequest{Executor: "test"})
+	for i := 0; i < 3; i++ {
+		d := state.Dispatch{AssignmentID: fmt.Sprintf("a%d", i), ActivationID: fmt.Sprintf("act%d", i), RunID: "run", AttemptID: fmt.Sprintf("att%d", i), Executor: "test", Request: raw}
+		if err := s.EnqueueDispatch(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claimDone := make(chan error, 1)
+	go func() {
+		_, _, err := s.ClaimDispatch("worker", time.Now().Add(time.Minute))
+		claimDone <- err
+	}()
+	changed, err := s.CancelRunWithWork("run", []string{"created", "running", "waiting", "paused"})
+	if err != nil || !changed {
+		t.Fatalf("CancelRunWithWork: changed=%v err=%v", changed, err)
+	}
+	if err := <-claimDone; err != nil {
+		t.Fatal(err)
+	}
+	assignments, err := s.ListAssignments("run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range assignments {
+		if a.State != "cancelled" {
+			t.Fatalf("concurrent claim escaped cancellation: %+v", a)
+		}
+	}
+	// All pending dispatches must be cancelled and unavailable to workers.
+	for i := 0; i < 5; i++ {
+		d, _, err := s.ClaimDispatch("worker", time.Now().Add(time.Minute))
+		if err != nil || d != nil {
+			t.Fatalf("claim %d: cancelled dispatch dispatched %+v %v", i, d, err)
+		}
+	}
+}
+
+// TestCancelRunWithWorkPreservesSucceededActivations ensures that activations
+// that completed before cancellation are not retroactively revoked.
+func TestCancelRunWithWorkPreservesSucceededActivations(t *testing.T) {
+	s := openTemp(t)
+	if err := s.CreateRun(&state.Run{ID: "run"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"done", "pending"} {
+		act := &state.Activation{ID: id, NodeID: id, RunID: "run", State: "running"}
+		if err := s.CreateActivation(act); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.SetActivationOutputs("done", map[string]any{"v": 1}); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := s.CancelRunWithWork("run", []string{"created", "running", "waiting", "paused"})
+	if err != nil || !changed {
+		t.Fatalf("CancelRunWithWork: changed=%v err=%v", changed, err)
+	}
+	done, err := s.GetActivation("done")
+	if err != nil || done.State != "succeeded" {
+		t.Fatalf("succeeded activation was cancelled: %+v err=%v", done, err)
+	}
+	pending, err := s.GetActivation("pending")
+	if err != nil || pending.State != "cancelled" {
+		t.Fatalf("pending activation not cancelled: %+v err=%v", pending, err)
+	}
+}
+
+// TestCancelRunWithWorkRepeatedCancellationReportsRecordedState verifies that
+// calling CancelRunWithWork twice returns the already-cancelled state without
+// error on the second call.
+func TestCancelRunWithWorkRepeatedCancellationReportsRecordedState(t *testing.T) {
+	s := openTemp(t)
+	if err := s.CreateRun(&state.Run{ID: "run"}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		changed, err := s.CancelRunWithWork("run", []string{"created", "running", "waiting", "paused"})
+		if err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+		if !changed {
+			t.Fatalf("call %d: expected changed=true", i)
+		}
+	}
+	run, _ := s.GetRun("run")
+	if run.State != "cancelled" {
+		t.Fatalf("run state=%q after repeated cancel", run.State)
+	}
+}
+
+// TestCancelRunWithWorkWaitingAndPausedRuns verifies the transition from
+// waiting and paused states.
+func TestCancelRunWithWorkWaitingAndPausedRuns(t *testing.T) {
+	for _, from := range []string{"waiting", "paused"} {
+		t.Run(from, func(t *testing.T) {
+			s := openTemp(t)
+			if err := s.CreateRun(&state.Run{ID: "run"}); err != nil {
+				t.Fatal(err)
+			}
+			// Drive to the desired state via SetRunState.
+			if err := s.SetRunState("run", from); err != nil {
+				t.Fatal(err)
+			}
+			changed, err := s.CancelRunWithWork("run", []string{"created", "running", "waiting", "paused"})
+			if err != nil || !changed {
+				t.Fatalf("CancelRunWithWork from %q: changed=%v err=%v", from, changed, err)
+			}
+			run, _ := s.GetRun("run")
+			if run.State != "cancelled" {
+				t.Fatalf("run state=%q after cancel from %q", run.State, from)
+			}
+		})
+	}
+}
+
+// TestRecoverRunsReconcilesOrphanedCancelledWorkAfterCrash verifies the
+// crash-gap reconciliation path in RecoverRuns: a run left in "cancelled"
+// with live assignments (simulating a crash between state transition and
+// CancelRunWork) is fully fenced on the next startup.
+func TestRecoverRunsReconcilesOrphanedCancelledWorkAfterCrash(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "crash.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.CreateRun(&state.Run{ID: "run"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateActivation(&state.Activation{ID: "act", NodeID: "node", RunID: "run", State: "running"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RegisterWorker(state.Worker{ID: "worker", Capacity: 1, Capabilities: []state.WorkerCapability{{Name: "test"}}, LastSeen: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(workers.ExecuteRequest{Executor: "test"})
+	if err := s.EnqueueDispatch(state.Dispatch{AssignmentID: "a", ActivationID: "act", RunID: "run", AttemptID: "attempt", Executor: "test", Request: raw}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ClaimDispatch("worker", time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a crash between TransitionRunState and CancelRunWork by
+	// writing the cancelled state directly without fencing the assignment.
+	if _, err := s.db.Exec(`UPDATE runs SET state='cancelled' WHERE id='run'`); err != nil {
+		t.Fatal(err)
+	}
+	// Confirm that work is still live before recovery.
+	assignments, err := s.ListAssignments("run")
+	if err != nil || len(assignments) != 1 || assignments[0].State != "active" {
+		t.Fatalf("assignment state before recovery=%+v err=%v", assignments, err)
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if _, err := reopened.StartCoordinator(); err != nil {
+		t.Fatal(err)
+	}
+	s = reopened
+	assignments, err = s.ListAssignments("run")
+	if err != nil || len(assignments) != 1 || assignments[0].State != "cancelled" {
+		t.Fatalf("stranded assignment not fenced: %+v err=%v", assignments, err)
+	}
+	d, _, err := s.ClaimDispatch("worker", time.Now().Add(time.Minute))
+	if err != nil || d != nil {
+		t.Fatalf("stranded dispatch claimable after recovery fencing: %+v %v", d, err)
+	}
+}
+
+func TestRunCancellationRollsBackWhenDispatchFenceFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cancel.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(s.CreateRun(&state.Run{ID: "run"}))
+	must(s.RegisterWorker(state.Worker{ID: "worker", Capacity: 1, Capabilities: []state.WorkerCapability{{Name: "test"}}, LastSeen: time.Now()}))
+	must(s.EnqueueDispatch(state.Dispatch{AssignmentID: "a", ActivationID: "act", RunID: "run", AttemptID: "attempt", Executor: "test", Request: []byte(`{}`)}))
+	d, generation, err := s.ClaimDispatch("worker", time.Now().Add(time.Minute))
+	if err != nil || d == nil {
+		t.Fatalf("claim = %+v, %v", d, err)
+	}
+	_, err = s.db.Exec(`CREATE TRIGGER fail_dispatch_fence BEFORE UPDATE OF state ON dispatches
+		WHEN NEW.state='cancelled' BEGIN SELECT RAISE(ABORT, 'injected dispatch fence failure'); END`)
+	must(err)
+	if ok, err := s.CancelRunWithWork("run", []string{"created"}); err == nil || ok {
+		t.Fatalf("cancellation = %v, %v", ok, err)
+	}
+	must(s.Close())
+	reopened, err := Open(path)
+	must(err)
+	defer reopened.Close()
+	run, err := reopened.GetRun("run")
+	if err != nil || run.State != "created" {
+		t.Fatalf("run after rollback = %+v, %v", run, err)
+	}
+	assignments, err := reopened.ListAssignments("run")
+	if err != nil || len(assignments) != 1 || assignments[0].State != "active" || assignments[0].Generation != generation {
+		t.Fatalf("assignments after rollback = %+v, %v", assignments, err)
+	}
+	_, err = reopened.db.Exec(`DROP TRIGGER fail_dispatch_fence`)
+	must(err)
+	if ok, err := reopened.CancelRunWithWork("run", []string{"created"}); err != nil || !ok {
+		t.Fatalf("cancellation after reopen = %v, %v", ok, err)
+	}
+}
+
+func TestCancellationSerializesWithResultCommit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "completion.db")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	completer, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer completer.Close()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(store.RegisterWorker(state.Worker{ID: "worker", Capacity: 1, Capabilities: []state.WorkerCapability{{Name: "test"}}, LastSeen: time.Now()}))
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("work-%d", i)
+		must(store.CreateRun(&state.Run{ID: id}))
+		must(store.EnqueueDispatch(state.Dispatch{AssignmentID: id, ActivationID: id, RunID: id, AttemptID: id, Executor: "test", Request: []byte(`{}`)}))
+		d, generation, err := store.ClaimDispatch("worker", time.Now().Add(time.Minute))
+		if err != nil || d == nil {
+			t.Fatalf("claim = %+v, %v", d, err)
+		}
+		a := state.Assignment{RunID: id, ActivationID: id, WorkerID: "worker", AssignmentID: id, AttemptID: id, Generation: generation}
+		type completion struct {
+			ok  bool
+			err error
+		}
+		done := make(chan completion, 1)
+		go func() {
+			ok, err := completer.CompleteWorkerAssignment(a, "succeeded", time.Now(), []byte(`{"outputs":{"value":true}}`))
+			done <- completion{ok, err}
+		}()
+		if ok, err := store.CancelRunWithWork(id, []string{"created"}); err != nil || !ok {
+			t.Fatalf("cancel = %v, %v", ok, err)
+		}
+		finished := <-done
+		must(finished.err)
+		raw, err := store.WorkerResult(id)
+		must(err)
+		if (raw != nil) != finished.ok {
+			t.Fatalf("committed = %v, stored = %s", finished.ok, raw)
+		}
+		expected := "cancelled"
+		if finished.ok {
+			expected = "succeeded"
+		}
+		assignments, err := store.ListAssignments(id)
+		if err != nil || len(assignments) != 1 || assignments[0].State != expected {
+			t.Fatalf("assignments = %+v, %v, expected %q", assignments, err, expected)
+		}
 	}
 }
