@@ -1,0 +1,54 @@
+{
+  "byNode": {
+    "prepare-text": {
+      "outputs": {
+        "passed": true,
+        "exitCode": 0,
+        "signal": null,
+        "stdout": "Please fix the export crash.",
+        "stderr": "",
+        "durationMs": 0
+      }
+    },
+    "classify": {
+      "outputs": {
+        "decision": {
+          "version": "1",
+          "provider": "ollama",
+          "requestedModel": "tev1:4b-q4_K_M",
+          "answers": {
+            "actionable": { "type": "noul", "noul": 0.82 }
+          }
+        }
+      }
+    },
+    "mark-accept": {
+      "outputs": {
+        "passed": true,
+        "exitCode": 0,
+        "signal": null,
+        "stdout": "accept\n",
+        "stderr": "",
+        "durationMs": 0
+      }
+    },
+    "handle": {
+      "outputs": {
+        "note": {
+          "digest": "sha256:fake-handle-note",
+          "mime": "text/markdown"
+        }
+      }
+    },
+    "verify-route": {
+      "outputs": {
+        "passed": true,
+        "exitCode": 0,
+        "signal": null,
+        "stdout": "",
+        "stderr": "",
+        "durationMs": 0
+      }
+    }
+  }
+}

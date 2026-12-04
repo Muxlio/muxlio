@@ -1,0 +1,68 @@
+{
+  "digest": "sha256:a15c48d88e30ecb21aa2b5087d843857ab13848c2ae9487799411e273f20ee2b",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "prompt"
+    ]
+  },
+  "irVersion": "1.0",
+  "name": "a2a-minimal",
+  "requiredExecutors": [
+    "agent/a2a"
+  ],
+  "root": "root",
+  "subgraphs": {
+    "root": {
+      "nodes": [
+        {
+          "id": "submit-remote",
+          "kind": "execute",
+          "executor": "agent/a2a",
+          "requiredCapabilities": {
+            "remoteTask": "1"
+          },
+          "task": "Complete the prompt and write result.json.",
+          "params": {
+            "url": "https://agent.example",
+            "timeout": "30s"
+          },
+          "inputs": {
+            "prompt": {
+              "expr": {
+                "op": "field",
+                "expr": {
+                  "op": "input"
+                },
+                "name": "prompt"
+              }
+            }
+          },
+          "outputs": {
+            "result": {
+              "mime": "application/json",
+              "path": "result.json"
+            }
+          },
+          "retry": {
+            "maxAttempts": 1,
+            "effect": "reconcilable"
+          }
+        }
+      ],
+      "output": {
+        "result": {
+          "ref": {
+            "node": "submit-remote",
+            "port": "result"
+          }
+        }
+      }
+    }
+  }
+}

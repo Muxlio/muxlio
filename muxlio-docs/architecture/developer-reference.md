@@ -187,6 +187,13 @@ With no `--adapters`, `run` uses the fake executor, which generates placeholder 
 `examples/acp.workflow.ts` and `examples/a2a.workflow.ts` are minimal ACP and A2A
 workflows with fake-config dry runs; see [Which adapter should I use?](../adapters.md).
 
+`examples/systemone/` ships System One decision authoring helpers (`types.ts`,
+`decisionTask()`) and three workflows: a command/decision/agent trio, a branch
+routing sample with deterministic command verification, and a concurrent
+classification map. Dry-run with the bundled `*.fake.json` files; live runs
+require opt-in `decision-systemone` worker configuration documented in
+[`examples/systemone/README.md`](https://github.com/Muxlio/muxlio/tree/main/examples/systemone/README.md).
+
 `examples/local.workflow.ts` mixes an inline command task with an inline agent
 summary task. From a built checkout, check the bindings, fake-run the same plan,
 and inspect its persisted result:

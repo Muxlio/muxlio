@@ -1,0 +1,241 @@
+{
+  "digest": "sha256:27c563479e30df65f72241ed0d0545941b726526da6651fee94696da0f5937a0",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "report": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "report"
+    ]
+  },
+  "irVersion": "1.0",
+  "name": "systemone-tev1-trio",
+  "requiredExecutors": [
+    "agent/codex",
+    "command",
+    "decision-systemone"
+  ],
+  "root": "root",
+  "subgraphs": {
+    "root": {
+      "nodes": [
+        {
+          "id": "normalize-report",
+          "kind": "execute",
+          "executor": "command",
+          "params": {
+            "program": "node",
+            "args": [
+              "-e",
+              "const t=process.argv[2]||'';if(!String(t).trim())process.exit(2);process.stdout.write(String(t).trim())",
+              ""
+            ],
+            "argTemplates": [
+              null,
+              null,
+              "{{report}}"
+            ],
+            "onNonZero": "return"
+          },
+          "inputs": {
+            "report": {
+              "expr": {
+                "op": "field",
+                "expr": {
+                  "op": "input"
+                },
+                "name": "report"
+              }
+            }
+          },
+          "outputs": {
+            "passed": {
+              "mime": "application/json",
+              "schema": {
+                "type": "boolean"
+              }
+            },
+            "exitCode": {
+              "mime": "application/json",
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "signal": {
+              "mime": "application/json",
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "stdout": {
+              "mime": "application/json",
+              "schema": {
+                "type": "string"
+              }
+            },
+            "stderr": {
+              "mime": "application/json",
+              "schema": {
+                "type": "string"
+              }
+            },
+            "durationMs": {
+              "mime": "application/json",
+              "schema": {
+                "type": "number"
+              }
+            }
+          }
+        },
+        {
+          "id": "assess",
+          "kind": "execute",
+          "executor": "decision-systemone",
+          "workspaceMode": "empty",
+          "task": "Score the normalized report with structured questions.",
+          "params": {
+            "provider": "ollama",
+            "questions": {
+              "is_bug": {
+                "type": "noul",
+                "instructions": "Does the text describe a reproducible defect?"
+              },
+              "category": {
+                "type": "choice",
+                "instructions": "Classify the report.",
+                "criteria": {
+                  "bug": "Broken behavior",
+                  "feature": "Missing capability",
+                  "performance": "Slowness",
+                  "unknown": "Insufficient detail"
+                }
+              },
+              "severity": {
+                "type": "score",
+                "instructions": "Estimate operational impact.",
+                "criteria": [
+                  "Negligible",
+                  "Minor",
+                  "Moderate",
+                  "Major",
+                  "Critical"
+                ]
+              }
+            },
+            "model": "tev1:4b-q4_K_M"
+          },
+          "inputs": {
+            "state": {
+              "ref": {
+                "node": "normalize-report",
+                "port": "stdout"
+              }
+            }
+          },
+          "outputs": {
+            "decision": {
+              "mime": "application/json",
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "const": "1"
+                  },
+                  "provider": {
+                    "type": "string"
+                  },
+                  "requestedModel": {
+                    "type": "string"
+                  },
+                  "reportedModel": {
+                    "type": "string"
+                  },
+                  "upstreamProvider": {
+                    "type": "string"
+                  },
+                  "requestId": {
+                    "type": "string"
+                  },
+                  "answers": {
+                    "type": "object",
+                    "additionalProperties": {}
+                  }
+                },
+                "required": [
+                  "version",
+                  "provider",
+                  "requestedModel",
+                  "answers"
+                ]
+              }
+            }
+          },
+          "retry": {
+            "maxAttempts": 2,
+            "effect": "retryable",
+            "backoffSeconds": 2,
+            "maxBackoffSeconds": 30
+          }
+        },
+        {
+          "id": "summarize",
+          "kind": "execute",
+          "executor": "agent/codex",
+          "task": "Read the structured assessment JSON and write summary.md with a short neutral summary.",
+          "inputs": {
+            "assessment": {
+              "ref": {
+                "node": "assess",
+                "port": "decision"
+              }
+            },
+            "__after_0": {
+              "ref": {
+                "node": "assess",
+                "port": "decision"
+              }
+            }
+          },
+          "outputs": {
+            "summary": {
+              "mime": "text/markdown",
+              "path": "summary.md"
+            }
+          }
+        }
+      ],
+      "output": {
+        "assessment": {
+          "ref": {
+            "node": "assess",
+            "port": "decision"
+          }
+        },
+        "summary": {
+          "ref": {
+            "node": "summarize",
+            "port": "summary"
+          }
+        }
+      }
+    }
+  }
+}

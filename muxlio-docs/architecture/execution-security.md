@@ -169,6 +169,10 @@ mappings, for example:
 Only declared, allowlisted names resolve, immediately before execution on that
 worker. A handle cannot read arbitrary environment variables. Missing or denied
 handles fail without disclosing their values. Retries resolve handles again.
+Opt-in `decision-systemone` uses operator `DECISION_*` environment variables and
+optional `DECISION_CREDENTIAL_ENV` for hosted bearer tokens; provider secrets do
+not belong in workflow `params` or run input (see
+[`examples/systemone/README.md`](https://github.com/Muxlio/muxlio/tree/main/examples/systemone/README.md)).
 The adapter receives resolved values through its existing stdin secret contract;
 the durable assignment contains handles only. Transient local `Secrets` values
 are excluded from JSON and refused by durable coordinator dispatch.

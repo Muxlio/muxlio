@@ -46,10 +46,15 @@ func TestAdapterExampleWorkflowsFakeDryRun(t *testing.T) {
 		return out
 	}
 
-	for _, name := range []string{"acp", "a2a"} {
-		workflow := filepath.Join(root, "examples", name+".workflow.ts")
-		input := filepath.Join(root, "examples", name+".input.json")
-		fake := filepath.Join(root, "examples", name+".fake.json")
+	systemone := []string{"tev1-trio", "semantic-route", "classify-batch"}
+	for _, name := range append([]string{"acp", "a2a"}, systemone...) {
+		dir := filepath.Join(root, "examples")
+		if name == "tev1-trio" || name == "semantic-route" || name == "classify-batch" {
+			dir = filepath.Join(root, "examples", "systemone")
+		}
+		workflow := filepath.Join(dir, name+".workflow.ts")
+		input := filepath.Join(dir, name+".input.json")
+		fake := filepath.Join(dir, name+".fake.json")
 		call(t, "check", workflow, "--json")
 		compiled := filepath.Join(dir, name+".plan.json")
 		call(t, "build", workflow, "--out", compiled, "--json")

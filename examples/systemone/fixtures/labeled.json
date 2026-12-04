@@ -1,0 +1,21 @@
+[
+  {
+    "id": "case-1",
+    "state": "The application crashes when exporting a report.",
+    "questions": ["is_bug", "category", "severity"],
+    "expected": {
+      "is_bug": { "type": "noul", "label": true, "noulMin": 0.5 },
+      "category": { "type": "choice", "choice": "bug" },
+      "severity": { "type": "score", "level": 2 }
+    }
+  },
+  {
+    "id": "case-2",
+    "state": "Maybe improve speed someday.",
+    "questions": ["is_bug", "category", "severity"],
+    "expected": {
+      "is_bug": { "type": "noul", "label": false, "noulMax": 0.5 },
+      "category": { "type": "choice", "choice": "performance" }
+    }
+  }
+]

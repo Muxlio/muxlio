@@ -1,0 +1,64 @@
+{
+  "digest": "sha256:62ff8b2c8d21c51256036e6eb512ec7921d9059cdf62cd522bed9870ea59fcd4",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "question": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "question"
+    ]
+  },
+  "irVersion": "1.0",
+  "name": "acp-minimal",
+  "requiredExecutors": [
+    "agent/acp"
+  ],
+  "root": "root",
+  "subgraphs": {
+    "root": {
+      "nodes": [
+        {
+          "id": "run-acp-agent",
+          "kind": "execute",
+          "executor": "agent/acp",
+          "task": "Answer the question and write answer.json with a short JSON object.",
+          "params": {
+            "program": "/absolute/path/to/acp-compatible-agent",
+            "args": [
+              "--acp"
+            ],
+            "timeout": "10m"
+          },
+          "inputs": {
+            "question": {
+              "expr": {
+                "op": "field",
+                "expr": {
+                  "op": "input"
+                },
+                "name": "question"
+              }
+            }
+          },
+          "outputs": {
+            "answer": {
+              "mime": "application/json",
+              "path": "answer.json"
+            }
+          }
+        }
+      ],
+      "output": {
+        "answer": {
+          "ref": {
+            "node": "run-acp-agent",
+            "port": "answer"
+          }
+        }
+      }
+    }
+  }
+}

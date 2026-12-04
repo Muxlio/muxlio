@@ -1,0 +1,16 @@
+{
+  "byExecutor": {
+    "decision-systemone": {
+      "outputs": {
+        "decision": {
+          "version": "1",
+          "provider": "ollama",
+          "requestedModel": "tev1:4b-q4_K_M",
+          "answers": {
+            "label": { "type": "choice", "choice": "alpha" }
+          }
+        }
+      }
+    }
+  }
+}

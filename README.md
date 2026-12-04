@@ -152,6 +152,7 @@ muxlio service restart
 | [MCP Integration](muxlio-docs/mcp.md) — build and run from your assistant | [MCP tools and protocol](muxlio-docs/architecture/mcp-reference.md) |
 | [Observability UI](muxlio-docs/ui-operations.md) — follow progress and results | [Operations API](muxlio-docs/architecture/operations-reference.md) |
 | [Benchmarks](muxlio-docs/benchmarks.md) — what the suite checks | [Benchmark methodology](muxlio-docs/architecture/benchmark-methodology.md) |
+| [System One decision examples](examples/systemone/README.md) — Ollama / hosted setup and dry-run workflows | [Decision executor](muxlio-docs/adapters.md#system-one-decision-executor-decision-systemone) |
 
 Explore the [architecture](muxlio-docs/architecture/overview.md),
 [execution and security contracts](muxlio-docs/architecture/execution-security.md),

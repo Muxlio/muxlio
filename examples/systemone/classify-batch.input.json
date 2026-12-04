@@ -1,0 +1,6 @@
+{
+  "items": [
+    { "id": "a", "text": "Short entry about category A." },
+    { "id": "b", "text": "Another note likely in category B." }
+  ]
+}

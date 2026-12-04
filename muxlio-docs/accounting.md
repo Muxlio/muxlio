@@ -178,6 +178,16 @@ reset invalidates the baseline. Monetary units retain cost basis `unspecified`.
 Nonmonetary units require the adapter parameter `meteringAuthority` to identify
 the backend's meter; the reported unit is preserved.
 
+### `decision-systemone`
+
+When the provider returns `usage`, the adapter records canonical token meters on
+the attempt. Ollama may report `output_tokens: 0` for structured decision responses;
+that reported zero is stored as zero, not inferred from credits or context size.
+OpenRouter may include `cost` in usage; local Ollama runs have no API-equivalent
+charge in accounting. Missing usage stays unavailable. See
+[`examples/systemone/README.md`](https://github.com/Muxlio/muxlio/tree/main/examples/systemone/README.md)
+for operator setup and illustrative local baselines (not CI targets).
+
 ## USD reference valuation
 
 The default USD metric is **Estimated reference value (USD)**. The shared

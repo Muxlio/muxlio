@@ -105,6 +105,22 @@ Pin the executor on decision nodes. Provider in task `params` must match
 | Probe | Validates operator configuration and credential availability; does not run inference or install models |
 | Accounting | Canonical tokens when reported; otherwise unavailable |
 
+Authoring helpers and runnable examples (command, decision, agent, concurrent
+map, branch routing) live under
+[`examples/systemone/`](https://github.com/Muxlio/muxlio/tree/main/examples/systemone).
+Compile and dry-run without live inference:
+
+```sh
+npm run build
+muxlio test examples/systemone/tev1-trio.workflow.ts \
+  --input examples/systemone/tev1-trio.input.json \
+  --fake-config examples/systemone/tev1-trio.fake.json --json
+```
+
+Operator setup (Ollama on `127.0.0.1:11434`, TypeSafe/OpenRouter bearer secrets,
+curl smoke test, doctor/preflight) is documented in
+[`examples/systemone/README.md`](https://github.com/Muxlio/muxlio/tree/main/examples/systemone/README.md).
+
 ### Generic local agents — Agent Client Protocol (ACP)
 
 Executor: `agent/acp`.

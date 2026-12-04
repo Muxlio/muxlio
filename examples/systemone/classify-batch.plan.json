@@ -1,0 +1,170 @@
+{
+  "digest": "sha256:b1c0b4c6330127927aec30b1368fbc86afa5a32a5e7591f147c1e13235329ed4",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "id",
+            "text"
+          ]
+        },
+        "minItems": 1,
+        "maxItems": 100
+      }
+    },
+    "required": [
+      "items"
+    ]
+  },
+  "irVersion": "1.0",
+  "name": "systemone-classify-batch",
+  "requiredExecutors": [
+    "decision-systemone"
+  ],
+  "root": "root",
+  "subgraphs": {
+    "root": {
+      "nodes": [
+        {
+          "id": "each__0",
+          "kind": "map",
+          "items": {
+            "op": "field",
+            "expr": {
+              "op": "input"
+            },
+            "name": "items"
+          },
+          "key": {
+            "op": "field",
+            "expr": {
+              "op": "item"
+            },
+            "name": "id"
+          },
+          "concurrency": 4,
+          "maxItems": 100,
+          "bodyRef": "each__0_body__1"
+        }
+      ],
+      "output": {
+        "results": {
+          "ref": {
+            "node": "each__0",
+            "port": "items"
+          }
+        }
+      }
+    },
+    "each__0_body__1": {
+      "nodes": [
+        {
+          "id": "label",
+          "kind": "execute",
+          "executor": "decision-systemone",
+          "workspaceMode": "empty",
+          "task": "Choose the closest label for this item.",
+          "params": {
+            "provider": "ollama",
+            "questions": {
+              "label": {
+                "type": "choice",
+                "instructions": "Choose the closest label.",
+                "criteria": {
+                  "alpha": "Category A",
+                  "beta": "Category B",
+                  "other": "Everything else"
+                }
+              }
+            }
+          },
+          "inputs": {
+            "state": {
+              "expr": {
+                "op": "field",
+                "expr": {
+                  "op": "item"
+                },
+                "name": "text"
+              }
+            }
+          },
+          "outputs": {
+            "decision": {
+              "mime": "application/json",
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "const": "1"
+                  },
+                  "provider": {
+                    "type": "string"
+                  },
+                  "requestedModel": {
+                    "type": "string"
+                  },
+                  "reportedModel": {
+                    "type": "string"
+                  },
+                  "upstreamProvider": {
+                    "type": "string"
+                  },
+                  "requestId": {
+                    "type": "string"
+                  },
+                  "answers": {
+                    "type": "object",
+                    "additionalProperties": {}
+                  }
+                },
+                "required": [
+                  "version",
+                  "provider",
+                  "requestedModel",
+                  "answers"
+                ]
+              }
+            }
+          },
+          "retry": {
+            "maxAttempts": 2,
+            "effect": "retryable",
+            "backoffSeconds": 2,
+            "maxBackoffSeconds": 30
+          }
+        }
+      ],
+      "output": {
+        "id": {
+          "expr": {
+            "op": "field",
+            "expr": {
+              "op": "item"
+            },
+            "name": "id"
+          }
+        },
+        "label": {
+          "ref": {
+            "node": "label",
+            "port": "decision"
+          }
+        }
+      }
+    }
+  }
+}

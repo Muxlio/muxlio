@@ -24,3 +24,7 @@ results so a measurement can be inspected.
 No real-provider performance results are shipped with this suite. To run it,
 understand its limits, or publish results, use the
 [benchmark methodology](architecture/benchmark-methodology.md).
+
+For System One decision evaluation (offline fixture metrics and opt-in live curl
+probes), see [`examples/systemone/benchmark.sh`](https://github.com/Muxlio/muxlio/tree/main/examples/systemone/benchmark.sh)
+and [`examples/systemone/README.md`](https://github.com/Muxlio/muxlio/tree/main/examples/systemone/README.md).

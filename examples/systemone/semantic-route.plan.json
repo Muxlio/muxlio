@@ -1,0 +1,275 @@
+{
+  "digest": "sha256:3baa8758675ad4967735010a67b4019710d75ff657cb98d3738095b145947063",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "text": {
+        "type": "string",
+        "minLength": 1
+      },
+      "provider": {
+        "type": "string",
+        "default": "ollama"
+      },
+      "model": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "text"
+    ]
+  },
+  "irVersion": "1.0",
+  "name": "systemone-semantic-route",
+  "requiredExecutors": [
+    "agent/codex",
+    "command",
+    "decision-systemone"
+  ],
+  "root": "root",
+  "subgraphs": {
+    "root": {
+      "nodes": [
+        {
+          "id": "prepare-text",
+          "kind": "execute",
+          "executor": "command",
+          "params": {
+            "program": "node",
+            "args": [
+              "-e",
+              "const s=process.argv[2];process.stdout.write(String(s??'').trim())",
+              ""
+            ],
+            "argTemplates": [
+              null,
+              null,
+              "{{text}}"
+            ],
+            "onNonZero": "return"
+          },
+          "inputs": {
+            "text": {
+              "expr": {
+                "op": "field",
+                "expr": {
+                  "op": "input"
+                },
+                "name": "text"
+              }
+            }
+          }
+        },
+        {
+          "id": "classify",
+          "kind": "execute",
+          "executor": "decision-systemone",
+          "workspaceMode": "empty",
+          "task": "Decide whether the text is actionable.",
+          "params": {
+            "provider": "ollama",
+            "questions": {
+              "actionable": {
+                "type": "noul",
+                "instructions": "Is there enough detail to act without follow-up?",
+                "criteria": {
+                  "true": "Actionable",
+                  "false": "Needs clarification"
+                }
+              }
+            }
+          },
+          "retry": {
+            "maxAttempts": 2,
+            "effect": "retryable",
+            "backoffSeconds": 2,
+            "maxBackoffSeconds": 30
+          },
+          "inputs": {
+            "state": {
+              "ref": {
+                "node": "prepare-text",
+                "port": "stdout"
+              }
+            }
+          },
+          "outputs": {
+            "decision": {
+              "mime": "application/json"
+            }
+          }
+        },
+        {
+          "id": "route",
+          "kind": "branch",
+          "condition": {
+            "op": "or",
+            "left": {
+              "op": "eq",
+              "left": {
+                "op": "field",
+                "expr": {
+                  "op": "field",
+                  "expr": {
+                    "op": "field",
+                    "expr": {
+                      "op": "ref",
+                      "node": "classify",
+                      "port": "decision"
+                    },
+                    "name": "answers"
+                  },
+                  "name": "actionable"
+                },
+                "name": "type"
+              },
+              "right": {
+                "op": "literal",
+                "value": "refusal"
+              }
+            },
+            "right": {
+              "op": "gt",
+              "left": {
+                "op": "literal",
+                "value": 0.55
+              },
+              "right": {
+                "op": "field",
+                "expr": {
+                  "op": "field",
+                  "expr": {
+                    "op": "field",
+                    "expr": {
+                      "op": "ref",
+                      "node": "classify",
+                      "port": "decision"
+                    },
+                    "name": "answers"
+                  },
+                  "name": "actionable"
+                },
+                "name": "noul"
+              }
+            }
+          },
+          "thenRef": "route_then__0",
+          "elseRef": "route_else__1"
+        },
+        {
+          "id": "verify-route",
+          "kind": "execute",
+          "executor": "command",
+          "params": {
+            "program": "node",
+            "args": [
+              "-e",
+              "const r=process.argv[2];process.exit(r==='uncertain'||r==='accept'?0:3)",
+              ""
+            ],
+            "argTemplates": [
+              null,
+              null,
+              "{{route}}"
+            ],
+            "onNonZero": "return"
+          },
+          "inputs": {
+            "route": {
+              "ref": {
+                "node": "route",
+                "port": "result"
+              }
+            }
+          }
+        }
+      ],
+      "output": {
+        "route": {
+          "ref": {
+            "node": "route",
+            "port": "result"
+          }
+        },
+        "decision": {
+          "ref": {
+            "node": "classify",
+            "port": "decision"
+          }
+        }
+      }
+    },
+    "route_then__0": {
+      "nodes": [
+        {
+          "id": "mark-uncertain",
+          "kind": "execute",
+          "executor": "command",
+          "params": {
+            "program": "/bin/echo",
+            "args": [
+              "uncertain"
+            ],
+            "onNonZero": "return"
+          }
+        },
+        {
+          "id": "clarify",
+          "kind": "execute",
+          "executor": "agent/codex",
+          "task": "The input was ambiguous; write clarify.md listing missing details only.",
+          "outputs": {
+            "note": {
+              "mime": "text/markdown",
+              "path": "clarify.md"
+            }
+          }
+        }
+      ],
+      "output": {
+        "route": {
+          "expr": {
+            "op": "literal",
+            "value": "uncertain"
+          }
+        }
+      }
+    },
+    "route_else__1": {
+      "nodes": [
+        {
+          "id": "mark-accept",
+          "kind": "execute",
+          "executor": "command",
+          "params": {
+            "program": "/bin/echo",
+            "args": [
+              "accept"
+            ],
+            "onNonZero": "return"
+          }
+        },
+        {
+          "id": "handle",
+          "kind": "execute",
+          "executor": "agent/codex",
+          "task": "The input is actionable; write handle.md with next steps only.",
+          "outputs": {
+            "note": {
+              "mime": "text/markdown",
+              "path": "handle.md"
+            }
+          }
+        }
+      ],
+      "output": {
+        "route": {
+          "expr": {
+            "op": "literal",
+            "value": "accept"
+          }
+        }
+      }
+    }
+  }
+}
