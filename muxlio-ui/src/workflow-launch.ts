@@ -166,6 +166,20 @@ function resetWorkflowRunPreflight() {
   workflowRunResult.innerHTML = "";
 }
 
+function cancelWorkflowRunForNavigation() {
+  if (!workflowRunDialog.open) return;
+  workflowRunSession++;
+  workflowRunBusy = null;
+  workflowRunDialog.close();
+  const opener = workflowRunOpener;
+  workflowRunOpener = null;
+  if (opener?.isConnected) opener.focus();
+  else document.getElementById("openRunWorkflow")?.focus();
+  resetWorkflowRunPreflight();
+  setWorkflowRunStatus("");
+  syncWorkflowRunControls();
+}
+
 function closeWorkflowRunModal() {
   if (!workflowRunDialog.open || workflowRunBusy === "start") return;
   workflowRunSession++;
@@ -322,6 +336,7 @@ async function runWorkflowPreflight() {
 
 async function submitWorkflowRun() {
   if (workflowRunStartButton.disabled) return;
+  const session = workflowRunSession;
   const { raw } = parseWorkflowRunInput(workflowRunInput.value);
   const digest = JSON.stringify(workflowRunVersion.value);
   const workspace = JSON.stringify(workflowRunWorkspace.value);
@@ -341,6 +356,7 @@ async function submitWorkflowRun() {
   syncWorkflowRunControls();
   try {
     const result = await workflowRunPost("/v1/runs", body, key);
+    if (session !== workflowRunSession) return;
     if (typeof result?.runId !== "string" || !result.runId.trim())
       throw new Error(
         "The coordinator returned no run ID. Retry to confirm the submission.",
@@ -350,6 +366,7 @@ async function submitWorkflowRun() {
     closeWorkflowRunModal();
     navigateTo(`/runs/${encodeURIComponent(result.runId)}`);
   } catch (error) {
+    if (session !== workflowRunSession) return;
     // Keep the same key after an ambiguous response, including across reopens.
     if (
       error.status >= 400 &&
@@ -360,8 +377,10 @@ async function submitWorkflowRun() {
       workflowRunKeys.delete(body);
     workflowRunRequestError(error, "start");
   } finally {
-    workflowRunBusy = null;
-    syncWorkflowRunControls();
+    if (session === workflowRunSession) {
+      workflowRunBusy = null;
+      syncWorkflowRunControls();
+    }
   }
 }
 

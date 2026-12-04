@@ -326,7 +326,7 @@ navigate=function(){
   if(typeof stopTranscriptPage==='function')stopTranscriptPage();
   stopTranscriptPoll();stopInspectorSnapshotPoll();
   closeCancelRunModal(false);closeRetryRunModal(false);closePlanModal();
-  closeWorkflowRunModal();
+  cancelWorkflowRunForNavigation();
   if((document.getElementById('outputModal') as UIElement)?.hidden===false)closeArtifactOutput();
   (document.getElementById('runControls') as UIElement)?.remove();
   for(const c of requestControllers)(c as any).abort();
