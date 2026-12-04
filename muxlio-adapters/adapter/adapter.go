@@ -101,8 +101,13 @@ var responseSecrets map[string]string
 
 // ReadRequest decodes the Request from stdin.
 func ReadRequest() (*Request, error) {
+	return ReadRequestFrom(os.Stdin)
+}
+
+// ReadRequestFrom decodes a request and registers its secrets for WriteResponse.
+func ReadRequestFrom(reader io.Reader) (*Request, error) {
 	var req *Request
-	decoder := json.NewDecoder(os.Stdin)
+	decoder := json.NewDecoder(reader)
 	decoder.UseNumber()
 	if err := decoder.Decode(&req); err != nil {
 		return nil, fmt.Errorf("adapter: reading request: %w", err)
@@ -255,9 +260,17 @@ func ReadRequestWithManifest(raw []byte) (*Request, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := CheckRequestWithManifest(req, raw); err != nil {
+		return nil, err
+	}
+	return req, nil
+}
+
+// CheckRequestWithManifest applies the embedded manifest to a decoded request.
+func CheckRequestWithManifest(req *Request, raw []byte) error {
 	manifest, err := contract.ParseManifest(raw)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if req.Executor == "" {
 		req.Executor = manifest.Executor
@@ -266,12 +279,12 @@ func ReadRequestWithManifest(raw []byte) (*Request, error) {
 	// adapter protocol independently; runner versions are re-observed locally.
 	if req.Environment != nil {
 		if req.Environment.ProtocolDigest != manifest.ProtocolDigest() {
-			return nil, fmt.Errorf("environment adapter protocol digest mismatch")
+			return fmt.Errorf("environment adapter protocol digest mismatch")
 		}
 		manifest.Environment = req.Environment
 	}
 	if err := req.Check(manifest); err != nil {
-		return nil, err
+		return err
 	}
-	return req, nil
+	return nil
 }

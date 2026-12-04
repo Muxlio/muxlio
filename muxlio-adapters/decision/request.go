@@ -64,6 +64,16 @@ func ReadRequest(reader io.Reader, providers map[string]Provider) (*Request, err
 	if err != nil {
 		return nil, err
 	}
+	var req contract.Request
+	if err := contract.DecodeJSON(raw, &req); err != nil {
+		return nil, fmt.Errorf("invalid decision executor request")
+	}
+	return PrepareRequest(raw, req, providers)
+}
+
+// PrepareRequest checks the raw envelope shape and prepares the inference body.
+// Raw must already have passed ValidateJSON and req must be decoded from raw.
+func PrepareRequest(raw []byte, req contract.Request, providers map[string]Provider) (*Request, error) {
 	fields, ok := decodeObject(raw)
 	if !ok || !hasOnly(fields, "authorization", "traceContext", "environment",
 		"sessionInputs", "session", "action", "operationAttemptId", "effect", "idempotencyKey",
@@ -81,10 +91,6 @@ func ReadRequest(reader io.Reader, providers map[string]Provider) (*Request, err
 		if value, present := output[name]; present && !strings.HasPrefix(strings.TrimSpace(string(value)), `"`) {
 			return nil, fmt.Errorf("invalid decision output declaration")
 		}
-	}
-	var req contract.Request
-	if err := contract.DecodeJSON(raw, &req); err != nil {
-		return nil, fmt.Errorf("invalid decision executor request")
 	}
 	return prepare(req, providers)
 }
@@ -238,3 +244,6 @@ func (r *Request) Encode() ([]byte, error) {
 	}
 	return slices.Clone(r.body), nil
 }
+
+// Model returns the effective model selected for the invocation.
+func (r *Request) Model() string { return r.wire.Model }

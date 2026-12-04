@@ -67,6 +67,7 @@ var bundledAdapters = []conformancetest.Fixture{
 {"type":"runFinished","data":{"status":"success","finalText":"Kiro done."}}`,
 	},
 	{Executor: "command", Binary: "command", CLIName: "fixture-command", SuccessStream: "command output", RawOutput: true},
+	decisionSystemOneFixture(),
 }
 
 func TestBundledConformance(t *testing.T) {

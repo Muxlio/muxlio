@@ -1,0 +1,8 @@
+{
+  "manifestVersion": "1",
+  "contractVersion": "1",
+  "executor": "decision-systemone",
+  "executorVersion": "1",
+  "requiresHostExecution": true,
+  "probeVersion": "1"
+}
