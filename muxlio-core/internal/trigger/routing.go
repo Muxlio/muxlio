@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"reflect"
 	"strings"
 
@@ -274,19 +275,43 @@ func decodeJSONWithNumbers(raw []byte) (any, error) {
 }
 
 func jsonValuesEqual(a, b any) bool {
-	ra, err1 := json.Marshal(a)
-	rb, err2 := json.Marshal(b)
-	if err1 != nil || err2 != nil {
+	if na, ok := a.(json.Number); ok {
+		if nb, ok := b.(json.Number); ok {
+			return jsonNumbersEqual(na, nb)
+		}
+	}
+	switch va := a.(type) {
+	case map[string]any:
+		vb, ok := b.(map[string]any)
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for key, item := range va {
+			if !jsonValuesEqual(item, vb[key]) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		vb, ok := b.([]any)
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for i := range va {
+			if !jsonValuesEqual(va[i], vb[i]) {
+				return false
+			}
+		}
+		return true
+	default:
 		return reflect.DeepEqual(a, b)
 	}
-	var ca, cb any
-	decA := json.NewDecoder(bytes.NewReader(ra))
-	decA.UseNumber()
-	_ = decA.Decode(&ca)
-	decB := json.NewDecoder(bytes.NewReader(rb))
-	decB.UseNumber()
-	_ = decB.Decode(&cb)
-	return reflect.DeepEqual(ca, cb)
+}
+
+func jsonNumbersEqual(a, b json.Number) bool {
+	ra, ok1 := new(big.Rat).SetString(string(a))
+	rb, ok2 := new(big.Rat).SetString(string(b))
+	return ok1 && ok2 && ra.Cmp(rb) == 0
 }
 
 func evalPredicate(doc any, p FilterPredicate) (bool, error) {
