@@ -3,17 +3,23 @@ const TPAGE_POLL_MS = 1200;
 let tpageRunId = null, tpageActId = null;
 let tpagePollTimer = null, tpagePollToken = 0;
 let tpageActState = '';
+let tpageAttemptId = '';
 let tpageLogOffset=0;
 const transcriptPageLogs = new Map();
 const TPAGE_LOG_FETCH_LIMIT = 200, TPAGE_LOG_FETCH_PAGES = 50, TPAGE_CHUNKS_PER_PAGE = 200;
 let tpageHistory: { key: string, chunks: any[] } | null = null;
 
-async function loadTranscriptHistory(runId, actId) {
-  const key = `${runId}:${actId}`;
+function transcriptLogURL(runId, actId, attemptId = '') {
+  const filter = attemptId ? `attemptId=${encodeURIComponent(attemptId)}` : 'current=true';
+  return `/v1/runs/${encodeURIComponent(runId)}/logs?activationId=${encodeURIComponent(actId)}&${filter}`;
+}
+
+async function loadTranscriptHistory(runId, actId, attemptId = '') {
+  const key = transcriptLogURL(runId, actId, attemptId);
   if (tpageHistory?.key === key) return tpageHistory.chunks;
   const logs = [];
   for (let page = 0, offset = 0; page < TPAGE_LOG_FETCH_PAGES; page++) {
-    const d = await api(`/v1/runs/${encodeURIComponent(runId)}/logs?activationId=${encodeURIComponent(actId)}&offset=${offset}&limit=${TPAGE_LOG_FETCH_LIMIT}`);
+    const d = await api(`${key}&offset=${offset}&limit=${TPAGE_LOG_FETCH_LIMIT}`);
     logs.push(...(d.logs || []));
     if (!d.hasMore) break;
     offset = d.nextOffset ?? offset + (d.logs || []).length;
@@ -68,15 +74,15 @@ function scheduleTranscriptPagePoll(runId, actId) {
   async function tick() {
     if (token !== tpagePollToken || tpageRunId !== runId || tpageActId !== actId) return;
     try {
-      const streaming = tpageActState === 'running';
+      const streaming = !tpageAttemptId && tpageActState === 'running';
       let text, pageCount = 1;
       if (streaming) {
         tpageHistory = null;
-        const d = await api(`/v1/runs/${encodeURIComponent(runId)}/logs?activationId=${encodeURIComponent(actId)}`);
+        const d = await api(transcriptLogURL(runId, actId));
         if (token !== tpagePollToken || tpageRunId !== runId || tpageActId !== actId) return;
         text = mergeActivationLogs(actId, d.logs || []);
       } else {
-        const chunks = await loadTranscriptHistory(runId, actId);
+        const chunks = await loadTranscriptHistory(runId, actId, tpageAttemptId);
         if (token !== tpagePollToken || tpageRunId !== runId || tpageActId !== actId) return;
         pageCount = Math.max(1, Math.ceil(chunks.length / TPAGE_CHUNKS_PER_PAGE));
         tpageLogOffset = Math.min(tpageLogOffset, pageCount - 1);
@@ -88,7 +94,7 @@ function scheduleTranscriptPagePoll(runId, actId) {
         if(!streaming)pager.querySelectorAll<UIElement>('[data-transcript-page]').forEach(button=>button.onclick=()=>{tpageLogOffset=Math.max(0,tpageLogOffset+Number(button.dataset.transcriptPage));scheduleTranscriptPagePoll(runId,actId);});
       }
       transcriptPageLogs.set(`${runId}:${actId}`, text);
-      updateTranscriptPageBody(text, tpageActState === 'running');
+      updateTranscriptPageBody(text, streaming);
     } catch {}
     if (token !== tpagePollToken || tpageRunId !== runId || tpageActId !== actId) return;
     // Periodically re-check the activation state so the page detects
@@ -112,7 +118,7 @@ function scheduleTranscriptPagePoll(runId, actId) {
     }
     if (token !== tpagePollToken || tpageRunId !== runId || tpageActId !== actId) return;
     // Only continue polling while the activation is still running.
-    if (tpageActState === 'running') {
+    if (!tpageAttemptId && tpageActState === 'running') {
       tpagePollTimer = setTimeout(tick, TPAGE_POLL_MS);
     }
   }
@@ -122,21 +128,24 @@ function scheduleTranscriptPagePoll(runId, actId) {
 async function refreshTranscriptState(runId, actId) {
   if (!runId || !actId) return;
   try {
+    const attemptId = tpageAttemptId;
     const [graphData, attemptsData] = await Promise.all([
       api(`/v1/runs/${encodeURIComponent(runId)}/activations/${encodeURIComponent(actId)}`),
-      api(`/v1/runs/${encodeURIComponent(runId)}/attempts?activationId=${encodeURIComponent(actId)}&offset=0&limit=50&details=false`).catch(() => ({ attempts: [] })),
+      attemptId ? api(`/v1/runs/${encodeURIComponent(runId)}/attempts/${encodeURIComponent(attemptId)}`).then(a => ({ attempts: [a] })) :
+        api(`/v1/runs/${encodeURIComponent(runId)}/attempts?activationId=${encodeURIComponent(actId)}&offset=0&limit=50&details=false`).catch(() => ({ attempts: [] })),
     ]);
-    if (tpageRunId !== runId || tpageActId !== actId) return;
+    if (tpageRunId !== runId || tpageActId !== actId || tpageAttemptId !== attemptId) return;
     const act = graphData;
     if (!act) return;
     tpageActState = act.state || '';
     const attempts = (attemptsData.attempts || []).filter(a => a.activationId === actId && a.state !== 'queued')
       .sort((a, b) => (b.retryNumber || 0) - (a.retryNumber || 0));
     const latestAttempt = attempts[0] || null;
+    if (attemptId && !latestAttempt) throw new Error('Attempt not found for this activation');
     renderTranscriptMeta(runId, act, latestAttempt);
     // Show cached text while polling loads fresh content
     const cached = transcriptPageLogs.get(`${runId}:${actId}`) || activationTranscripts.get(actId)?.agent || '';
-    updateTranscriptPageBody(cached, tpageActState === 'running');
+    updateTranscriptPageBody(cached, !attemptId && tpageActState === 'running');
     scheduleTranscriptPagePoll(runId, actId);
   } catch (err) {
     if (tpageRunId !== runId || tpageActId !== actId) return;
@@ -145,10 +154,11 @@ async function refreshTranscriptState(runId, actId) {
   }
 }
 
-async function loadTranscriptPage(runId, actId) {
+async function loadTranscriptPage(runId, actId, attemptId = '') {
   stopTranscriptPage();
   tpageRunId = runId;
   tpageActId = actId;
+  tpageAttemptId = attemptId;
   tpageLogOffset=0;tpageHistory=null;activationTranscripts.clear();transcriptPageLogs.clear();
   tpageActState = '';
   const meta = (document.getElementById('transcriptMeta') as UIElement);

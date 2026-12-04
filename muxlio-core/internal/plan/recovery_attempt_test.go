@@ -58,6 +58,55 @@ func TestExplicitRetryAfterCancelledAttempt(t *testing.T) {
 	}
 }
 
+func TestExplicitRetryAfterReconciliation(t *testing.T) {
+	for _, outcome := range []string{"completed", "not-applied"} {
+		t.Run(outcome, func(t *testing.T) {
+			s, err := sqlite.Open(filepath.Join(t.TempDir(), "retry.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			id := activationID("run", nil, "node")
+			first := logicalAttemptID(id, 1)
+			must(s.CreateRun(&state.Run{ID: "run"}))
+			must(s.CreateActivation(&state.Activation{ID: id, RunID: "run", NodeID: "node", State: ActCancelled}))
+			must(s.RecordExecutionAttempt(state.ExecutionAttempt{ID: first, RunID: "run", ActivationID: id, RetryNumber: 1,
+				State: "cancelled", AwaitReconciliationReason: "outcome unknown", Effect: "reconcilable"}))
+			must(s.AppendLogChunk(state.LogChunk{RunID: "run", ActivationID: id, AttemptID: first, Stream: "stdout", Seq: 1, Data: []byte("first invocation")}))
+
+			resolution := state.AttemptResolution{Outcome: outcome, Reason: "verified external outcome"}
+			if outcome == "completed" {
+				resolution.Result = &state.AttemptResult{ExecutionSucceeded: true, Outputs: map[string]any{"value": "resolved"}}
+			}
+			must(s.ResolveExecutionAttempt("run", first, resolution))
+			must(s.SetRunState("run", RunCancelled))
+			must(s.RetryRun("run"))
+			x := &countingExecutor{}
+			e := NewEngineWithStore(&Plan{}, x, s)
+			out, err := e.executeExecute("run", &Node{ID: "node", Executor: "test", Retry: &RetryPolicy{Effect: "reconcilable"}}, nil, &EvalContext{})
+			must(err)
+			if outcome == "completed" {
+				if len(x.ids) != 0 || out["value"] != "resolved" {
+					t.Fatalf("completed resolution was not reused: outputs=%v dispatched=%v", out, x.ids)
+				}
+			} else if len(x.ids) != 1 || x.ids[0] != logicalAttemptID(id, 2) {
+				t.Fatalf("retry was not dispatched with a fresh identity: %v", x.ids)
+			}
+			logs, err := s.GetAttemptLogPage("run", id, first, false, 0, 1)
+			must(err)
+			if len(logs) != 1 || string(logs[0].Data) != "first invocation" {
+				t.Fatalf("reconciled transcript: %+v", logs)
+			}
+		})
+	}
+}
+
 func (c *countingExecutor) Execute(r workers.ExecuteRequest) (workers.ExecuteResult, error) {
 	c.ids = append(c.ids, r.AttemptID)
 	return workers.ExecuteResult{}, nil

@@ -472,6 +472,168 @@ func TestLifecycleDroppedCompletionResponseIsIdempotent(t *testing.T) {
 	lifecycleEffects(t, ledger, 1)
 }
 
+func TestLifecycleRetryPreservesExecutionEvidenceAcrossRestart(t *testing.T) {
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "state.db")
+	store := lifecycleOpen(t, path)
+	c := api.NewCoordinator(store)
+	p := lifecyclePlan()
+	p.Subgraphs["root"].Nodes[0].Outputs = map[string]plan.OutputDecl{"value": {Schema: json.RawMessage(`{"type":"string"}`)}}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	engine := plan.NewEngineWithStore(p, c, store)
+	engine.Context = ctx
+	id, err := engine.CreateRun(json.RawMessage(`{}`))
+	must(err)
+	activation := id + ":work"
+	const worker = "worker"
+
+	claim := func(c *api.Coordinator) *api.WorkerAssignment {
+		t.Helper()
+		_, err := c.Register(api.WorkerRegistration{WorkerID: worker, InstanceID: "instance", Capacity: 1, Capabilities: []api.WorkerCapability{lifecycleCapability()}})
+		must(err)
+		var assignment *api.WorkerAssignment
+		lifecycleWait(t, "dispatch", func() bool {
+			assignment, err = c.NextAssignmentForInstance(worker, "instance")
+			must(err)
+			return assignment != nil
+		})
+		return assignment
+	}
+	run := func(engine *plan.Engine) <-chan error {
+		done := make(chan error, 1)
+		go func() { done <- engine.Run(id) }()
+		return done
+	}
+	appendLog := func(c *api.Coordinator, a *api.WorkerAssignment, seq int, text string) error {
+		return c.AppendWorkerLog(worker, api.WorkerLogAppend{AssignmentID: a.AssignmentID, AttemptID: a.AttemptID,
+			RunID: id, ActivationID: activation, Generation: a.Generation, CoordinatorEpoch: a.CoordinatorEpoch,
+			Stream: "stdout", Seq: seq, Data: []byte(text)})
+	}
+	receipt := func(a *api.WorkerAssignment, status string, count contract.Count, value string) []byte {
+		t.Helper()
+		reading := &contract.Reading[contract.Count]{Value: count, Source: "fixture", Fidelity: "metered"}
+		raw, err := json.Marshal(api.WorkerCompletion{AssignmentID: a.AssignmentID, AttemptID: a.AttemptID, RunID: id,
+			ActivationID: activation, Generation: a.Generation, CoordinatorEpoch: a.CoordinatorEpoch, State: status,
+			Outputs: map[string]any{"value": value},
+			Accounting: &contract.Accounting{Revision: 1, Final: true, Entries: []contract.AccountingEntry{
+				{ID: "call", Tokens: &contract.TokenMeasures{Input: contract.Measure[contract.Count]{Collected: reading}}},
+			}}})
+		must(err)
+		return raw
+	}
+	complete := func(c *api.Coordinator, raw []byte, want string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		api.NewWorkerProtocolHandler(c).ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/workers/worker/assignments/complete", bytes.NewReader(raw)))
+		var ack state.CompletionAcknowledgement
+		if err := json.Unmarshal(w.Body.Bytes(), &ack); err != nil || w.Code != http.StatusAccepted ||
+			ack.Disposition != want || ack.ReceiptDigest != state.CompletionDigest(raw) {
+			t.Fatalf("completion acknowledgement: %d %s, want %s", w.Code, w.Body, want)
+		}
+	}
+	firstDone := run(engine)
+	first := claim(c)
+	must(appendLog(c, first, 1, "failed invocation"))
+	must(appendLog(c, first, 2, "failure details"))
+	oldReceipt := receipt(first, "failed", "9007199254740993", "old")
+	complete(c, oldReceipt, state.CompletionCommitted)
+	if err := <-firstDone; err == nil {
+		t.Fatal("first invocation should fail")
+	}
+	before, err := store.WorkerResult(first.AttemptID)
+	must(err)
+	must(store.RetryRun(id))
+	must(store.Close())
+
+	// Reopen after the retry commits, before the next dispatch exists.
+	store = lifecycleOpen(t, path)
+	c = api.NewCoordinator(store)
+	engines, err := plan.RecoverRuns(store, c)
+	must(err)
+	if engines[id] == nil {
+		t.Fatal("retried run was not recovered")
+	}
+	engines[id].Context = ctx
+	secondDone := run(engines[id])
+	lifecycleWait(t, "retry dispatch is unclaimed", func() bool {
+		unclaimed, err := store.UnclaimedDispatch(activation)
+		must(err)
+		return unclaimed
+	})
+	second := claim(c)
+	if second.AttemptID == first.AttemptID {
+		t.Fatalf("retry reused failed assignment: %+v", second)
+	}
+	complete(c, oldReceipt, state.CompletionDuplicate)
+	complete(c, receipt(first, "succeeded", "42", "stale"), state.CompletionDiagnostic)
+	if err := appendLog(c, first, 3, "stale"); err == nil {
+		t.Fatal("old worker log accepted")
+	}
+	must(appendLog(c, second, 1, "successful invocation"))
+	complete(c, receipt(second, "succeeded", "0", "new"), state.CompletionCommitted)
+	must(<-secondDone)
+	after, err := store.WorkerResult(first.AttemptID)
+	must(err)
+	if len(before) == 0 || !bytes.Equal(before, after) {
+		t.Fatalf("old receipt changed: %s to %s", before, after)
+	}
+	diagnostic, err := store.WorkerDiagnostic(first.AttemptID)
+	must(err)
+	if !bytes.Contains(diagnostic, []byte(`"stale"`)) {
+		t.Fatalf("late completion evidence missing: %s", diagnostic)
+	}
+	act, err := store.GetActivation(activation)
+	must(err)
+	if act.Outputs["value"] != "new" {
+		t.Fatalf("committed output: %v", act.Outputs)
+	}
+
+	router := api.NewRouter(store, nil)
+	read := func(path string, target any) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/runs/"+id+path, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, w.Code, w.Body)
+		}
+		must(json.Unmarshal(w.Body.Bytes(), target))
+	}
+	for i, a := range []*api.WorkerAssignment{first, second} {
+		var attempt state.ExecutionAttempt
+		read("/attempts/"+a.AttemptID, &attempt)
+		want := []contract.Count{"9007199254740993", "0"}[i]
+		if attempt.Accounting == nil || attempt.Accounting.Entries[0].Tokens.Input.Collected.Value != want ||
+			attempt.RetryNumber != i+1 || attempt.Dispatch == nil || attempt.Dispatch.AssignmentID != a.AssignmentID ||
+			attempt.Dispatch.WorkerID != worker || attempt.Dispatch.Generation != a.Generation ||
+			attempt.Dispatch.CoordinatorEpoch != a.CoordinatorEpoch || attempt.Dispatch.Executor != "test/lifecycle" {
+			t.Fatalf("attempt %d evidence: %+v", i+1, attempt)
+		}
+	}
+	for _, tc := range []struct {
+		query, text, attempt string
+		more                 bool
+	}{
+		{"attemptId=" + first.AttemptID, "failed invocation", first.AttemptID, true},
+		{"attemptId=" + first.AttemptID + "&offset=1", "failure details", first.AttemptID, false},
+		{"current=true", "successful invocation", second.AttemptID, false},
+	} {
+		var page struct {
+			Logs    []state.LogChunk
+			HasMore bool
+		}
+		read("/logs?activationId="+activation+"&limit=1&"+tc.query, &page)
+		if len(page.Logs) != 1 || string(page.Logs[0].Data) != tc.text || page.Logs[0].AttemptID != tc.attempt || page.HasMore != tc.more {
+			t.Fatalf("%s: %+v", tc.query, page)
+		}
+	}
+}
+
 func TestLifecycleKilledWorkerLeavesUncertainEffect(t *testing.T) {
 	dir := t.TempDir()
 	store := lifecycleOpen(t, filepath.Join(dir, "state.db"))
@@ -834,14 +996,21 @@ func TestLifecycleCancelledAssignmentRemainsFencedAfterCoordinatorKill(t *testin
 		t.Fatal(err)
 	}
 	var assignment *state.Dispatch
+	var generation int64
 	lifecycleWait(t, "claimed dispatch", func() bool {
 		var err error
-		assignment, _, err = store.ClaimDispatch("worker", time.Now().Add(time.Minute))
+		assignment, generation, err = store.ClaimDispatch("worker", time.Now().Add(time.Minute))
 		if err != nil {
 			t.Fatal(err)
 		}
 		return assignment != nil
 	})
+	if ok, err := store.AppendWorkerLogChunk(state.Assignment{
+		AssignmentID: assignment.AssignmentID, AttemptID: assignment.AttemptID, RunID: ready.RunID,
+		ActivationID: assignment.ActivationID, WorkerID: "worker", Generation: generation,
+	}, state.LogChunk{RunID: ready.RunID, ActivationID: assignment.ActivationID, Stream: "stdout", Seq: 1, Data: []byte("before cancellation")}); err != nil || !ok {
+		t.Fatalf("append before cancellation = %v, %v", ok, err)
+	}
 	if ok, err := store.CancelRunWithWork(ready.RunID, []string{plan.RunRunning}); err != nil || !ok {
 		t.Fatalf("cancel = %v, %v", ok, err)
 	}
@@ -858,5 +1027,21 @@ func TestLifecycleCancelledAssignmentRemainsFencedAfterCoordinatorKill(t *testin
 	}
 	if err := reopened.RetryRun(ready.RunID); err == nil {
 		t.Fatal("retry accepted without settling the claimed effect")
+	}
+	if err := reopened.ResolveExecutionAttempt(ready.RunID, assignment.AttemptID, state.AttemptResolution{
+		Outcome: "not-applied", Reason: "verified no external effect",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.RetryRun(ready.RunID); err != nil {
+		t.Fatal(err)
+	}
+	old, err := reopened.GetAttempt(ready.RunID, assignment.AttemptID)
+	if err != nil || old.State != "resolved" || old.Dispatch == nil || old.Dispatch.WorkerID != "worker" {
+		t.Fatalf("reconciled dispatch evidence: %+v, %v", old, err)
+	}
+	logs, err := reopened.GetAttemptLogPage(ready.RunID, assignment.ActivationID, assignment.AttemptID, false, 0, 1)
+	if err != nil || len(logs) != 1 || string(logs[0].Data) != "before cancellation" {
+		t.Fatalf("reconciled logs: %+v, %v", logs, err)
 	}
 }

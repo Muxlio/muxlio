@@ -173,6 +173,13 @@ runsToRecover:
 				}
 			}
 
+			if latest != nil && act.AttemptBase > 0 && latest.RetryNumber <= act.AttemptBase &&
+				latest.State != "succeeded" && latest.AwaitReconciliationReason == "" {
+				// Explicit retry already classified and retired this dispatch.
+				requeued++
+				continue
+			}
+
 			// 1. Committed result: attempt already succeeded or worker result is stored.
 			hasCommittedResult := latest != nil && latest.State == "succeeded" && latest.Result != nil && latest.Result.ExecutionSucceeded
 			if !hasCommittedResult && latest != nil && resultReader != nil {

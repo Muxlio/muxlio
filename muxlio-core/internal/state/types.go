@@ -163,6 +163,7 @@ type AttemptResult struct {
 // executor termination; execution.returned events and worker diagnostics record
 // later returns separately, without asserting external effect completion.
 type ExecutionAttempt struct {
+	Dispatch *AttemptDispatch `json:"dispatch,omitempty"`
 	// Inherited from the run's immutable workspace selection.
 	WorkspaceID              string               `json:"workspaceId,omitempty"`
 	AuthRevision             string               `json:"authRevision,omitempty"`
@@ -212,6 +213,16 @@ type ExecutionAttempt struct {
 	// is surfaced verbatim to the operator so they know why the attempt is
 	// pending reconciliation.
 	AwaitReconciliationReason string `json:"awaitReconciliationReason,omitempty"`
+}
+
+// AttemptDispatch identifies the scheduling record and its last known owner.
+type AttemptDispatch struct {
+	AssignmentID     string `json:"assignmentId"`
+	Executor         string `json:"executor"`
+	State            string `json:"state"`
+	WorkerID         string `json:"workerId,omitempty"`
+	Generation       int64  `json:"generation,omitempty"`
+	CoordinatorEpoch int64  `json:"coordinatorEpoch,omitempty"`
 }
 
 // LogChunk is an append-only chunk of worker output.

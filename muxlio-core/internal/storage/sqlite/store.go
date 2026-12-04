@@ -433,6 +433,8 @@ func Open(path string) (*Store, error) {
 		`ALTER TABLE activations ADD COLUMN inputs_json BLOB`,
 		// Drain mode: worker is finishing current assignments but takes no new ones.
 		`ALTER TABLE workers ADD COLUMN draining INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE log_chunks ADD COLUMN attempt_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE log_chunks ADD COLUMN generation INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE assignments ADD COLUMN coordinator_epoch INTEGER NOT NULL DEFAULT 0`,
 		// Effect policy classification for each attempt; empty means unclassified.
 		`ALTER TABLE execution_attempts ADD COLUMN effect TEXT NOT NULL DEFAULT ''`,
@@ -492,6 +494,10 @@ func Open(path string) (*Store, error) {
 		state.RetrySourceCooldown, contract.AvailabilityQuotaExhausted); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("muxlio: migrating executor quota cooldowns: %w", err)
+	}
+	if err := installAttemptHistory(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("muxlio: migrating attempt history: %w", err)
 	}
 	if err := normalizeLeaseTimestamps(db); err != nil {
 		db.Close()
@@ -909,6 +915,14 @@ func (s *Store) EnqueueDispatch(d state.Dispatch) error {
 	if err := checkRunWorkOpen(tx, d.RunID); err != nil {
 		return err
 	}
+	var retired bool
+	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM dispatch_history WHERE run_id=? AND activation_id=? AND attempt_id=?)`,
+		d.RunID, d.ActivationID, d.AttemptID).Scan(&retired); err != nil {
+		return err
+	}
+	if retired {
+		return fmt.Errorf("dispatch for attempt %q is retired", d.AttemptID)
+	}
 	authorized, err := authorizedDispatchArtifacts(tx, d.RunID, request.Inputs, d.ArtifactInputCeiling)
 	if err != nil {
 		return err
@@ -922,7 +936,7 @@ func (s *Store) EnqueueDispatch(d state.Dispatch) error {
 	}
 	// A cancelled attempt yields its slot once its assignment is fenced. Active
 	// or uncertain assignments may still be performing side effects.
-	_, err = tx.Exec(`INSERT INTO dispatches(assignment_id,run_id,activation_id,attempt_id,executor,request_json,state) VALUES(?,?,?,?,?,?,'pending') ON CONFLICT(activation_id) DO UPDATE SET assignment_id=excluded.assignment_id,attempt_id=excluded.attempt_id,executor=excluded.executor,request_json=excluded.request_json,state='pending' WHERE dispatches.attempt_id<>excluded.attempt_id AND (dispatches.state IN ('completed','queue_expired') OR (dispatches.state='cancelled' AND NOT EXISTS (SELECT 1 FROM assignments WHERE attempt_id=dispatches.attempt_id AND state IN ('active','uncertain'))) OR (dispatches.state='pending' AND NOT EXISTS (SELECT 1 FROM assignments WHERE activation_id=dispatches.activation_id)))`, d.AssignmentID, d.RunID, d.ActivationID, d.AttemptID, d.Executor, string(d.Request))
+	_, err = tx.Exec(`INSERT INTO dispatches(assignment_id,run_id,activation_id,attempt_id,executor,request_json,state) VALUES(?,?,?,?,?,?,'pending') ON CONFLICT(activation_id) DO UPDATE SET assignment_id=excluded.assignment_id,attempt_id=excluded.attempt_id,executor=excluded.executor,request_json=excluded.request_json,state='pending' WHERE dispatches.attempt_id<>excluded.attempt_id AND (dispatches.state IN ('completed','queue_expired') OR (dispatches.state='cancelled' AND NOT EXISTS (SELECT 1 FROM assignments WHERE attempt_id=dispatches.attempt_id AND state IN ('active','uncertain'))) OR (dispatches.state='pending' AND NOT EXISTS (SELECT 1 FROM assignments WHERE activation_id=dispatches.activation_id AND attempt_id=dispatches.attempt_id)))`, d.AssignmentID, d.RunID, d.ActivationID, d.AttemptID, d.Executor, string(d.Request))
 	if err != nil {
 		return err
 	}
@@ -976,7 +990,7 @@ func (s *Store) UnclaimedDispatch(activationID string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var count int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM dispatches WHERE activation_id=? AND state='pending' AND NOT EXISTS (SELECT 1 FROM assignments WHERE activation_id=?)`, activationID, activationID).Scan(&count)
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM dispatches d WHERE d.activation_id=? AND d.state='pending' AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.activation_id=d.activation_id AND a.attempt_id=d.attempt_id)`, activationID).Scan(&count)
 	return count == 1, err
 }
 
@@ -1634,13 +1648,30 @@ func (s *Store) GetLogChunks(runID, activationID string) ([]state.LogChunk, erro
 }
 
 func (s *Store) GetLogChunkPage(runID, activationID string, offset, limit int) ([]state.LogChunk, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	query := `SELECT run_id, activation_id, stream, seq, data, timestamp FROM log_chunks WHERE run_id=?`
+	return s.GetAttemptLogPage(runID, activationID, "", false, offset, limit)
+}
+
+func (s *Store) GetAttemptLogPage(runID, activationID, attemptID string, current bool, offset, limit int) ([]state.LogChunk, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	query := `SELECT run_id, activation_id, attempt_id, generation, stream, seq, data, timestamp FROM log_chunks l WHERE run_id=?`
 	args := []any{runID}
 	if activationID != "" {
 		query += ` AND activation_id=?`
 		args = append(args, activationID)
+	}
+	if attemptID != "" {
+		query += ` AND attempt_id=?`
+		args = append(args, attemptID)
+	} else if current {
+		query += ` AND (attempt_id=(
+			SELECT e.id FROM execution_attempts e LEFT JOIN activations a ON a.id=e.activation_id
+			WHERE e.run_id=l.run_id AND e.activation_id=l.activation_id
+			AND (COALESCE(a.attempt_base,0)=0 OR e.retry_number>a.attempt_base OR e.state='succeeded')
+			ORDER BY e.retry_number DESC,(e.id GLOB '` + workerReplayArchivePrefix + `*'),e.rowid DESC LIMIT 1
+		) OR (attempt_id='' AND NOT EXISTS (
+			SELECT 1 FROM activations a WHERE a.id=l.activation_id AND a.attempt_base>0
+		)))`
 	}
 	query += ` ORDER BY activation_id, stream, seq LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
@@ -1653,7 +1684,7 @@ func (s *Store) GetLogChunkPage(runID, activationID string, offset, limit int) (
 	for rows.Next() {
 		var c state.LogChunk
 		var ts string
-		if err := rows.Scan(&c.RunID, &c.ActivationID, &c.Stream, &c.Seq, &c.Data, &ts); err != nil {
+		if err := rows.Scan(&c.RunID, &c.ActivationID, &c.AttemptID, &c.Generation, &c.Stream, &c.Seq, &c.Data, &ts); err != nil {
 			return nil, err
 		}
 		c.Timestamp, _ = time.Parse(time.RFC3339Nano, ts)
@@ -2441,7 +2472,7 @@ func (s *Store) RetryRun(id string) error {
 			return err
 		}
 	}
-	if err := retryClearWork(tx, id, reset); err != nil {
+	if err := retireRetryWork(tx, id, reset); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE activations SET state='queued', error='' WHERE run_id=? AND state!='succeeded'`, id); err != nil {
@@ -2466,14 +2497,8 @@ func (s *Store) RetryRun(id string) error {
 	return nil
 }
 
-func retryClearWork(tx *sql.Tx, runID string, activationIDs []string) error {
+func retireRetryWork(tx *sql.Tx, runID string, activationIDs []string) error {
 	for _, actID := range activationIDs {
-		if _, err := tx.Exec(`DELETE FROM log_chunks WHERE run_id=? AND activation_id=?`, runID, actID); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`DELETE FROM worker_results WHERE attempt_id IN (SELECT id FROM execution_attempts WHERE run_id=? AND activation_id=?)`, runID, actID); err != nil {
-			return err
-		}
 		if _, err := tx.Exec(`DELETE FROM dispatches WHERE run_id=? AND activation_id=?`, runID, actID); err != nil {
 			return err
 		}
@@ -3180,6 +3205,19 @@ func (s *Store) recordFencedWorkerCompletion(a state.Assignment, terminalState s
 		return false, err
 	}
 	defer tx.Rollback()
+	var retired bool
+	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM dispatch_history WHERE run_id=? AND activation_id=? AND attempt_id=? AND assignment_id=?)`,
+		a.RunID, a.ActivationID, a.AttemptID, a.AssignmentID).Scan(&retired); err != nil {
+		return false, err
+	}
+	if retired {
+		if payload != nil {
+			if err := recordWorkerDiagnostic(tx, a.AttemptID, payload); err != nil {
+				return false, err
+			}
+		}
+		return false, tx.Commit()
+	}
 	if payload != nil {
 		if err := recordWorkerDiagnostic(tx, a.AttemptID, payload); err != nil {
 			return false, err

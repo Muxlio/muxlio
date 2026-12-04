@@ -80,6 +80,10 @@ func prepareWorkerReplay(tx *sql.Tx, d state.Dispatch, generation int64) (bool, 
 	if err != nil {
 		return false, err
 	}
+	if _, err := tx.Exec(`UPDATE log_chunks SET attempt_id=? WHERE run_id=? AND activation_id=? AND attempt_id=?`,
+		archiveID, d.RunID, d.ActivationID, d.AttemptID); err != nil {
+		return false, err
+	}
 	return false, appendEvent(tx, d.RunID, "execution.worker_replay", d.ActivationID, map[string]any{"attemptId": d.AttemptID, "previousExecutionId": archiveID, "generation": generation + 1})
 }
 

@@ -381,7 +381,21 @@ func (c *Coordinator) CompleteWithDisposition(workerID string, req WorkerComplet
 	if req.ExecutionDurationMS != nil && *req.ExecutionDurationMS < 0 {
 		return "", invalidCompletionError{message: "executionDurationMs must be non-negative"}
 	}
-	known, err := c.store.LookupWorkerAssignment(workerID, req.AssignmentID)
+	legacyDiagnostic := req.receiptDigest == "" && req.CoordinatorEpoch == c.epoch && req.State != "cancelled" && req.Session == nil
+	var known *state.Assignment
+	var retired bool
+	var err error
+	history, hasHistory := c.store.(interface {
+		LookupCompletionAssignment(state.Assignment) (*state.Assignment, bool, error)
+		ArchivedAssignmentRequest(state.Assignment) ([]byte, error)
+		RecordWorkerDiagnostic(string, []byte) error
+	})
+	if hasHistory {
+		known, retired, err = history.LookupCompletionAssignment(assignment)
+	}
+	if !hasHistory || (err == nil && known == nil && legacyDiagnostic) {
+		known, err = c.store.LookupWorkerAssignment(workerID, req.AssignmentID)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -397,7 +411,6 @@ func (c *Coordinator) CompleteWithDisposition(workerID string, req WorkerComplet
 	}
 	fencedGeneration := known.Generation == req.Generation+1 &&
 		(known.State == "uncertain" || known.State == "cancelled" || known.State == "failed")
-	legacyDiagnostic := req.receiptDigest == "" && req.CoordinatorEpoch == c.epoch && req.State != "cancelled" && req.Session == nil
 	if known.Generation != req.Generation && !fencedGeneration && !legacyDiagnostic {
 		return state.CompletionRejected, staleAssignmentError{}
 	}
@@ -414,6 +427,9 @@ func (c *Coordinator) CompleteWithDisposition(workerID string, req WorkerComplet
 			return "", err
 		}
 		if previous.ReceiptDigest == req.receiptDigest {
+			if retired {
+				return state.CompletionDuplicate, nil
+			}
 			return c.duplicateCompletion(req.AssignmentID, saved)
 		}
 	}
@@ -487,6 +503,16 @@ func (c *Coordinator) CompleteWithDisposition(workerID string, req WorkerComplet
 	var persisted *workers.ExecuteRequest
 	if result.Session != nil || result.SessionUnavailable || result.TurnCompleted || len(result.AcknowledgedInputs) > 0 {
 		persisted, err = c.assignmentRequest(req.AssignmentID)
+		if retired && err == nil {
+			rawRequest, lookupErr := history.ArchivedAssignmentRequest(assignment)
+			if lookupErr != nil {
+				return "", lookupErr
+			}
+			if rawRequest != nil {
+				persisted = &workers.ExecuteRequest{}
+				err = contract.DecodeJSON(rawRequest, persisted)
+			}
+		}
 		if err != nil {
 			return "", err
 		}
@@ -523,12 +549,15 @@ func (c *Coordinator) CompleteWithDisposition(workerID string, req WorkerComplet
 		return "", invalidCompletionError{message: "recovered evidence requires an assigned managed session"}
 	}
 	if exactIdentity && bytes.Equal(saved, raw) {
+		if retired {
+			return state.CompletionDuplicate, nil
+		}
 		return c.duplicateCompletion(req.AssignmentID, saved)
 	}
 	if err := c.recordExecutionDuration(assignment, req.ExecutionDurationMS); err != nil {
 		return "", err
 	}
-	if !req.EvidenceOnly && req.CoordinatorEpoch == c.epoch && known.Generation == req.Generation && len(saved) == 0 {
+	if !retired && !req.EvidenceOnly && req.CoordinatorEpoch == c.epoch && known.Generation == req.Generation && len(saved) == 0 {
 		ok, err := c.store.CompleteWorkerAssignment(assignment, req.State, time.Now(), raw)
 		if err != nil {
 			return "", err
@@ -544,7 +573,7 @@ func (c *Coordinator) CompleteWithDisposition(workerID string, req WorkerComplet
 	}
 	// A fenced turn can prove the conversation advanced. Only bindings
 	// that still identify that exact turn are eligible for reconciliation.
-	if receipt != nil && receipt.ProviderCompleted && (known.State == "uncertain" || known.State == "cancelled") {
+	if !retired && receipt != nil && receipt.ProviderCompleted && (known.State == "uncertain" || known.State == "cancelled") {
 		if store, ok := c.store.(state.SessionBindingStore); ok {
 			bindings, err := store.ListSessionBindings(assignment.RunID)
 			if err != nil {
@@ -570,6 +599,12 @@ func (c *Coordinator) CompleteWithDisposition(workerID string, req WorkerComplet
 	raw, err = json.Marshal(evidence)
 	if err != nil {
 		return "", err
+	}
+	if retired {
+		if err := history.RecordWorkerDiagnostic(assignment.AttemptID, raw); err != nil {
+			return "", err
+		}
+		return state.CompletionDiagnostic, nil
 	}
 	return c.recordDiagnosticCompletion(assignment, req.State, raw, executorReturned)
 }

@@ -580,19 +580,28 @@ function resolveInspectorAgent(act) {
     /tpageActState === 'running'/,
     "transcript page must treat running activations as streaming",
   );
-  const streamingBranch =
-    transcriptPoll.match(
-      /api\(`\/v1\/runs\/\$\{encodeURIComponent\(runId\)\}\/logs\?activationId=\$\{encodeURIComponent\(actId\)\}`\)/,
-    )?.[0] || "";
-  assert.ok(
-    streamingBranch,
-    "transcript page must fetch unbounded logs while streaming",
+  assert.match(
+    transcriptPoll,
+    /api\(transcriptLogURL\(runId, actId\)\)/,
+    "streaming transcript polls fetch the current log stream without pagination",
   );
-  assert.doesNotMatch(
-    streamingBranch,
-    /limit=/,
-    "streaming transcript polls must not page one chunk at a time",
+  assert.equal(
+    context.transcriptLogURL("a/b", "node/a"),
+    "/v1/runs/a%2Fb/logs?activationId=node%2Fa&current=true",
   );
+  assert.equal(
+    context.transcriptLogURL("a/b", "node/a", "old/1"),
+    "/v1/runs/a%2Fb/logs?activationId=node%2Fa&attemptId=old%2F1",
+  );
+  const urls = [];
+  context.api = async (url) => {
+    urls.push(url);
+    return { logs: [], hasMore: false };
+  };
+  await context.loadTranscriptHistory("run", "node", "old");
+  await context.loadTranscriptHistory("run", "node", "new");
+  assert.match(urls[0], /attemptId=old&offset=0&limit=200$/);
+  assert.match(urls[1], /attemptId=new&offset=0&limit=200$/);
   assert.match(
     transcriptPoll,
     /wasRunning && tpageActState !== 'running'[\s\S]*?scheduleTranscriptPagePoll\(runId, actId\)/,
@@ -621,6 +630,21 @@ function resolveInspectorAgent(act) {
     prodMerge("stream-cap-full", chunks).trimEnd(),
     chunks.map((_, i) => `c${i + 1}`).join(" "),
     "full log fetch accumulates the entire streamed transcript",
+  );
+  assert.equal(
+    prodMerge("stream-cap-full", []),
+    "",
+    "retry clears a cached transcript before fresh logs arrive",
+  );
+  assert.equal(
+    prodMerge("stream-cap-full", [
+      {
+        stream: "agent",
+        seq: 1,
+        data: Buffer.from("retry").toString("base64"),
+      },
+    ]),
+    "retry",
   );
   console.log("live transcript polling regression checks passed");
 });

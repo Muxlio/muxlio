@@ -184,7 +184,11 @@ func TestGCCategoryRetentionAndSnapshotRoots(t *testing.T) {
 			must(s.CreateRun(&state.Run{ID: "run"}))
 			must(s.SetRunState("run", "failed"))
 			must(s.AppendEvent("run", state.EventArtifactSnapshot, "attempt", map[string]any{"snapshot": map[string]any{"digest": b.Digest}}))
-			must(s.AppendLogChunk(state.LogChunk{RunID: "run", ActivationID: "act", Stream: "stderr", Seq: 1, Data: []byte("err"), Timestamp: time.Now()}))
+			must(s.CreateActivation(&state.Activation{ID: "act", RunID: "run", State: "failed"}))
+			must(s.RecordExecutionAttempt(state.ExecutionAttempt{ID: "attempt", RunID: "run", ActivationID: "act", RetryNumber: 1, State: "failed"}))
+			must(s.AppendLogChunk(state.LogChunk{RunID: "run", ActivationID: "act", AttemptID: "attempt", Stream: "stderr", Seq: 1, Data: []byte("err"), Timestamp: time.Now()}))
+			must(s.RetryRun("run"))
+			must(s.SetRunState("run", "failed"))
 			policy := state.Retention{EventHistory: tc.events, StdoutStderr: tc.logs, Artifacts: tc.objects}
 			preview, err := s.CollectGarbage(local, policy, time.Now().Add(100*time.Hour), "")
 			must(err)
@@ -201,7 +205,7 @@ func TestGCCategoryRetentionAndSnapshotRoots(t *testing.T) {
 			if (snapshots == 0) != tc.wantEvents {
 				t.Errorf("snapshot count %d", snapshots)
 			}
-			logs, err := s.GetLogChunks("run", "")
+			logs, err := s.GetAttemptLogPage("run", "act", "attempt", false, 0, 1)
 			must(err)
 			if (len(logs) == 0) != tc.wantLogs {
 				t.Errorf("logs %d", len(logs))

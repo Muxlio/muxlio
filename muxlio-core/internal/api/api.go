@@ -1034,7 +1034,22 @@ func handleGetLogs(w http.ResponseWriter, r *http.Request, store state.Store, ru
 	var err error
 	offset, limit := pageOptions(r)
 	paged := r.URL.Query().Has("limit")
-	if views, ok := store.(state.RunViewStore); ok && paged {
+	attemptID := r.URL.Query().Get("attemptId")
+	current := r.URL.Query().Get("current") == "true"
+	if attemptID != "" || current {
+		views, ok := store.(interface {
+			GetAttemptLogPage(string, string, string, bool, int, int) ([]state.LogChunk, error)
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, CodeStoreError, "attempt log views unavailable")
+			return
+		}
+		count := -1
+		if paged {
+			count = limit + 1
+		}
+		logs, err = views.GetAttemptLogPage(runID, activationID, attemptID, current, offset, count)
+	} else if views, ok := store.(state.RunViewStore); ok && paged {
 		logs, err = views.GetLogChunkPage(runID, activationID, offset, limit+1)
 	} else {
 		logs, err = store.GetLogChunks(runID, activationID)

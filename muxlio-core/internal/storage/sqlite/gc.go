@@ -293,9 +293,9 @@ func (s *Store) collectGarbage(local *artifacts.Local, policy state.Retention, n
 	for _, query := range []string{
 		`SELECT run_id,outputs_json FROM activations`, `SELECT run_id,inputs_json FROM activations`,
 		`SELECT run_id,result_json FROM execution_attempts`, `SELECT run_id,operation_ref_json FROM execution_attempts`,
-		`SELECT COALESCE(a.run_id,d.run_id,''),w.result_json FROM worker_results w LEFT JOIN execution_attempts a ON a.id=w.attempt_id LEFT JOIN dispatches d ON d.attempt_id=w.attempt_id`,
-		`SELECT COALESCE(a.run_id,d.run_id,''),w.payload_json FROM worker_diagnostics w LEFT JOIN execution_attempts a ON a.id=w.attempt_id LEFT JOIN dispatches d ON d.attempt_id=w.attempt_id`,
-		`SELECT run_id,request_json FROM dispatches`,
+		`SELECT COALESCE(a.run_id,d.run_id,(SELECT run_id FROM dispatch_history h WHERE h.attempt_id=w.attempt_id LIMIT 1),''),w.result_json FROM worker_results w LEFT JOIN execution_attempts a ON a.id=w.attempt_id LEFT JOIN dispatches d ON d.attempt_id=w.attempt_id`,
+		`SELECT COALESCE(a.run_id,d.run_id,(SELECT run_id FROM dispatch_history h WHERE h.attempt_id=w.attempt_id LIMIT 1),''),w.payload_json FROM worker_diagnostics w LEFT JOIN execution_attempts a ON a.id=w.attempt_id LEFT JOIN dispatches d ON d.attempt_id=w.attempt_id`,
+		`SELECT run_id,request_json FROM dispatches UNION ALL SELECT run_id,request_json FROM dispatch_history`,
 		`SELECT run_id,response_json FROM input_requests`, `SELECT run_id,schema_json FROM input_requests`, `SELECT run_id,payload_json FROM signals`,
 		`SELECT run_id,payload_json FROM timers`, `SELECT run_id,queue_json FROM session_input_queues`, `SELECT run_id,collection_json FROM run_collections`,
 	} {
@@ -436,15 +436,16 @@ func (s *Store) collectGarbage(local *artifacts.Local, policy state.Retention, n
 	// Bind approval to the actual log rows, not just their count. Logs may have
 	// changed between offline maintenance sessions without changing that count.
 	logRows := map[string][]string{}
-	if err := gcRows(tx, `SELECT run_id,activation_id,stream,seq,data,timestamp FROM log_chunks ORDER BY run_id,activation_id,stream,seq`, func(rows *sql.Rows) error {
-		var id, activation, stream, timestamp string
+	if err := gcRows(tx, `SELECT run_id,activation_id,attempt_id,generation,stream,seq,data,timestamp FROM log_chunks ORDER BY run_id,activation_id,stream,seq`, func(rows *sql.Rows) error {
+		var id, activation, attempt, stream, timestamp string
 		var seq int
+		var generation int64
 		var data []byte
-		if err := rows.Scan(&id, &activation, &stream, &seq, &data, &timestamp); err != nil {
+		if err := rows.Scan(&id, &activation, &attempt, &generation, &stream, &seq, &data, &timestamp); err != nil {
 			return err
 		}
 		if _, expired := report.Logs[id]; expired {
-			raw, err := json.Marshal([]any{activation, stream, seq, data, timestamp})
+			raw, err := json.Marshal([]any{activation, attempt, generation, stream, seq, data, timestamp})
 			if err != nil {
 				return err
 			}

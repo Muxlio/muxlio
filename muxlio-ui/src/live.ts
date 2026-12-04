@@ -43,7 +43,7 @@ function scheduleLiveOutputPoll(entry){
   async function tick(){
     if(token!==livePollToken||!liveSelection||liveSelection.runId!==runId||liveSelection.activationId!==actId)return;
     try{
-      const d=await api(`/v1/runs/${encodeURIComponent(runId)}/logs?activationId=${encodeURIComponent(actId)}`);
+      const d=await api(`/v1/runs/${encodeURIComponent(runId)}/logs?activationId=${encodeURIComponent(actId)}&current=true`);
       if(token!==livePollToken||!liveSelection||liveSelection.runId!==runId||liveSelection.activationId!==actId)return;
       const row=liveEntries.find(x=>x.runId===runId&&x.act.id===actId);
       const attempt=row?.attempt||trackedAttempt;

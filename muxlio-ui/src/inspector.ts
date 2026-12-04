@@ -102,15 +102,10 @@ function transcriptChunks(logs){
   return list.some(x=>x.stream==='agent')?list.filter(x=>x.stream==='agent'):list;
 }
 function mergeActivationLogs(actId,logs){
-  let state=activationTranscripts.get(actId);
-  if(!state){state={agent:'',seen:new Set()};activationTranscripts.set(actId,state);}
-  for(const chunk of transcriptChunks(logs)){
-    const key=`${chunk.stream||'log'}:${chunk.seq}`;
-    if(state.seen.has(key))continue;
-    state.seen.add(key);
-    state.agent=(state.agent+decodeLogData(chunk.data)).slice(-65536);
-  }
-  return state.agent;
+  const chunks=transcriptChunks(logs);
+  const text=chunks.map(chunk=>decodeLogData(chunk.data)).join('').slice(-65536);
+  activationTranscripts.set(actId,{agent:text});
+  return text;
 }
 function stopTranscriptPoll(){if(transcriptPollTimer){clearTimeout(transcriptPollTimer);transcriptPollTimer=null}transcriptPollToken++}
 function updateTranscriptPanel(text,live){
@@ -143,7 +138,7 @@ function scheduleTranscriptPoll(act,runId){
   async function tick(){
     if(token!==transcriptPollToken||selectedActivation!==actId||current!==runId)return;
     try{
-      const d=await api(`/v1/runs/${encodeURIComponent(runId)}/logs?activationId=${encodeURIComponent(actId)}`);
+      const d=await api(`/v1/runs/${encodeURIComponent(runId)}/logs?activationId=${encodeURIComponent(actId)}&current=true`);
       if(token!==transcriptPollToken||selectedActivation!==actId||current!==runId)return;
       const live=activationData.find(a=>a.id===actId)||trackedAct;
       updateTranscriptPanel(mergeActivationLogs(actId,d.logs||[]),activationIsStreamingWorkbench(live));
@@ -397,7 +392,7 @@ function renderInspector(){
   if(inspectorTab==='outputs'){out.innerHTML=renderViewTemplate("inspector/out-inner-html-kv", [viewValue(esc((act.scopePath||[]).join(' / ')||'root')), viewValue(esc(act.occurrence)), viewValue(esc(act.state)), viewValue(act.queueReason?renderViewTemplate("inspector/render-inspector-wb-dt", [viewValue(esc(act.queueReason))]):""), viewValue(outputMarkup(act.outputs,{runId:current,activationId:act.id}))]);return}
   out.innerHTML=renderPlaceholder("Loading…", "inspector-placeholder");
   const id=selectedActivation,tab=inspectorTab,run=current,request=++inspectorRequest;
-  Promise.all([inspectorTab==='logs'?api(`/v1/runs/${encodeURIComponent(current)}/logs?activationId=${encodeURIComponent(id)}`):Promise.resolve(null),inspectorTab==='attempts'?api(`/v1/runs/${encodeURIComponent(current)}/attempts?activationId=${encodeURIComponent(id)}`):Promise.resolve(null)]).then(([l,a])=>{if(request!==inspectorRequest||id!==selectedActivation||tab!==inspectorTab||run!==current||!out.isConnected)return;if(inspectorTab==='logs'){const logs=l.logs||[];const decoded=logs.length?logs.map(x=>{let data=x.data;try{data=new TextDecoder().decode(Uint8Array.from(atob(data),c=>c.charCodeAt(0)))}catch{}return {ts:date(x.timestamp),stream:x.stream,text:data}}).filter(x=>x):[];if(!decoded.length){out.innerHTML=renderPlaceholder("No logs.", "inspector-placeholder");}else{let allText=decoded.map(x=>x.text).join('\n');out.innerHTML=renderViewTemplate("inspector/out-inner-html-data-tools")+decoded.map(x=>renderViewTemplate("inspector/out-inner-html-h3", [viewValue(esc(x.ts)), viewValue(esc(x.stream)), viewValue(esc(x.text))])).join('');out._copyLogsText=allText}}else{const attempts=a.attempts||[];out.innerHTML=attempts.length?renderViewTemplate("inspector/out-inner-html-tablebox", [viewValue(attempts.map(x=>renderViewTemplate("shared/table-row-five", [viewValue(esc(x.retryNumber)), viewValue(esc(x.executor)), viewValue(esc(x.state)), viewValue(esc(date(x.startedAt))), viewValue(esc(date(x.finishedAt)))])).join(''))]):renderPlaceholder("No attempts.", "inspector-placeholder")}}).catch(e=>{if(request!==inspectorRequest||id!==selectedActivation||run!==current)return;if(out.isConnected)out.innerHTML=renderViewTemplate("inspector/out-inner-html-p", [viewValue(esc(e.message))])})
+  Promise.all([inspectorTab==='logs'?api(`/v1/runs/${encodeURIComponent(current)}/logs?activationId=${encodeURIComponent(id)}`):Promise.resolve(null),inspectorTab==='attempts'?api(`/v1/runs/${encodeURIComponent(current)}/attempts?activationId=${encodeURIComponent(id)}`):Promise.resolve(null)]).then(([l,a])=>{if(request!==inspectorRequest||id!==selectedActivation||tab!==inspectorTab||run!==current||!out.isConnected)return;if(inspectorTab==='logs'){const logs=l.logs||[];const decoded=logs.length?logs.map(x=>{let data=x.data;try{data=new TextDecoder().decode(Uint8Array.from(atob(data),c=>c.charCodeAt(0)))}catch{}return {ts:date(x.timestamp),stream:x.attemptId?`${x.stream} · ${x.attemptId}`:x.stream,text:data}}).filter(x=>x):[];if(!decoded.length){out.innerHTML=renderPlaceholder("No logs.", "inspector-placeholder");}else{let allText=decoded.map(x=>x.text).join('\n');out.innerHTML=renderViewTemplate("inspector/out-inner-html-data-tools")+decoded.map(x=>renderViewTemplate("inspector/out-inner-html-h3", [viewValue(esc(x.ts)), viewValue(esc(x.stream)), viewValue(esc(x.text))])).join('');out._copyLogsText=allText}}else{const attempts=a.attempts||[];out.innerHTML=attempts.length?renderViewTemplate("inspector/out-inner-html-tablebox", [viewValue(attempts.map(x=>renderViewTemplate("shared/table-row-five", [viewValue(esc(x.retryNumber)), viewValue(esc(x.executor)), viewValue(esc(x.state)), viewValue(esc(date(x.startedAt))), viewValue(esc(date(x.finishedAt)))])).join(''))]):renderPlaceholder("No attempts.", "inspector-placeholder")}}).catch(e=>{if(request!==inspectorRequest||id!==selectedActivation||run!==current)return;if(out.isConnected)out.innerHTML=renderViewTemplate("inspector/out-inner-html-p", [viewValue(esc(e.message))])})
 }
 async function loadActivation(id,offset=0){
  stopTranscriptPoll();

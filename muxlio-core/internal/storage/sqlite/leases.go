@@ -258,7 +258,7 @@ func persistProgress(tx *sql.Tx, c state.LogChunk) error {
 	if c.Snapshot != nil {
 		return nil
 	}
-	_, err := tx.Exec(`INSERT INTO log_chunks(run_id,activation_id,stream,seq,data,timestamp) SELECT ?,?,?,coalesce(max(seq),0)+1,?,? FROM log_chunks WHERE activation_id=? AND stream=?`, c.RunID, c.ActivationID, c.Stream, c.Data, rfc3339(c.Timestamp), c.ActivationID, c.Stream)
+	_, err := tx.Exec(`INSERT INTO log_chunks(run_id,activation_id,attempt_id,generation,stream,seq,data,timestamp) SELECT ?,?,?,?,?,coalesce(max(seq),0)+1,?,? FROM log_chunks WHERE activation_id=? AND stream=?`, c.RunID, c.ActivationID, c.AttemptID, c.Generation, c.Stream, c.Data, rfc3339(c.Timestamp), c.ActivationID, c.Stream)
 	return err
 }
 

@@ -48,10 +48,12 @@ func (s *Store) ResolveExecutionAttempt(runID, attemptID string, r state.Attempt
 	if _, err = tx.Exec(`UPDATE dispatches SET state='completed' WHERE attempt_id=?`, attemptID); err != nil {
 		return err
 	}
-	for _, table := range []string{"exclusive_resources", "admission_reservations"} {
-		if _, err = tx.Exec(`DELETE FROM `+table+` WHERE activation_id=?`, activation); err != nil {
-			return err
-		}
+	if _, err = tx.Exec(`DELETE FROM exclusive_resources WHERE attempt_id=?`, attemptID); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`DELETE FROM admission_reservations WHERE activation_id=? AND EXISTS
+		(SELECT 1 FROM assignments WHERE activation_id=? AND attempt_id=?)`, activation, activation, attemptID); err != nil {
+		return err
 	}
 	if err = reconcileSessionBindingTx(tx, runID, attemptID, r, time.Now().UTC()); err != nil {
 		return err

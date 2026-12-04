@@ -98,7 +98,43 @@ func (s *Memory) ListExecutionAttemptPage(id, act string, offset, limit int, det
 	return items, err
 }
 func (s *Memory) GetLogChunkPage(id, act string, offset, limit int) ([]LogChunk, error) {
-	items, err := s.GetLogChunks(id, act)
+	return s.GetAttemptLogPage(id, act, "", false, offset, limit)
+}
+
+func (s *Memory) GetAttemptLogPage(id, act, attemptID string, current bool, offset, limit int) ([]LogChunk, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	latest := make(map[string]ExecutionAttempt)
+	if current && attemptID == "" {
+		for _, attempt := range s.attempts {
+			if attempt.RunID != id || (act != "" && attempt.ActivationID != act) {
+				continue
+			}
+			if activation := s.activations[attempt.ActivationID]; activation != nil &&
+				activation.AttemptBase > 0 && attempt.RetryNumber <= activation.AttemptBase && attempt.State != "succeeded" {
+				continue
+			}
+			if attempt.RetryNumber >= latest[attempt.ActivationID].RetryNumber {
+				latest[attempt.ActivationID] = attempt
+			}
+		}
+	}
+	var items []LogChunk
+	for _, chunk := range s.logChunks {
+		if chunk.RunID != id || (act != "" && chunk.ActivationID != act) {
+			continue
+		}
+		if attemptID != "" && chunk.AttemptID != attemptID {
+			continue
+		}
+		if current && attemptID == "" && (chunk.AttemptID == "" || chunk.AttemptID != latest[chunk.ActivationID].ID) {
+			activation := s.activations[chunk.ActivationID]
+			if chunk.AttemptID != "" || (activation != nil && activation.AttemptBase > 0) {
+				continue
+			}
+		}
+		items = append(items, chunk)
+	}
 	sort.Slice(items, func(i, j int) bool {
 		a, b := items[i], items[j]
 		if a.ActivationID != b.ActivationID {
@@ -109,7 +145,7 @@ func (s *Memory) GetLogChunkPage(id, act string, offset, limit int) ([]LogChunk,
 		}
 		return a.Seq < b.Seq
 	})
-	return pageSlice(items, offset, limit), err
+	return pageSlice(items, offset, limit), nil
 }
 func (s *Memory) ListOutputPage(id string, offset, limit int, search string) ([]OutputEntry, error) {
 	return s.listOutputPage(id, offset, limit, search, false)

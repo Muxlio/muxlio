@@ -110,7 +110,30 @@ func (s *Store) GetAttempt(runID, id string) (*state.ExecutionAttempt, error) {
 	if len(items) == 0 {
 		return nil, sql.ErrNoRows
 	}
-	return &items[0], nil
+	a := &items[0]
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var dispatch state.AttemptDispatch
+	err = s.db.QueryRow(`WITH dispatch AS (
+		SELECT assignment_id,executor,state,0 AS retired FROM dispatches WHERE run_id=? AND attempt_id=?
+		UNION ALL
+		SELECT assignment_id,executor,state,1 FROM dispatch_history WHERE run_id=? AND attempt_id=?
+	), owners AS (
+		SELECT assignment_id,worker_id,generation,coordinator_epoch FROM assignments WHERE run_id=? AND attempt_id=?
+		UNION ALL
+		SELECT assignment_id,worker_id,generation,coordinator_epoch FROM assignment_history WHERE run_id=? AND attempt_id=?
+	)
+	SELECT d.assignment_id,d.executor,d.state,COALESCE(o.worker_id,''),COALESCE(o.generation,0),COALESCE(o.coordinator_epoch,0)
+	FROM dispatch d LEFT JOIN owners o ON o.assignment_id=d.assignment_id
+	ORDER BY d.retired,o.generation DESC LIMIT 1`, runID, id, runID, id, runID, id, runID, id).
+		Scan(&dispatch.AssignmentID, &dispatch.Executor, &dispatch.State, &dispatch.WorkerID, &dispatch.Generation, &dispatch.CoordinatorEpoch)
+	if err != nil && err != sql.ErrNoRows {
+		return nil, err
+	}
+	if err == nil {
+		a.Dispatch = &dispatch
+	}
+	return a, nil
 }
 
 func (s *Store) GetRunHeader(id string) (*state.Run, error) { return s.getRun(id, false) }
