@@ -14,15 +14,17 @@ import (
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 )
 
-func TestAvailabilityRecheckRejectsQuotaNoOpClear(t *testing.T) {
+func TestAvailabilityRecheckRequestsQuotaTrialWithoutClearing(t *testing.T) {
 	store, err := sqlite.Open(filepath.Join(t.TempDir(), "db.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
+	now := time.Now().UTC()
+	reset := now.Add(48 * time.Hour)
 	if err := store.MarkExecutorUnavailable(state.ExecutorBinding{WorkerID: "w1", Executor: "agent/x"}, contract.Availability{
-		Reason: contract.AvailabilityQuotaExhausted, Message: "quota",
-	}, time.Now()); err != nil {
+		Reason: contract.AvailabilityQuotaExhausted, Message: "quota", RetryAt: &reset,
+	}, now); err != nil {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
@@ -31,12 +33,14 @@ func TestAvailabilityRecheckRejectsQuotaNoOpClear(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/executors/availability/recheck", bytes.NewReader(body))
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusConflict {
+	if rec.Code != http.StatusAccepted {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	blocked, err := store.GetExecutorUnavailability(state.ExecutorBinding{WorkerID: "w1", Executor: "agent/x"})
-	if err != nil || blocked == nil {
-		t.Fatalf("quota block must remain: %+v %v", blocked, err)
+	if err != nil || blocked == nil || blocked.RetrySource != state.RetrySourceOperator ||
+		blocked.ProviderResetAt == nil || !blocked.ProviderResetAt.Equal(reset) ||
+		blocked.RetryAt == nil || blocked.RetryAt.After(time.Now()) || !blocked.UpdatedAt.Equal(now) {
+		t.Fatalf("expected a pending trial with provider evidence intact: %+v %v", blocked, err)
 	}
 }
 

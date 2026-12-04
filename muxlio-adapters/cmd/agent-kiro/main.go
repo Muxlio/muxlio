@@ -303,15 +303,15 @@ stream:
 		adapter.AppendLogChunk("stderr", "accounting-finalization-failed: confirmed progress remains partial")
 	}
 	if runErr != "" {
-		diagnostics := stderr.String() + "\n" + stdoutTail.String()
-		runErr = adapter.RunnerFailure(runErr, diagnostics, "kiro-cli login")
+		availability := quota
+		if availability == nil {
+			availability = adapter.ClassifyAuthenticationFailure(runErr, stderr.String())
+			runErr = adapter.RunnerFailure(runErr, stderr.String(), "kiro-cli login")
+		}
 		diagnosticPath := filepath.Join(req.WorkDir, "kiro-stream.jsonl")
 		_ = os.WriteFile(diagnosticPath, []byte(adapter.Redact(stdoutTail.String())), 0o600)
 		runErr = appendFailure(runErr, "stdout tail: "+stdoutTail.String())
-		if quota != nil {
-			adapter.FailWithAvailability(finalAccounting, quota, "agent-kiro: %s", withStderr(runErr, stderr.String()))
-		}
-		if availability := adapter.ClassifyAuthenticationFailure(runErr, diagnostics); availability != nil {
+		if availability != nil {
 			adapter.FailWithAvailability(finalAccounting, availability, "agent-kiro: %s", withStderr(runErr, stderr.String()))
 		}
 		adapter.FailWithAccounting(finalAccounting, "agent-kiro: %s", withStderr(runErr, stderr.String()))

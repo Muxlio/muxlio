@@ -105,7 +105,7 @@ func main() {
 	}
 
 	var textChunks adapter.BoundedBuffer
-	var streamErr string
+	var streamErr, reportedError string
 	completed := false
 	usageSequence := 0
 	conversationID := ""
@@ -116,14 +116,11 @@ func main() {
 	if model != "" {
 		_ = accountingRecorder.ReportModel(model, "requested", "adapter-params")
 	}
-	var stdoutDiagnostics adapter.BoundedBuffer
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 stream:
 	for scanner.Scan() {
 		line := scanner.Bytes()
-		_, _ = stdoutDiagnostics.Write(line)
-		_, _ = stdoutDiagnostics.WriteString("\n")
 		if strings.TrimSpace(string(line)) == "" {
 			continue
 		}
@@ -193,6 +190,12 @@ stream:
 			if msg := resultError(event); msg != "" {
 				streamErr = msg
 			}
+		case "error":
+			if msg := resultError(event); msg != "" {
+				reportedError = msg
+			} else if json.Unmarshal(event["message"], &msg) == nil && msg != "" {
+				reportedError = msg
+			}
 		case "completion", "done":
 			completed = true
 		}
@@ -222,10 +225,14 @@ stream:
 	}
 	finalAccounting := accountingRecorder.Finish()
 	adapter.AppendLogChunk("stderr", diagnostics.String())
+	if streamErr == "" && (!completed || waitErr != nil) {
+		streamErr = reportedError
+	}
 	fail := func(format string, args ...any) {
-		message := adapter.RunnerFailure(fmt.Sprintf(format, args...), diagnostics.String()+"\n"+stdoutDiagnostics.String(), "agent login")
+		reason := fmt.Sprintf(format, args...)
+		message := adapter.RunnerFailure(reason, diagnostics.String(), "agent login")
 		resp := adapter.Response{Error: message, Logs: diagnostics.String(), Accounting: finalAccounting}
-		resp.Availability = adapter.ClassifyAuthenticationFailure(message, diagnostics.String()+"\n"+stdoutDiagnostics.String())
+		resp.Availability = adapter.ClassifyAuthenticationFailure(streamErr, diagnostics.String())
 		_ = adapter.WriteResponse(resp)
 	}
 	if sessionErr != nil {
@@ -236,12 +243,12 @@ stream:
 		fail("agent-cursor: reading stream: %v", readErr)
 		return
 	}
-	if !completed {
-		fail("agent-cursor: stream ended without a completion event")
-		return
-	}
 	if streamErr != "" {
 		fail("agent-cursor: %s", streamErr)
+		return
+	}
+	if !completed {
+		fail("agent-cursor: stream ended without a completion event")
 		return
 	}
 	if waitErr != nil {
@@ -321,11 +328,6 @@ func subtypeIndicatesError(value string) bool {
 }
 
 func resultError(event map[string]json.RawMessage) string {
-	var failed bool
-	_ = json.Unmarshal(event["is_error"], &failed)
-	if failed {
-		return "Cursor reported a terminal error"
-	}
 	for _, key := range []string{"error", "subtype"} {
 		raw := event[key]
 		var value string
@@ -341,6 +343,10 @@ func resultError(event map[string]json.RawMessage) string {
 			}
 			return value
 		}
+	}
+	var failed bool
+	if json.Unmarshal(event["is_error"], &failed) == nil && failed {
+		return "Cursor reported a terminal error"
 	}
 	return ""
 }

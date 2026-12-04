@@ -89,6 +89,8 @@ func main() {
 
 	// Parse the newline-delimited stream-json event stream.
 	var textChunks adapter.BoundedBuffer
+	var quota *contract.Availability
+	var rateLimit claudeRateLimit
 	var runErr string
 	completed := false
 	var observedSessionID string
@@ -182,6 +184,11 @@ func main() {
 			if json.Unmarshal(ev["model"], &selected) == nil && selected != "" {
 				_ = recorder.ReportModel(contract.AccountingModel{ID: selected, Role: "selected", Source: "claude-init"})
 			}
+		case "rate_limit_event":
+			var reported claudeRateLimit
+			if json.Unmarshal(ev["rate_limit_info"], &reported) == nil && reported.Status != "" {
+				rateLimit = reported
+			}
 		case "assistant":
 			observeSessionID(ev)
 			markFirstOutput()
@@ -267,6 +274,11 @@ func main() {
 			_ = json.Unmarshal(ev["is_error"], &isErr)
 			if isErr {
 				runErr = appendFailure(runErr, "claude reported a terminal error")
+				var result string
+				var status int
+				_ = json.Unmarshal(ev["result"], &result)
+				_ = json.Unmarshal(ev["api_error_status"], &status)
+				quota = claudeQuotaAvailability(result, status, rateLimit, time.Now())
 			}
 			for _, key := range []string{"error", "subtype"} {
 				if raw, ok := ev[key]; ok && len(raw) > 0 && string(raw) != "null" {
@@ -309,10 +321,13 @@ func main() {
 		adapter.AppendLogChunk("stderr", "accounting-finalization-failed: confirmed progress remains partial")
 	}
 	if runErr != "" {
-		diagnostics := stderr.String() + "\n" + stdoutTail.String()
-		runErr = adapter.RunnerFailure(runErr, diagnostics, "claude auth login")
+		availability := quota
+		if availability == nil {
+			availability = adapter.ClassifyAuthenticationFailure(runErr, stderr.String())
+			runErr = adapter.RunnerFailure(runErr, stderr.String(), "claude auth login")
+		}
 		runErr = appendFailure(runErr, "stdout tail: "+stdoutTail.String())
-		if availability := adapter.ClassifyAuthenticationFailure(runErr, diagnostics); availability != nil {
+		if availability != nil {
 			adapter.FailWithAvailability(finalAccounting, availability, "agent-claude: %s", withStderr(runErr, stderr.String()))
 		}
 		adapter.FailWithAccounting(finalAccounting, "agent-claude: %s", withStderr(runErr, stderr.String()))

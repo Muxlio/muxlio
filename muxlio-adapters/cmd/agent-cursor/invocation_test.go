@@ -42,9 +42,10 @@ func TestNativeDefaultsAndModelProvenance(t *testing.T) {
 		{"", "", ""}, {"explicit-model", "", ""},
 		{"", "unknown option --headless", "compatible"},
 		{"explicit-model", "authentication failed", "login"},
-		{"", "stdout:unknown option --headless", "compatible"},
-		{"explicit-model", "stdout:authentication failed", "login"},
-		{"", "stdout:permission denied", "operator authorization"},
+		{"", "permission denied", "operator authorization"},
+		{"", "stdout:unknown option --headless", ""},
+		{"explicit-model", "stdout:authentication failed", ""},
+		{"", "stdout:permission denied", ""},
 	} {
 		model := tc.model
 		t.Run("model="+model+tc.diagnostic, func(t *testing.T) {
@@ -78,8 +79,12 @@ func TestNativeDefaultsAndModelProvenance(t *testing.T) {
 			if err := json.Unmarshal(raw, &response); err != nil {
 				t.Fatalf("%v: %s", err, raw)
 			}
-			if tc.hint == "" && response.Error != "" {
-				t.Fatal(response.Error)
+			if (tc.diagnostic != "") != (response.Error != "") {
+				t.Fatalf("unexpected attempt error: %q", response.Error)
+			}
+			if strings.HasPrefix(tc.diagnostic, "stdout:") &&
+				(response.Availability != nil || strings.Contains(response.Error, "verify login") || strings.Contains(response.Error, "CLI rejected an invocation flag")) {
+				t.Fatalf("unexpected remediation from stdout: %+v", response)
 			}
 			if tc.hint != "" && !strings.Contains(response.Error, tc.hint) {
 				t.Fatalf("missing guidance: %s", raw)

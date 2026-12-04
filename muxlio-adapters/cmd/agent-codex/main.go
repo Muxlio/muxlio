@@ -119,6 +119,7 @@ func main() {
 		accountingScope = "session-turn"
 	}
 
+	var quota *contract.Availability
 	stdout := bufio.NewReaderSize(stdoutPipe, 64*1024)
 	for {
 		raw, readErr := readCodexLine(stdout, 1024*1024)
@@ -217,6 +218,9 @@ func main() {
 				_ = json.Unmarshal(raw, &errObj)
 			}
 			if errObj.Message != "" {
+				if report := codexQuotaAvailability(errObj.Message); report != nil {
+					quota = report
+				}
 				runErr = appendFailure(runErr, errObj.Message)
 			} else {
 				runErr = appendFailure(runErr, "codex turn failed")
@@ -228,6 +232,9 @@ func main() {
 				continue
 			}
 			if msg != "" {
+				if report := codexQuotaAvailability(msg); report != nil {
+					quota = report
+				}
 				runErr = appendFailure(runErr, msg)
 			} else {
 				runErr = appendFailure(runErr, "codex stream error")
@@ -261,10 +268,13 @@ func main() {
 		adapter.AppendLogChunk("stderr", "accounting-finalization-failed: confirmed progress remains partial")
 	}
 	if runErr != "" {
-		diagnostics := stderr.String() + "\n" + stdoutTail.String()
-		runErr = adapter.RunnerFailure(runErr, diagnostics, "codex login")
+		availability := quota
+		if availability == nil {
+			availability = adapter.ClassifyAuthenticationFailure(runErr, stderr.String())
+			runErr = adapter.RunnerFailure(runErr, stderr.String(), "codex login")
+		}
 		runErr = appendFailure(runErr, "stdout tail: "+stdoutTail.String())
-		if availability := adapter.ClassifyAuthenticationFailure(runErr, diagnostics); availability != nil {
+		if availability != nil {
 			adapter.FailWithAvailability(finalAccounting, availability, "agent-codex: %s", withStderr(runErr, stderr.String()))
 		}
 		adapter.FailWithAccounting(finalAccounting, "agent-codex: %s", withStderr(runErr, stderr.String()))

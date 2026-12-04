@@ -53,8 +53,11 @@ func TestAvailabilityTrialUsesCoordinatorLeaseAndCompletion(t *testing.T) {
 		availability bool
 		started      bool
 		newerBlock   bool
+		operator     bool
 	}{
 		{name: "succeeded", terminal: "succeeded", started: true},
+		{name: "operator trial", terminal: "succeeded", started: true, operator: true},
+		{name: "operator trial confirms quota", terminal: "failed", started: true, operator: true, availability: true},
 		{name: "failed", terminal: "failed", started: true},
 		{name: "renewed quota", terminal: "failed", availability: true, started: true},
 		{name: "no launch evidence", terminal: "succeeded"},
@@ -76,10 +79,19 @@ func TestAvailabilityTrialUsesCoordinatorLeaseAndCompletion(t *testing.T) {
 			if d, _ := admissionClaim(t, s, "remote"); d != nil {
 				t.Fatalf("claimed before cooldown: %+v", d)
 			}
-			past := now.Add(-time.Minute)
-			report.RetryAt = &past
-			if err := s.MarkExecutorUnavailable(binding, report, now); err != nil {
-				t.Fatal(err)
+			if tc.operator {
+				queued, err := s.RequestExecutorQuotaTrial(binding, now)
+				if err != nil || !queued {
+					t.Fatalf("quota trial request failed: %v %v", queued, err)
+				}
+			} else {
+				s.mu.Lock()
+				_, err := s.db.Exec(`UPDATE executor_unavailability SET retry_at=? WHERE worker_id=? AND executor=?`,
+					rfc3339(now.Add(-time.Minute)), binding.WorkerID, binding.Executor)
+				s.mu.Unlock()
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			trial, generation := admissionClaim(t, s, "remote")
 			if trial == nil || trial.AttemptID != "trial" {

@@ -135,9 +135,11 @@ type ExecutorPreflight struct {
 // PreflightWorkerEvidence preserves the worker-reported contract and last probe.
 // It is a snapshot, not proof of current authentication or tool authorization.
 type PreflightWorkerEvidence struct {
-	WorkerID   string                 `json:"workerId"`
-	LastSeen   time.Time              `json:"lastSeen"`
-	Capability state.WorkerCapability `json:"capability"`
+	WorkerID            string                        `json:"workerId"`
+	LastSeen            time.Time                     `json:"lastSeen"`
+	Capability          state.WorkerCapability        `json:"capability"`
+	Availability        *state.ExecutorUnavailability `json:"availability,omitempty"`
+	AvailabilityBlocked bool                          `json:"availabilityBlocked,omitempty"`
 }
 
 // ExecutorConstraints captures the matching requirements derived from plan
@@ -349,6 +351,21 @@ func preflightRun(p *plan.Plan, input json.RawMessage, store any, coordinator *C
 	}
 	resp.WorkersChecked = len(liveWorkers)
 
+	availability := make(map[state.ExecutorBinding]state.ExecutorUnavailability)
+	if store, ok := store.(state.AvailabilityStore); ok {
+		blocks, err := store.ListExecutorUnavailability()
+		if err != nil {
+			if resp.WorkerError == "" {
+				resp.WorkerError = err.Error()
+			}
+		} else {
+			for _, block := range blocks {
+				availability[state.ExecutorBinding{WorkerID: block.WorkerID, Executor: block.Executor}] = block
+			}
+		}
+	}
+	now := time.Now()
+
 	// Gather per-executor requirements from all execute nodes.
 	execReqs := collectExecutorRequirements(p)
 
@@ -357,7 +374,7 @@ func preflightRun(p *plan.Plan, input json.RawMessage, store any, coordinator *C
 		req.request.WorkspaceID, req.request.WorkspaceWorkerID = resp.WorkspaceID, resp.WorkspaceWorkerID
 		req.request.WorkspaceDigest = p.WorkspaceDigest
 		workspaceBlocked := req.workspaceRequired && resp.WorkspaceError != ""
-		ep := buildExecutorPreflight(req.request.Executor, req, liveWorkers, workspaceBlocked, hasRegistry && resp.WorkerError == "")
+		ep := buildExecutorPreflight(req.request.Executor, req, liveWorkers, workspaceBlocked, hasRegistry && resp.WorkerError == "", availability, now)
 		if !ep.Satisfiable {
 			allExecutorsSatisfiable = false
 		}
@@ -370,7 +387,7 @@ func preflightRun(p *plan.Plan, input json.RawMessage, store any, coordinator *C
 
 // buildExecutorPreflight checks whether any live worker can satisfy the
 // given executor requirements and returns a populated ExecutorPreflight.
-func buildExecutorPreflight(execName string, req *executorRequirements, liveWorkers []state.Worker, workspaceBlocked, hasWorkerSnapshot bool) ExecutorPreflight {
+func buildExecutorPreflight(execName string, req *executorRequirements, liveWorkers []state.Worker, workspaceBlocked, hasWorkerSnapshot bool, availability map[state.ExecutorBinding]state.ExecutorUnavailability, now time.Time) ExecutorPreflight {
 	ep := ExecutorPreflight{
 		Executor: execName,
 		NodeIDs:  req.nodeIDs,
@@ -430,7 +447,12 @@ func buildExecutorPreflight(execName string, req *executorRequirements, liveWork
 		}
 		for _, capability := range w.Capabilities {
 			if capability.Name == execName || (workers.IsAnyAgent(execName) && workers.IsAgent(capability.Name)) {
-				ep.WorkerEvidence = append(ep.WorkerEvidence, PreflightWorkerEvidence{WorkerID: w.ID, LastSeen: w.LastSeen, Capability: capability})
+				evidence := PreflightWorkerEvidence{WorkerID: w.ID, LastSeen: w.LastSeen, Capability: capability}
+				if block, ok := availability[state.ExecutorBinding{WorkerID: w.ID, Executor: capability.Name}]; ok {
+					evidence.Availability = &block
+					evidence.AvailabilityBlocked = state.AvailabilityBlocksAdmission(&block, now)
+				}
+				ep.WorkerEvidence = append(ep.WorkerEvidence, evidence)
 			}
 		}
 		if req.workspaceRequired && owner != "" {
@@ -443,7 +465,19 @@ func buildExecutorPreflight(execName string, req *executorRequirements, liveWork
 			continue
 		}
 		if !w.Draining && w.Capacity > 0 && workers.MatchWorkerDispatch(w.ID, execName, raw, w.Capabilities, w.Labels) {
-			ep.MatchingWorkers = append(ep.MatchingWorkers, w.ID)
+			candidates := []string{execName}
+			if workers.IsAnyAgent(execName) {
+				candidates = workers.CompatibleAgents(guarded, w)
+			}
+			for _, candidate := range candidates {
+				block := availability[state.ExecutorBinding{WorkerID: w.ID, Executor: candidate}]
+				if state.AvailabilityBlocksAdmission(&block, now) {
+					reasons["executor_unavailable"] = struct{}{}
+					continue
+				}
+				ep.MatchingWorkers = append(ep.MatchingWorkers, w.ID)
+				break
+			}
 		} else {
 			collectBlockingReasons(execName, req, w, &reasons)
 			if w.Draining {

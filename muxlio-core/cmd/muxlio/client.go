@@ -64,7 +64,21 @@ func cmdRemote(command string, args []string, dataDir string) int {
 	}
 	path, method := "/v1/runs", http.MethodGet
 	var body io.Reader
-	if command == "submit" {
+	if command == "executor-availability" || command == "executor-recheck" {
+		path = "/v1/executors/availability"
+		if command == "executor-recheck" {
+			if fs.NArg() != 2 {
+				fmt.Fprintln(os.Stderr, "usage: muxlio executors recheck <worker-id> <executor> [--server URL]")
+				return 2
+			}
+			raw, _ := json.Marshal(map[string]string{"workerId": fs.Arg(0), "executor": fs.Arg(1)})
+			path += "/recheck"
+			method, body = http.MethodPost, bytes.NewReader(raw)
+		} else if fs.NArg() != 0 {
+			fmt.Fprintln(os.Stderr, "usage: muxlio executors availability [--server URL]")
+			return 2
+		}
+	} else if command == "submit" {
 		if *planDigest != "" || *workflowID != "" {
 			if *planDigest != "" && *workflowID != "" {
 				fmt.Fprintln(os.Stderr, "error: select at most one of --plan-digest or --workflow-id")

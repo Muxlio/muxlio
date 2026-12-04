@@ -2,7 +2,6 @@ package api
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -66,15 +65,17 @@ func registerAvailability(mux *http.ServeMux, store state.Store) {
 			writeJSON(w, http.StatusOK, map[string]any{"cleared": true, "workerId": body.WorkerID, "executor": body.Executor})
 			return
 		}
-		// Explicit API recheck may clear authentication failures after operator
-		// attestation. Quota blocks are never cleared by a no-op probe; they
-		// require a successful assignment after RetryAt.
 		if current.Reason == contract.AvailabilityQuotaExhausted {
-			msg := "quota exhaustion cannot be cleared by login alone; wait for retryAt and a successful worker assignment"
-			if current.RetryAt != nil {
-				msg = fmt.Sprintf("%s (retryAt %s)", msg, current.RetryAt.UTC().Format(time.RFC3339))
+			queued, err := availability.RequestExecutorQuotaTrial(state.ExecutorBinding{WorkerID: body.WorkerID, Executor: body.Executor}, now)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, CodeStoreError, err.Error())
+				return
 			}
-			writeError(w, http.StatusConflict, CodeRunControlRejected, msg)
+			if !queued {
+				writeError(w, http.StatusConflict, CodeRunControlRejected, "executor availability changed")
+				return
+			}
+			writeJSON(w, http.StatusAccepted, map[string]any{"trialRequested": true, "workerId": body.WorkerID, "executor": body.Executor})
 			return
 		}
 		err = workers.RecheckExecutor(availability, body.WorkerID, body.Executor, now, true, func() (*contract.Availability, error) {

@@ -24,19 +24,40 @@ func markExecutorUnavailable(db interface {
 	if binding.WorkerID == "" || binding.Executor == "" {
 		return fmt.Errorf("muxlio: unavailable binding requires worker and executor")
 	}
-	var retryAt any
-	if report.RetryAt != nil {
-		retryAt = report.RetryAt.UTC().Format(time.RFC3339Nano)
-	}
-	_, err := db.Exec(`INSERT INTO executor_unavailability(worker_id,executor,reason,message,retry_at,updated_at,recheck_held_until)
-		VALUES(?,?,?,?,?,?,NULL)
-		ON CONFLICT(worker_id,executor) DO UPDATE SET reason=excluded.reason,message=excluded.message,retry_at=excluded.retry_at,updated_at=excluded.updated_at,recheck_held_until=NULL`,
-		binding.WorkerID, binding.Executor, report.Reason, report.Message, retryAt, now.UTC().Format(time.RFC3339Nano))
+	row := state.AvailabilityFromReport(binding, report, now)
+	_, err := db.Exec(`INSERT INTO executor_unavailability(worker_id,executor,reason,message,retry_at,provider_reset_at,retry_source,observed_at,updated_at,recheck_held_until)
+		VALUES(?,?,?,?,?,?,?,?,?,NULL)
+		ON CONFLICT(worker_id,executor) DO UPDATE SET reason=excluded.reason,message=excluded.message,retry_at=excluded.retry_at,
+			provider_reset_at=excluded.provider_reset_at,retry_source=excluded.retry_source,observed_at=excluded.observed_at,updated_at=excluded.updated_at,recheck_held_until=NULL`,
+		row.WorkerID, row.Executor, row.Reason, row.Message, availabilityTime(row.RetryAt), availabilityTime(row.ProviderResetAt), row.RetrySource, rfc3339(now), rfc3339(now))
 	return err
 }
 
+const availabilityColumns = "worker_id,executor,reason,message,retry_at,provider_reset_at,retry_source,observed_at,updated_at,recheck_held_until"
+
+func availabilityTime(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return rfc3339(*t)
+}
+
+func (s *Store) RequestExecutorQuotaTrial(binding state.ExecutorBinding, now time.Time) (bool, error) {
+	result, err := s.db.Exec(`UPDATE executor_unavailability SET
+		retry_source=CASE WHEN retry_at IS NULL OR julianday(retry_at)>julianday(?) THEN ? ELSE retry_source END,
+		retry_at=CASE WHEN retry_at IS NULL OR julianday(retry_at)>julianday(?) THEN ? ELSE retry_at END
+		WHERE worker_id=? AND executor=? AND reason=?`,
+		rfc3339(now), state.RetrySourceOperator, rfc3339(now), rfc3339(now),
+		binding.WorkerID, binding.Executor, contract.AvailabilityQuotaExhausted)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n != 0, err
+}
+
 func (s *Store) GetExecutorUnavailability(binding state.ExecutorBinding) (*state.ExecutorUnavailability, error) {
-	row := s.db.QueryRow(`SELECT worker_id,executor,reason,message,retry_at,updated_at,recheck_held_until FROM executor_unavailability WHERE worker_id=? AND executor=?`,
+	row := s.db.QueryRow(`SELECT `+availabilityColumns+` FROM executor_unavailability WHERE worker_id=? AND executor=?`,
 		binding.WorkerID, binding.Executor)
 	return scanUnavailability(row)
 }
@@ -109,8 +130,13 @@ func completeExecutorAvailability(tx *sql.Tx, workerID string, req workers.Execu
 	}
 	binding := state.ExecutorBinding{WorkerID: workerID, Executor: req.Executor}
 	if report := completion.Availability; report != nil {
-		normalized := workers.AvailabilityWithCooldown(*report, now)
-		return markExecutorUnavailable(tx, binding, normalized, now)
+		if req.AvailabilityTrial != nil {
+			current, err := availabilityTrial(tx, workerID, req.Executor)
+			if err != nil || current == nil || !current.Equal(*req.AvailabilityTrial) {
+				return err
+			}
+		}
+		return markExecutorUnavailable(tx, binding, *report, now)
 	}
 	if req.AvailabilityTrial == nil || req.Action != "" {
 		return nil
@@ -121,14 +147,14 @@ func completeExecutorAvailability(tx *sql.Tx, workerID string, req workers.Execu
 			workerID, req.Executor, version)
 		return err
 	}
-	_, err := tx.Exec(`UPDATE executor_unavailability SET retry_at=?,updated_at=?,recheck_held_until=NULL
+	_, err := tx.Exec(`UPDATE executor_unavailability SET retry_at=?,retry_source=?,observed_at=COALESCE(observed_at,updated_at),updated_at=?,recheck_held_until=NULL
 		WHERE worker_id=? AND executor=? AND updated_at=?`,
-		rfc3339(now.Add(workers.FailedRecheckBackoff)), rfc3339(now), workerID, req.Executor, version)
+		rfc3339(now.Add(workers.FailedRecheckBackoff)), state.RetrySourceCooldown, rfc3339(now), workerID, req.Executor, version)
 	return err
 }
 
 func (s *Store) ListExecutorUnavailability() ([]state.ExecutorUnavailability, error) {
-	rows, err := s.db.Query(`SELECT worker_id,executor,reason,message,retry_at,updated_at,recheck_held_until FROM executor_unavailability ORDER BY worker_id,executor`)
+	rows, err := s.db.Query(`SELECT ` + availabilityColumns + ` FROM executor_unavailability ORDER BY worker_id,executor`)
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +183,7 @@ func (s *Store) TryBeginExecutorRecheck(binding state.ExecutorBinding, now time.
 		return false, nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	row := tx.QueryRow(`SELECT worker_id,executor,reason,message,retry_at,updated_at,recheck_held_until FROM executor_unavailability WHERE worker_id=? AND executor=?`,
+	row := tx.QueryRow(`SELECT `+availabilityColumns+` FROM executor_unavailability WHERE worker_id=? AND executor=?`,
 		binding.WorkerID, binding.Executor)
 	u, err := scanUnavailability(row)
 	if err != nil {
@@ -209,18 +235,33 @@ type availabilityScanner interface {
 
 func scanUnavailability(row availabilityScanner) (*state.ExecutorUnavailability, error) {
 	var u state.ExecutorUnavailability
-	var retryAt, held sql.NullString
+	var retryAt, providerResetAt, observedAt, held sql.NullString
 	var updated string
-	err := row.Scan(&u.WorkerID, &u.Executor, &u.Reason, &u.Message, &retryAt, &updated, &held)
+	err := row.Scan(&u.WorkerID, &u.Executor, &u.Reason, &u.Message, &retryAt, &providerResetAt, &u.RetrySource, &observedAt, &updated, &held)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	u.Scope = state.ExecutorAvailabilityScope
+	if providerResetAt.Valid {
+		t, err := time.Parse(time.RFC3339Nano, providerResetAt.String)
+		if err != nil {
+			return nil, err
+		}
+		u.ProviderResetAt = &t
+	}
 	u.UpdatedAt, err = time.Parse(time.RFC3339Nano, updated)
 	if err != nil {
 		return nil, err
+	}
+	u.ObservedAt = u.UpdatedAt
+	if observedAt.Valid {
+		u.ObservedAt, err = time.Parse(time.RFC3339Nano, observedAt.String)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if retryAt.Valid && retryAt.String != "" {
 		t, err := time.Parse(time.RFC3339Nano, retryAt.String)

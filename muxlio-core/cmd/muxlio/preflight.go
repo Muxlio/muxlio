@@ -207,6 +207,32 @@ func printPreflight(result api.PreflightResponse, workspaceID string) {
 	if result.InputError != "" {
 		fmt.Printf("  Input schema: %s\n", preflightTerminalText(result.InputError))
 	}
+	printed := make(map[[2]string]bool)
+	for _, executor := range result.Executors {
+		for _, evidence := range executor.WorkerEvidence {
+			block := evidence.Availability
+			if block == nil {
+				continue
+			}
+			key := [2]string{evidence.WorkerID, evidence.Capability.Name}
+			if printed[key] {
+				continue
+			}
+			printed[key] = true
+			status := "eligible for a recovery trial"
+			if evidence.AvailabilityBlocked {
+				status = "blocked"
+			}
+			detail := fmt.Sprintf("%s on %s is %s (%s, %s, observed %s)", key[1], key[0], status, block.Reason, block.Scope, block.ObservedAt.UTC().Format(time.RFC3339))
+			if block.RetryAt != nil {
+				detail += fmt.Sprintf("; retry at %s (%s)", block.RetryAt.UTC().Format(time.RFC3339), block.RetrySource)
+			}
+			if block.ProviderResetAt != nil {
+				detail += fmt.Sprintf("; provider reset %s", block.ProviderResetAt.UTC().Format(time.RFC3339))
+			}
+			fmt.Printf("  %s\n", preflightTerminalText(detail))
+		}
+	}
 	for _, executor := range result.Executors {
 		if executor.Satisfiable {
 			continue

@@ -28,15 +28,8 @@ func (s *Memory) MarkExecutorUnavailable(binding ExecutorBinding, report contrac
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureAvailability()
-	row := &ExecutorUnavailability{
-		WorkerID:  binding.WorkerID,
-		Executor:  binding.Executor,
-		Reason:    report.Reason,
-		Message:   report.Message,
-		RetryAt:   report.RetryAt,
-		UpdatedAt: now,
-	}
-	s.unavailable[availabilityKey(binding)] = row
+	row := AvailabilityFromReport(binding, report, now)
+	s.unavailable[availabilityKey(binding)] = &row
 	return nil
 }
 
@@ -70,6 +63,20 @@ func (s *Memory) ClearExecutorUnavailable(binding ExecutorBinding) error {
 	s.ensureAvailability()
 	delete(s.unavailable, availabilityKey(binding))
 	return nil
+}
+
+func (s *Memory) RequestExecutorQuotaTrial(binding ExecutorBinding, now time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row := s.unavailable[availabilityKey(binding)]
+	if row == nil || row.Reason != contract.AvailabilityQuotaExhausted {
+		return false, nil
+	}
+	if row.RetryAt == nil || now.Before(*row.RetryAt) {
+		row.RetryAt = &now
+		row.RetrySource = RetrySourceOperator
+	}
+	return true, nil
 }
 
 func (s *Memory) TryBeginExecutorRecheck(binding ExecutorBinding, now time.Time, hold time.Duration) (bool, *ExecutorUnavailability, error) {
@@ -112,9 +119,7 @@ func (s *Memory) FinishExecutorRecheck(binding ExecutorBinding, clear bool, repo
 		if err := report.Validate(); err != nil {
 			return err
 		}
-		row.Reason = report.Reason
-		row.Message = report.Message
-		row.RetryAt = report.RetryAt
+		*row = AvailabilityFromReport(binding, *report, now)
 	}
 	return nil
 }

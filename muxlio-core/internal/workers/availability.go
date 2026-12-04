@@ -12,7 +12,7 @@ const (
 	availabilityRecheckHold = 30 * time.Second
 	// DefaultQuotaRetryAfter applies when a quota report omits RetryAt, so
 	// scheduled recovery probes can run instead of permanently locking the binding.
-	DefaultQuotaRetryAfter = time.Hour
+	DefaultQuotaRetryAfter = state.DefaultQuotaRetryAfter
 	// FailedRecheckBackoff pushes RetryAt forward after an inconclusive recovery attempt
 	// so claim does not immediately re-admit the same exhausted binding.
 	FailedRecheckBackoff = 15 * time.Minute
@@ -34,16 +34,7 @@ func RecordAvailability(store AvailabilityStore, workerID, executor string, repo
 	if workerID == "" {
 		workerID = "local"
 	}
-	return store.MarkExecutorUnavailable(state.ExecutorBinding{WorkerID: workerID, Executor: executor}, AvailabilityWithCooldown(*report, now), now)
-}
-
-// AvailabilityWithCooldown supplies a retry time for quota reports without a provider reset.
-func AvailabilityWithCooldown(report contract.Availability, now time.Time) contract.Availability {
-	if report.Reason == contract.AvailabilityQuotaExhausted && report.RetryAt == nil {
-		retry := now.Add(DefaultQuotaRetryAfter)
-		report.RetryAt = &retry
-	}
-	return report
+	return store.MarkExecutorUnavailable(state.ExecutorBinding{WorkerID: workerID, Executor: executor}, *report, now)
 }
 
 // ExecutorBlocked reports whether the binding is currently excluded from

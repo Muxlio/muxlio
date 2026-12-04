@@ -258,3 +258,37 @@ func TestAnyAgentPreflightAndSelectionAgree(t *testing.T) {
 		t.Fatal("preflight accepted draining worker")
 	}
 }
+
+func TestAnyAgentPreflightShowsRuntimeAvailability(t *testing.T) {
+	s := newSQLiteStoreForPreflight(t)
+	registerWorker(t, s, "worker", []state.WorkerCapability{readyCapability("agent/a", "1"), readyCapability("agent/b", "1")}, nil)
+	now := time.Now()
+	reset := now.Add(72 * time.Hour)
+	binding := state.ExecutorBinding{WorkerID: "worker", Executor: "agent/a"}
+	if err := s.(state.AvailabilityStore).MarkExecutorUnavailable(binding, contract.Availability{Reason: contract.AvailabilityQuotaExhausted, RetryAt: &reset}, now); err != nil {
+		t.Fatal(err)
+	}
+	p := minimalPlan("agent/any")
+	resp := PreflightRun(&p, nil, s)
+	if !resp.Feasible {
+		t.Fatalf("healthy alternative should remain eligible: %+v", resp)
+	}
+	found := false
+	for _, evidence := range resp.Executors[0].WorkerEvidence {
+		if evidence.Capability.Name == "agent/a" {
+			found = true
+			block := evidence.Availability
+			if !evidence.AvailabilityBlocked || block == nil || block.RetrySource != state.RetrySourceCooldown ||
+				block.ProviderResetAt == nil || !block.ProviderResetAt.Equal(reset) {
+				t.Fatalf("missing runtime availability evidence: %+v", evidence)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("blocked candidate missing from preflight")
+	}
+	p.Subgraphs["root"].Nodes[0].Params = json.RawMessage(`{"executionPolicy":{"required":true,"allowedCapabilities":["agent/a"]}}`)
+	if resp := PreflightRun(&p, nil, s); resp.Feasible {
+		t.Fatalf("blocked candidate should be ineligible: %+v", resp)
+	}
+}

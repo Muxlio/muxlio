@@ -222,6 +222,9 @@ var schemaStmts = []string{
 		reason TEXT NOT NULL,
 		message TEXT NOT NULL DEFAULT '',
 		retry_at TEXT,
+		provider_reset_at TEXT,
+		retry_source TEXT NOT NULL DEFAULT '',
+		observed_at TEXT,
 		updated_at TEXT NOT NULL,
 		recheck_held_until TEXT,
 		PRIMARY KEY(worker_id, executor)
@@ -403,6 +406,9 @@ func Open(path string) (*Store, error) {
 	}
 	// Older databases predate the assignment identity columns.
 	for _, stmt := range []string{
+		`ALTER TABLE executor_unavailability ADD COLUMN provider_reset_at TEXT`,
+		`ALTER TABLE executor_unavailability ADD COLUMN retry_source TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE executor_unavailability ADD COLUMN observed_at TEXT`,
 		`ALTER TABLE workflow_versions ADD COLUMN retired INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE runs ADD COLUMN workspace_id TEXT`,
 		`ALTER TABLE runs ADD COLUMN origin_label TEXT NOT NULL DEFAULT ''`,
@@ -478,6 +484,14 @@ func Open(path string) (*Store, error) {
 			db.Close()
 			return nil, err
 		}
+	}
+	if _, err := db.Exec(`UPDATE executor_unavailability
+		SET retry_at=strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+1 hour'), retry_source=?
+		WHERE reason=? AND retry_source='' AND (retry_at IS NULL OR
+			julianday(retry_at)>julianday(updated_at, '+1 hour'))`,
+		state.RetrySourceCooldown, contract.AvailabilityQuotaExhausted); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("muxlio: migrating executor quota cooldowns: %w", err)
 	}
 	if err := normalizeLeaseTimestamps(db); err != nil {
 		db.Close()

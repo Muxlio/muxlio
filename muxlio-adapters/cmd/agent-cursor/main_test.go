@@ -300,3 +300,27 @@ func fixtureTokens(t *testing.T, a *contract.Accounting) *fixtureTokenValues {
 	}
 	return nil
 }
+
+func TestCursorAvailabilityUsesRunnerErrors(t *testing.T) {
+	got := runCursorFixture(t, `cat <<'EVENTS'
+{"type":"text","data":{"content":"authentication failed"}}
+{"type":"error","message":"transport disconnected"}
+EVENTS
+exit 1
+`)
+	if got.Availability != nil || !strings.Contains(got.Error, "transport disconnected") {
+		t.Fatalf("expected transport error without an availability block, got %+v", got)
+	}
+}
+
+func TestCursorAvailabilityUsesExplicitTerminalError(t *testing.T) {
+	got := runCursorFixture(t, `cat <<'EVENTS'
+{"type":"result","is_error":true,"error":"authentication failed"}
+EVENTS
+exit 1
+`)
+	if got.Availability == nil || got.Availability.Reason != contract.AvailabilityAuthenticationFailed ||
+		!strings.Contains(got.Error, "authentication failed") {
+		t.Fatalf("expected explicit authentication failure, got %+v", got)
+	}
+}

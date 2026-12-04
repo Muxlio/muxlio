@@ -42,9 +42,10 @@ func TestNativeDefaultsAndModelProvenance(t *testing.T) {
 		{"", "", ""}, {"explicit-model", "", ""},
 		{"", "unknown option --headless", "compatible"},
 		{"explicit-model", "authentication failed", "login"},
-		{"", "stdout:unknown option --headless", "compatible"},
-		{"explicit-model", "stdout:authentication failed", "login"},
-		{"", "stdout:permission denied", "operator authorization"},
+		{"", "permission denied", "operator authorization"},
+		{"", "stdout:unknown option --headless", ""},
+		{"explicit-model", "stdout:authentication failed", ""},
+		{"", "stdout:permission denied", ""},
 	} {
 		model := tc.model
 		t.Run("model="+model+tc.diagnostic, func(t *testing.T) {
@@ -78,8 +79,12 @@ func TestNativeDefaultsAndModelProvenance(t *testing.T) {
 			if err := json.Unmarshal(raw, &response); err != nil {
 				t.Fatalf("%v: %s", err, raw)
 			}
-			if tc.hint == "" && response.Error != "" {
-				t.Fatal(response.Error)
+			if (tc.diagnostic != "") != (response.Error != "") {
+				t.Fatalf("unexpected attempt error: %q", response.Error)
+			}
+			if strings.HasPrefix(tc.diagnostic, "stdout:") &&
+				(response.Availability != nil || strings.Contains(response.Error, "verify login") || strings.Contains(response.Error, "CLI rejected an invocation flag")) {
+				t.Fatalf("unexpected remediation from stdout: %+v", response)
 			}
 			if tc.hint != "" && !strings.Contains(response.Error, tc.hint) {
 				t.Fatalf("missing guidance: %s", raw)
@@ -149,5 +154,57 @@ func TestNativeReadinessAcceptsUnpinnedVersionAndChecksLogin(t *testing.T) {
 	}
 	if !versionPassed || !loginFailed {
 		t.Fatalf("%+v", checks)
+	}
+}
+
+func TestCodexAvailabilityUsesRunnerErrors(t *testing.T) {
+	binary := buildAgentCodex(t)
+	for _, tc := range []struct {
+		name, event, reason string
+	}{
+		{"quota with misleading tool output", `{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Try again at 7:09 PM."}}`, contract.AvailabilityQuotaExhausted},
+		{"authentication", `{"type":"error","message":"authentication failed"}`, contract.AvailabilityAuthenticationFailed},
+		{"temporary throttle", `{"type":"error","message":"429 Too Many Requests"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 0.173.0; exit 0; fi\n" +
+				"cat <<'EVENTS'\n" +
+				`{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"authentication failed"}}` + "\n" +
+				tc.event + "\nEVENTS\nexit 1\n"
+			if err := os.WriteFile(filepath.Join(dir, "codex"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			input, err := json.Marshal(adapter.Request{Authorization: fixtureAuthorization(), Executor: "agent/codex", Workspace: dir, WorkDir: dir, Task: "noop"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(binary)
+			cmd.Env = append(os.Environ(), "PATH="+dir+":/bin:/usr/bin")
+			cmd.Stdin = strings.NewReader(string(input))
+			raw, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("%v: %s", err, raw)
+			}
+			var response adapter.Response
+			if err := json.Unmarshal(raw, &response); err != nil {
+				t.Fatal(err)
+			}
+			if response.Error == "" {
+				t.Fatal("expected a failed attempt")
+			}
+			if tc.reason != contract.AvailabilityAuthenticationFailed && strings.Contains(response.Error, "verify login") {
+				t.Fatalf("misleading login guidance: %s", response.Error)
+			}
+			if tc.reason == "" {
+				if response.Availability != nil {
+					t.Fatalf("unexpected block: %+v", response.Availability)
+				}
+				return
+			}
+			if response.Availability == nil || response.Availability.Reason != tc.reason || response.Availability.RetryAt != nil {
+				t.Fatalf("expected %s without a reset timestamp, got %+v", tc.reason, response.Availability)
+			}
+		})
 	}
 }

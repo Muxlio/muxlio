@@ -124,6 +124,17 @@ func (g AccessGrant) authorize(r *http.Request) bool {
 			return g.permits("automations:read") || g.permits("automations:admin")
 		}
 		return g.permits("automations:admin")
+	case "executors":
+		if g.RunID != "" || g.WorkerID != "" {
+			return false
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/executors/availability":
+			return g.permits("read") || g.permits("workers:admin")
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/executors/availability/recheck":
+			return g.permits("workers:admin")
+		}
+		return false
 	case "workers":
 		if r.Method == http.MethodPost && r.URL.Path == "/v1/workers/enroll" {
 			return g.WorkerID == "" && g.RunID == "" && g.permits("workers:admin")
