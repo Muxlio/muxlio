@@ -39,8 +39,14 @@ test('fixture-backed calibration metrics stay reproducible offline', () => {
     assert.ok(brier >= 0 && brier <= 1);
   }
 
-  const inputTokens = 434;
-  const outputTokens = 0;
+  const rawResponse = JSON.parse(
+    readFileSync(
+      join(here, '../../muxlio-adapters/cmd/decision-systemone/testdata/ollama-tev1-mixed.response.json'),
+      'utf8',
+    ),
+  );
+  const inputTokens = rawResponse.usage?.input_tokens;
+  const outputTokens = rawResponse.usage?.output_tokens;
   assert.equal(inputTokens, 434);
   assert.equal(outputTokens, 0);
 });

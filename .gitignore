@@ -28,7 +28,12 @@ recipes/**/*.json
 !recipes/**/input.example.json
 
 # ---- Adapter binaries (built outputs) ----
-adapters
+muxlio-adapters/agent-claude
+muxlio-adapters/agent-codex
+muxlio-adapters/agent-cursor
+muxlio-adapters/agent-gemini-cli
+muxlio-adapters/command
+muxlio-adapters/decision-systemone
 
 # ---- Editor / OS ----
 .DS_Store

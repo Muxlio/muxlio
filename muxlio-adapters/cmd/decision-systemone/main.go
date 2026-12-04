@@ -243,15 +243,24 @@ func postDecision(ctx context.Context, client *http.Client, cfg configuration, i
 	answersEncoded, err := json.Marshal(output.Answers)
 	var answersValue any
 	if err != nil || contract.DecodeJSON(answersEncoded, &answersValue) != nil {
-		return failureWithAccounting(invocation, cfg.provider.Protocol, "invalid decision output")
+		return contract.Result{
+			Error:      "invalid decision output",
+			Accounting: buildDecisionAccounting(invocation, "", "", usage, cfg.provider.Protocol),
+		}
 	}
 	if containsCredential(answersValue, token, secrets) {
-		return failureWithAccounting(invocation, cfg.provider.Protocol, "decision output contains a protected value")
+		return contract.Result{
+			Error:      "decision output contains a protected value",
+			Accounting: buildDecisionAccounting(invocation, "", "", usage, cfg.provider.Protocol),
+		}
 	}
 	encoded, err := json.Marshal(output)
 	var value any
 	if err != nil || contract.DecodeJSON(encoded, &value) != nil {
-		return failureWithAccounting(invocation, cfg.provider.Protocol, "invalid decision output")
+		return contract.Result{
+			Error:      "invalid decision output",
+			Accounting: buildDecisionAccounting(invocation, "", "", usage, cfg.provider.Protocol),
+		}
 	}
 	result.Outputs[decision.OutputPort] = value
 

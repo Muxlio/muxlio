@@ -12,8 +12,6 @@ const { plan } = defineWorkflow({
     type: 'object',
     properties: {
       text: { type: 'string', minLength: 1 },
-      provider: { type: 'string', default: 'ollama' },
-      model: { type: 'string' },
     },
     required: ['text'],
   },

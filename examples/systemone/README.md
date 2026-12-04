@@ -129,6 +129,15 @@ Offline (default):
 ./examples/systemone/benchmark.sh
 ```
 
+The test files (`evaluation.test.mjs`, `examples.test.mjs`) import `.workflow.ts`
+files directly and require `--import tsx` to run. `tsx` is a workspace-root
+devDependency. The benchmark script passes this flag automatically; to run the
+tests directly use:
+
+```sh
+node --import tsx --test examples/systemone/evaluation.test.mjs examples/systemone/examples.test.mjs
+```
+
 Set `MUXLIO_DECISION_BENCHMARK_LIVE=1` to add a live curl smoke timing line
 (incurs local inference; hosted runs bill the operator account). The harness
 does not claim linear batching gains from duplicate requests.
