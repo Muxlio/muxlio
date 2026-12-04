@@ -94,6 +94,58 @@ func TestCLIRunAcceptsServerAfterPositionals(t *testing.T) {
 	}
 }
 
+func TestResolveServerRejectsPlainHTTPDirectURL(t *testing.T) {
+	root := t.TempDir()
+	cfg := `{"token":"root","servers":{"named":{"url":"http://203.0.113.5:7600","token":"scoped"}}}`
+	if err := os.WriteFile(filepath.Join(root, "config.json"), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := resolveServer("named", root); err == nil {
+		t.Fatal("named profile should reject plaintext remote coordinator")
+	}
+	if _, _, err := resolveServer("http://203.0.113.5:7600", root); err == nil {
+		t.Fatal("direct URL should reject plaintext remote coordinator")
+	}
+	if _, _, err := resolveClientServer("http://203.0.113.5:7600", root, "", ""); err == nil {
+		t.Fatal("resolveClientServer should reject plaintext remote coordinator")
+	}
+	url, _, err := canonicalDirectCoordinatorURL("http://127.0.0.1:7600#fragment")
+	if err != nil || url != "http://127.0.0.1:7600" {
+		t.Fatalf("loopback fragment URL = %q (%v)", url, err)
+	}
+}
+
+func TestCLIRunRemoteSubmitDoesNotFollowRedirect(t *testing.T) {
+	if os.Getenv("MUXLIO_TEST_CLI") == "1" {
+		return
+	}
+	gotFollowup := false
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/runs" {
+			http.Redirect(w, r, "/v1/runs/evil", http.StatusTemporaryRedirect)
+			return
+		}
+		gotFollowup = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s.Close()
+
+	dir := t.TempDir()
+	plan := filepath.Join(dir, "plan.json")
+	if err := os.WriteFile(plan, []byte(`{"irVersion":"1.0","name":"remote","root":"root","subgraphs":{"root":{"nodes":[]}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCLIProcess$", "--", "run", plan, "--server", s.URL, "--json")
+	cmd.Env = append(os.Environ(), "MUXLIO_TEST_CLI=1", "MUXLIO_HOME="+dir)
+	out, _ := cmd.CombinedOutput()
+	if gotFollowup {
+		t.Fatalf("followed coordinator redirect: %s", out)
+	}
+	if !strings.Contains(string(out), "HTTP 307") {
+		t.Fatalf("expected redirect status in output: %s", out)
+	}
+}
+
 func TestCLISignalAcceptsGlobalTokenBeforeCommand(t *testing.T) {
 	if os.Getenv("MUXLIO_TEST_CLI") == "1" {
 		return

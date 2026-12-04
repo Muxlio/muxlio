@@ -1024,7 +1024,10 @@ func cmdRunRemote(ctx context.Context, planPath, inputPath, dataDir, workspaceID
 	}
 	submitReq.Header.Set("Content-Type", "application/json")
 	setAuthHeader(submitReq, token)
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	resp, err := client.Do(submitReq)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: submitting run to %s: %v\n", serverURL, err)

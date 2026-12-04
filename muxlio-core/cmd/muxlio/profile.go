@@ -13,6 +13,28 @@ import (
 	"github.com/muxlio/muxlio-core/internal/coordinatorconfig"
 )
 
+// canonicalDirectCoordinatorURL applies the same transport rules as named server
+// profiles for a literal coordinator URL. URL fragments are stripped because
+// they are not sent on the wire.
+func canonicalDirectCoordinatorURL(serverArg string) (string, *url.URL, error) {
+	u, err := url.Parse(serverArg)
+	if err != nil || u.Host == "" {
+		return "", nil, fmt.Errorf("invalid server URL %q", serverArg)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", nil, fmt.Errorf("invalid server URL %q", serverArg)
+	}
+	if u.User != nil || u.RawQuery != "" {
+		return "", nil, fmt.Errorf("invalid coordinator URL; use an HTTP(S) URL without credentials, query, or fragment")
+	}
+	if u.Scheme == "http" && !coordinatorconfig.AllowsPlainHTTP(u.Hostname()) {
+		return "", nil, fmt.Errorf("remote coordinator %s requires HTTPS", u.Host)
+	}
+	u.Fragment = ""
+	canonical := strings.TrimRight(u.String(), "/")
+	return canonical, u, nil
+}
+
 type serverProfile struct {
 	URL           string `json:"url"`
 	Token         string `json:"token,omitempty"`
@@ -68,15 +90,15 @@ func resolveServer(serverArg, dataDir string) (serverURL string, token string, e
 
 	// 1. Direct URL provided
 	if strings.HasPrefix(serverArg, "http://") || strings.HasPrefix(serverArg, "https://") {
-		u, err := url.Parse(serverArg)
-		if err != nil || u.Host == "" {
-			return "", "", fmt.Errorf("invalid server URL %q", serverArg)
+		serverURL, u, err := canonicalDirectCoordinatorURL(serverArg)
+		if err != nil {
+			return "", "", err
 		}
 		token := os.Getenv("MUXLIO_TOKEN")
 		if token == "" && isLocalCoordinatorURL(u, dataDir) {
 			token = readConfiguredAuthToken(authConfigPath(dataDir))
 		}
-		return strings.TrimRight(serverArg, "/"), token, nil
+		return serverURL, token, nil
 	}
 
 	// 2. Look up in config.json
