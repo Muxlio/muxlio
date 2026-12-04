@@ -10,22 +10,46 @@ import (
 )
 
 func TestBundledAdapterBasenamesRoundTrip(t *testing.T) {
-	for _, base := range bundledAdapterBasenames() {
-		got := adapterNameToCapability(base)
+	for _, cap := range bundledAdapterCapabilities() {
+		base := strings.ReplaceAll(cap, "/", "-")
 		found := false
-		for _, cap := range bundledAdapterCapabilities() {
-			if cap == got {
+		for _, installed := range bundledAdapterBasenames() {
+			if installed == base {
 				found = true
 				break
 			}
 		}
 		if !found {
-			t.Fatalf("adapter basename %q maps to %q, not in bundledAdapterCapabilities()", base, got)
+			t.Fatalf("capability %q missing installed basename %q", cap, base)
+		}
+		if cap == "decision-systemone" {
+			continue // hyphenated executor names use the manifest executor field at discovery time.
+		}
+		if adapterNameToCapability(base) != cap {
+			t.Fatalf("adapter basename %q maps to %q, want %q", base, adapterNameToCapability(base), cap)
 		}
 	}
 	if len(bundledAdapterBasenames()) != len(bundledAdapterCapabilities()) {
 		t.Fatalf("adapter basenames count %d != capabilities count %d",
 			len(bundledAdapterBasenames()), len(bundledAdapterCapabilities()))
+	}
+}
+
+func TestOptInExecutorCapabilitiesIncludeDecisionSystemOne(t *testing.T) {
+	found := false
+	for _, cap := range optInExecutorCapabilities {
+		if cap == "decision-systemone" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("optInExecutorCapabilities missing decision-systemone: %v", optInExecutorCapabilities)
+	}
+	for _, cap := range BundledExecutorCapabilities {
+		if cap == "decision-systemone" {
+			t.Fatal("decision-systemone must not be enabled by muxlio init")
+		}
 	}
 }
 
@@ -59,6 +83,12 @@ func TestDiscoverCapabilitiesMatchesBundledSet(t *testing.T) {
 	for _, base := range bundledAdapterBasenames() {
 		if err := os.WriteFile(dir+"/"+base, []byte("#!/bin/sh\n"), 0o755); err != nil {
 			t.Fatal(err)
+		}
+		if base == "decision-systemone" {
+			manifest := `{"manifestVersion":"1","contractVersion":"1","executor":"decision-systemone"}`
+			if err := os.WriteFile(dir+"/"+base+".json", []byte(manifest), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	caps, err := discoverCapabilities(dir)

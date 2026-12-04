@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/muxlio/muxlio-adapters/contract"
 	"github.com/muxlio/muxlio-core/internal/api"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -47,9 +48,25 @@ func discoverCapabilities(dir string) ([]workers.RemoteCapability, error) {
 		if info.Mode()&0o111 == 0 {
 			continue
 		}
-		caps = append(caps, workers.RemoteCapability{Name: adapterNameToCapability(e.Name())})
+		caps = append(caps, workers.RemoteCapability{Name: capabilityNameForAdapter(dir, e.Name())})
 	}
 	return caps, nil
+}
+
+// capabilityNameForAdapter resolves the worker capability from an installed
+// binary. When a manifest is present, its executor field is authoritative so
+// hyphenated names such as decision-systemone are not split into namespaces.
+func capabilityNameForAdapter(adaptersDir, binaryName string) string {
+	defaultName := adapterNameToCapability(binaryName)
+	raw, err := os.ReadFile(filepath.Join(adaptersDir, binaryName+".json"))
+	if err != nil {
+		return defaultName
+	}
+	manifest, err := contract.ParseManifest(raw)
+	if err != nil || strings.TrimSpace(manifest.Executor) == "" {
+		return defaultName
+	}
+	return manifest.Executor
 }
 
 func loadBootstrapToken(flagVal, fileFlagVal string) string {

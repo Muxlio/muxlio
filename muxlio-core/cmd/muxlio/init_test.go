@@ -282,8 +282,10 @@ func TestInitDefaultsAllowBundledExecutorsAndPreserveUserPolicies(t *testing.T) 
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if _, configured := cfg.Executors["agent/pi"]; configured || slices.Contains(cfg.Capabilities, "agent/pi") {
-		t.Fatal("init enabled an opt-in executor")
+	for _, cap := range optInExecutorCapabilities {
+		if _, configured := cfg.Executors[cap]; configured || slices.Contains(cfg.Capabilities, cap) {
+			t.Fatalf("init enabled opt-in executor %q", cap)
+		}
 	}
 	for _, capability := range BundledExecutorCapabilities {
 		c := cfg.Executors[capability]

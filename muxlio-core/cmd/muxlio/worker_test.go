@@ -22,6 +22,7 @@ func TestAdapterNameToCapability(t *testing.T) {
 		{"command", "command"},
 		{"agent-kiro", "agent/kiro"},
 		{"agent-pi", "agent/pi"},
+		{"decision-systemone", "decision/systemone"},
 		{"standalone", "standalone"}, // no dash → unchanged
 	}
 	for _, c := range cases {
@@ -66,6 +67,25 @@ func TestDiscoverCapabilities(t *testing.T) {
 	want := []string{"fixture/agent", "fixture/tool", "standalone"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("discoverCapabilities = %v, want %v", got, want)
+	}
+}
+
+func TestDiscoverCapabilitiesUsesManifestExecutorName(t *testing.T) {
+	dir := t.TempDir()
+	script := "#!/bin/sh\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "decision-systemone"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{"manifestVersion":"1","contractVersion":"1","executor":"decision-systemone"}`
+	if err := os.WriteFile(filepath.Join(dir, "decision-systemone.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	caps, err := discoverCapabilities(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(caps) != 1 || caps[0].Name != "decision-systemone" {
+		t.Fatalf("discoverCapabilities = %+v, want decision-systemone", caps)
 	}
 }
 

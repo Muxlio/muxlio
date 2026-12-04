@@ -88,6 +88,16 @@ exit 1
 		if _, exists := executor.Executors["agent/pi"]; exists {
 			t.Fatal("Pi should require explicit executor configuration")
 		}
+		decision, err := executor.Descriptor("decision-systemone")
+		if err != nil || decision.Executor != "decision-systemone" || !decision.RequiresHostExecution {
+			t.Fatalf("release did not install decision-systemone descriptor: %+v, %v", decision, err)
+		}
+		if allowed, err := executor.CanExecute("decision-systemone"); err != nil || allowed {
+			t.Fatalf("release enabled decision-systemone: allowed=%v error=%v", allowed, err)
+		}
+		if _, exists := executor.Executors["decision-systemone"]; exists {
+			t.Fatal("decision-systemone should require explicit executor configuration")
+		}
 		for _, path := range []string{custom} {
 			content, err := os.ReadFile(path)
 			if err != nil || string(content) != "preserve existing content\n" {
@@ -112,8 +122,10 @@ exit 1
 		if len(migrated.Capabilities) != 2 || migrated.Capabilities[0] != "agent/antigravity" || migrated.Capabilities[1] != "custom/tool" || migrated.Token != "preserve-existing-token" || !migrated.Custom["keep"] {
 			t.Fatalf("upgrade lost configuration: %+v", migrated)
 		}
-		if _, exists := migrated.Executors["agent/pi"]; exists {
-			t.Fatal("upgrade added a Pi executor policy")
+		for _, cap := range optInExecutorCapabilities {
+			if _, exists := migrated.Executors[cap]; exists {
+				t.Fatalf("upgrade added opt-in executor policy %q", cap)
+			}
 		}
 		if permission, ok := migrated.Executors["agent/antigravity"]; !ok || permission.Allow {
 			t.Fatal("upgrade lost executor deny permission")

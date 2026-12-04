@@ -19,7 +19,7 @@ service reference.
 ### Native CLI adapters (recommended when a provider CLI is installed)
 
 Shipped executors: `agent/antigravity`, `agent/claude`, `agent/codex`,
-`agent/cursor`, `agent/kiro`, and opt-in `agent/pi`.
+`agent/cursor`, `agent/kiro`, opt-in `agent/pi`, and opt-in `decision-systemone`.
 
 Each adapter runs that vendor's installed CLI in the attempt workspace. Setup is
 the same as using the CLI directly: install it, sign in, and include the
@@ -77,6 +77,33 @@ return { note: result.note };
 ```
 
 From `muxlio-core`, run `MUXLIO_PI_REAL=1 go test -v ./tests/integration -run '^TestPiRealConformance$' -count=1` to probe the operator's runner through the Muxlio worker. Add `MUXLIO_PI_REAL_GENERATE=1` to verify a live response and declared file.
+
+### System One decision executor (`decision-systemone`)
+
+Shipped opt-in executor for a **single** text-only System One decision POST per
+attempt. The operator configures provider, endpoint, model, and credentials on
+the worker (`executors.decision-systemone.env`, `secretEnv`, and ambient
+variables). Muxlio does not install models, fetch API keys, or call cloud
+services unless the worker is explicitly allowed and configured.
+
+Enable with `executors.decision-systemone.allow: true`, restricted
+`authorization` (network `allowed`, isolation `native`, `allowedModels` listing
+every model the workflow may request), and the `DECISION_*` environment
+variables documented in `muxlio-adapters/decision/README.md`. `muxlio init` does
+**not** add this capability to `capabilities` or create an executor policy.
+
+`any`, `agent/any`, and other agent selectors never pick `decision-systemone`.
+Pin the executor on decision nodes. Provider in task `params` must match
+`DECISION_PROVIDER`; mismatch is rejected before any outbound request.
+
+| Surface | `decision-systemone` |
+| --- | --- |
+| Protocol | One-shot System One JSON over HTTP(S) |
+| Setup | Opt-in `allow: true`; operator endpoint and model configuration |
+| `usage` | Supported when the provider returns usage |
+| `session`, `cancel`, `remoteTask`, `artifacts` | Unsupported |
+| Probe | Validates operator configuration and credential availability; does not run inference or install models |
+| Accounting | Canonical tokens when reported; otherwise unavailable |
 
 ### Generic local agents — Agent Client Protocol (ACP)
 

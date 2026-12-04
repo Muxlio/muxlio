@@ -115,6 +115,45 @@ func writeSelectionProbe(t *testing.T, dir, marker string) {
 	}
 }
 
+func TestLocalAnyAgentSelectionIgnoresDecisionExecutor(t *testing.T) {
+	dir := t.TempDir()
+	for _, spec := range []struct {
+		name, filename, manifest string
+		ready                    bool
+	}{
+		{"agent/a", "agent-a", "agent/a", true},
+		{"decision-systemone", "decision-systemone", "decision-systemone", true},
+	} {
+		script := "#!/bin/sh\nprintf '%s' '{\"ready\":true,\"checks\":[{\"name\":\"authentication\",\"passed\":true}]}'\n"
+		if !spec.ready {
+			script = "#!/bin/sh\nprintf '%s' '{\"ready\":false}'\n"
+		}
+		if err := os.WriteFile(filepath.Join(dir, spec.filename), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		manifest := `{"manifestVersion":"1","contractVersion":"1","probeVersion":"1","executor":"` + spec.manifest + `"}`
+		if err := os.WriteFile(filepath.Join(dir, spec.filename+".json"), []byte(manifest), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := NewScriptExecutor(dir, t.TempDir())
+	allow := true
+	s.Executors = map[string]ExecutorConfig{
+		"agent/a":            {Allow: &allow},
+		"decision-systemone": {Allow: &allow},
+	}
+	name, err := s.SelectExecutor(ExecuteRequest{Executor: "any", WorkspaceMode: "empty"}, nil)
+	if err != nil || name != "agent/a" {
+		t.Fatalf("any selection = %q, %v; decision executor must not be selected", name, err)
+	}
+	for _, executor := range []string{"any", "agent/any"} {
+		got, err := s.SelectExecutor(ExecuteRequest{Executor: executor, WorkspaceMode: "empty"}, nil)
+		if err != nil || got != "agent/a" {
+			t.Fatalf("%s selection = %q, %v", executor, got, err)
+		}
+	}
+}
+
 func TestLocalAnyAgentSelectionUsesReadinessAndOperatorPermissions(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"agent/a", "agent/b"} {

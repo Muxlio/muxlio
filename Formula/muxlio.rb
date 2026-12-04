@@ -18,7 +18,7 @@ class Muxlio < Formula
   test do
     assert_match "muxlio ", shell_output("#{bin}/muxlio version")
     assert_path_exists bin/"muxlio-mcp"
-    %w[agent-a2a agent-acp agent-antigravity agent-claude agent-codex agent-cursor agent-kiro agent-pi command].each do |adapter|
+    %w[agent-a2a agent-acp agent-antigravity agent-claude agent-codex agent-cursor agent-kiro agent-pi command decision-systemone].each do |adapter|
       assert_path_exists libexec/"muxlio/adapters"/adapter
       assert_path_exists libexec/"muxlio/adapters"/"#{adapter}.json"
     end

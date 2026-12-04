@@ -19,7 +19,7 @@ var BundledExecutorCapabilities = []string{
 }
 
 // These adapters ship with the product and require explicit operator opt-in.
-var optInExecutorCapabilities = []string{"agent/pi"}
+var optInExecutorCapabilities = []string{"agent/pi", "decision-systemone"}
 
 func bundledAdapterCapabilities() []string {
 	return slices.Concat(BundledExecutorCapabilities, optInExecutorCapabilities)
