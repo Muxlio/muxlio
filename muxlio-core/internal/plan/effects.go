@@ -53,7 +53,14 @@ func (e *Engine) reconcileEffect(req workers.ExecuteRequest, a state.ExecutionAt
 	if err != nil {
 		return workers.ExecuteResult{}, false, err
 	}
-	req.AttemptID = fmt.Sprintf("%s-%d", req.ActivationID, len(priorQueries)+1)
+	queryNumber := len(priorQueries) + 1
+	req.AttemptID = fmt.Sprintf("%s-%d", req.ActivationID, queryNumber)
+	if _, queued := e.executor.(workers.QueuedExecutor); queued && len(priorQueries) > 0 {
+		prior := priorQueries[len(priorQueries)-1]
+		if prior.State == "running" || prior.State == "queued" {
+			req.AttemptID, queryNumber = prior.ID, prior.RetryNumber
+		}
+	}
 	req.Effect = "pure"
 	// Outcome lookup must not wait for exclusive resources held by the lost
 	// operation. The adapter's reconciliation capability is read-only and
@@ -77,7 +84,7 @@ func (e *Engine) reconcileEffect(req workers.ExecuteRequest, a state.ExecutionAt
 	// A reconciliation query is bounded and read-only. It must not silently start work.
 	seconds := 30.0
 	req.TimeoutSeconds, req.QueueTimeoutSeconds = &seconds, &seconds
-	query := state.ExecutionAttempt{ID: req.AttemptID, RunID: a.RunID, ActivationID: req.ActivationID, Executor: req.Executor, RetryNumber: len(priorQueries) + 1, State: "running", StartedAt: time.Now(), Effect: "pure"}
+	query := state.ExecutionAttempt{ID: req.AttemptID, RunID: a.RunID, ActivationID: req.ActivationID, Executor: req.Executor, RetryNumber: queryNumber, State: "running", StartedAt: time.Now(), Effect: "pure"}
 	query.OperationAttemptID, query.OperationAction, query.OperationRef = a.ID, "reconcile", a.OperationRef
 	if err := e.admitAttempt(query); err != nil {
 		return workers.ExecuteResult{}, false, err
@@ -87,6 +94,9 @@ func (e *Engine) reconcileEffect(req workers.ExecuteRequest, a state.ExecutionAt
 		return e.store.RecordAccountingSnapshot(query.ID, snapshot)
 	}}
 	result, err := workers.ExecuteAttempt(e.executor, req)
+	if _, queued := e.executor.(workers.QueuedExecutor); queued && e.Context != nil && e.Context.Err() != nil && err != nil {
+		return workers.ExecuteResult{}, false, e.Context.Err()
+	}
 	query.State, query.FinishedAt = "succeeded", time.Now()
 	query.Accounting = result.Accounting
 	if result.RemoteTask != nil {

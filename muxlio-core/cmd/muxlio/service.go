@@ -30,20 +30,21 @@ type serviceConfig struct {
 	// configPath identifies the selected credential file independently of RuntimeDir.
 	configPath string
 
-	AgentHome             string                            `json:"agentHome"`
-	RuntimeDir            string                            `json:"runtimeDir"`
-	Addr                  string                            `json:"addr"`
-	Adapters              string                            `json:"adapters"`
-	UI                    string                            `json:"ui"`
-	Workspaces            workers.WorkspaceRegistry               `json:"workspaces,omitempty"`
-	EnvironmentProfiles   map[string]environments.RuntimeProfile `json:"environmentProfiles,omitempty"`
-	ProtectedProfiles     map[string]workers.ProtectedProfile    `json:"protectedProfiles,omitempty"`
-	Workspace             string                                  `json:"workspace"`
-	Capabilities          []string                          `json:"capabilities"`
-	Executors             map[string]workers.ExecutorConfig `json:"executors,omitempty"`
-	WorkerEnv             map[string]string                 `json:"workerEnv,omitempty"`
-	WorkerCapacity        int                               `json:"workerCapacity"`
-	AttemptTimeoutSeconds int                               `json:"attemptTimeoutSeconds"`
+	AgentHome                  string                                 `json:"agentHome"`
+	RuntimeDir                 string                                 `json:"runtimeDir"`
+	Addr                       string                                 `json:"addr"`
+	Adapters                   string                                 `json:"adapters"`
+	UI                         string                                 `json:"ui"`
+	Workspaces                 workers.WorkspaceRegistry              `json:"workspaces,omitempty"`
+	EnvironmentProfiles        map[string]environments.RuntimeProfile `json:"environmentProfiles,omitempty"`
+	ProtectedProfiles          map[string]workers.ProtectedProfile    `json:"protectedProfiles,omitempty"`
+	Workspace                  string                                 `json:"workspace"`
+	Capabilities               []string                               `json:"capabilities"`
+	Executors                  map[string]workers.ExecutorConfig      `json:"executors,omitempty"`
+	WorkerEnv                  map[string]string                      `json:"workerEnv,omitempty"`
+	WorkerCapacity             int                                    `json:"workerCapacity"`
+	AttemptTimeoutSeconds      int                                    `json:"attemptTimeoutSeconds"`
+	ShutdownGracePeriodSeconds *float64                               `json:"shutdownGracePeriodSeconds,omitempty"`
 	// Token is an optional bearer token that the coordinator will require on all
 	// API requests (except /healthz). Can also be set via MUXLIO_TOKEN env.
 	Token     string            `json:"token,omitempty"`
@@ -161,7 +162,22 @@ func validateServiceConfig(c serviceConfig) error {
 	if err := workers.ValidateProtectedProfiles(c.ProtectedProfiles); err != nil {
 		return fmt.Errorf("protectedProfiles: %w", err)
 	}
+	if c.ShutdownGracePeriodSeconds != nil && (*c.ShutdownGracePeriodSeconds < 0 || *c.ShutdownGracePeriodSeconds > 86400) {
+		return fmt.Errorf("shutdownGracePeriodSeconds must be between 0 and 86400")
+	}
 	return nil
+}
+
+const (
+	defaultShutdownGracePeriod = 10 * time.Second
+	shutdownTeardownTimeout    = 5 * time.Second
+)
+
+func (c serviceConfig) drainDeadline() time.Duration {
+	if c.ShutdownGracePeriodSeconds == nil {
+		return defaultShutdownGracePeriod
+	}
+	return time.Duration(*c.ShutdownGracePeriodSeconds * float64(time.Second))
 }
 
 func cmdService(args []string) int {
@@ -392,6 +408,10 @@ func cmdServiceStartRun(args []string) int {
 		fmt.Fprintln(os.Stderr, "service already running for runtime directory")
 		return 1
 	}
+	if err := os.WriteFile(filepath.Join(c.RuntimeDir, "service.shutdown"), []byte(fmt.Sprintf("%d running %s", os.Getpid(), c.drainDeadline())), 0600); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	pidPath := filepath.Join(c.RuntimeDir, "service.pid")
 	if err = os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0600); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -434,6 +454,17 @@ func cmdServiceRestart(args []string) int {
 		startArgs = []string{"--config", *path}
 	}
 	return cmdServiceStart(startArgs)
+}
+
+// The PID identifies the shutdown receipt even when restart is invoked concurrently.
+func writeServiceShutdownStatus(runtimeDir string, graceful bool) {
+	status := "forced"
+	if graceful {
+		status = "graceful"
+	}
+	if err := os.WriteFile(filepath.Join(runtimeDir, "service.shutdown"), []byte(fmt.Sprintf("%d %s", os.Getpid(), status)), 0600); err != nil {
+		fmt.Fprintln(os.Stderr, "recording shutdown outcome:", err)
+	}
 }
 
 // stopRunningService stops the coordinator for c.RuntimeDir. When requireRunning
@@ -500,17 +531,37 @@ func stopRunningService(c serviceConfig, requireRunning bool) int {
 		fmt.Fprintln(os.Stderr, "service lock is held but recorded process is not found; lock may still be held by an unrelated process")
 		return 1
 	}
+	grace := c.drainDeadline()
+	if raw, err := os.ReadFile(filepath.Join(c.RuntimeDir, "service.shutdown")); err == nil {
+		var runningPID int
+		var duration string
+		if _, err := fmt.Sscanf(string(raw), "%d running %s", &runningPID, &duration); err == nil && runningPID == pid {
+			if configured, err := time.ParseDuration(duration); err == nil {
+				grace = configured
+			}
+		}
+	}
 	if err := proc.Signal(syscall.SIGTERM); err != nil {
 		fmt.Fprintln(os.Stderr, "error sending SIGTERM:", err)
 		return 1
 	}
 	// Wait for the service to release its lock. A terminated daemon can remain
 	// as a zombie, for which signal 0 continues to succeed after shutdown.
-	deadline := time.Now().Add(15 * time.Second)
+	waitTimeout := grace + shutdownTeardownTimeout + 250*time.Millisecond
+	deadline := time.Now().Add(waitTimeout)
 	for time.Now().Before(deadline) {
 		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
-			_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+			receipt, _ := os.ReadFile(filepath.Join(c.RuntimeDir, "service.shutdown"))
 			_ = os.Remove(pidPath)
+			_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+			status := "outcome unavailable"
+			switch string(receipt) {
+			case fmt.Sprintf("%d graceful", pid):
+				status = "graceful"
+			case fmt.Sprintf("%d forced", pid):
+				status = "forced"
+			}
+			fmt.Printf("service stopped (%s)\n", status)
 			return 0
 		} else if err != syscall.EWOULDBLOCK && err != syscall.EAGAIN {
 			fmt.Fprintln(os.Stderr, "error checking service lock:", err)
@@ -518,6 +569,6 @@ func stopRunningService(c serviceConfig, requireRunning bool) int {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	fmt.Fprintln(os.Stderr, "service did not exit within 15 seconds")
+	fmt.Fprintf(os.Stderr, "service did not exit within %s\n", waitTimeout)
 	return 1
 }

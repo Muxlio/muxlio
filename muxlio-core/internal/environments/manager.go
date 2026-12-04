@@ -573,11 +573,25 @@ func (m *Manager) invalidateEnvironmentSessions(runID, workerID, envID, reason s
 
 func (m *Manager) hasUnsettledEffectsOrTransfers(env state.ManagedEnvironment) (bool, string) {
 	attempts, err := m.Store.ListExecutionAttempts(env.RunID, "")
-	if err == nil {
-		for _, a := range attempts {
-			if a.State == "awaiting_reconciliation" || a.AwaitReconciliationReason != "" {
-				return true, "awaiting_external_effect_reconciliation"
-			}
+	if err != nil {
+		return true, "execution_evidence_unavailable"
+	}
+	settled := make(map[string]bool, len(attempts))
+	for _, a := range attempts {
+		if a.State == "awaiting_reconciliation" || a.AwaitReconciliationReason != "" {
+			return true, "awaiting_external_effect_reconciliation"
+		}
+		if a.State == "succeeded" || a.State == "failed" || a.State == "cancelled" || a.State == "resolved" {
+			settled[a.ID] = true
+		}
+	}
+	assignments, err := m.Store.ListAssignments(env.RunID)
+	if err != nil {
+		return true, "execution_evidence_unavailable"
+	}
+	for _, as := range assignments {
+		if (as.State == "active" || as.State == "uncertain") && !settled[as.AttemptID] {
+			return true, "awaiting_external_effect_reconciliation"
 		}
 	}
 	return false, ""

@@ -60,10 +60,14 @@ func (e *Engine) pollRemote(req workers.ExecuteRequest, a state.ExecutionAttempt
 		if err != nil {
 			return workers.ExecuteResult{}, err
 		}
-		queryReq.AttemptID = fmt.Sprintf("%s-%d", queryReq.ActivationID, len(prior)+1)
+		queryNumber := len(prior) + 1
+		queryReq.AttemptID = fmt.Sprintf("%s-%d", queryReq.ActivationID, queryNumber)
 		// A queued poll may already have completed immediately before restart.
-		if _, queued := e.executor.(workers.QueuedExecutor); queued && len(prior) > 0 && prior[len(prior)-1].State == "running" {
-			queryReq.AttemptID = prior[len(prior)-1].ID
+		if _, queued := e.executor.(workers.QueuedExecutor); queued && len(prior) > 0 {
+			last := prior[len(prior)-1]
+			if last.State == "running" || last.State == "queued" {
+				queryReq.AttemptID, queryNumber = last.ID, last.RetryNumber
+			}
 		}
 		queryReq.Context, queryReq.Effect = e.telemetryContext(), "pure"
 		queryReq.Workspace, queryReq.WorkspaceMode, queryReq.ConcurrencyKeys = "", "", nil
@@ -83,7 +87,7 @@ func (e *Engine) pollRemote(req workers.ExecuteRequest, a state.ExecutionAttempt
 		queryReq.OnExecutionReturned, queryReq.LogSink = nil, nil
 		seconds := 30.0
 		queryReq.TimeoutSeconds, queryReq.QueueTimeoutSeconds = &seconds, &seconds
-		query := state.ExecutionAttempt{ID: queryReq.AttemptID, RunID: a.RunID, ActivationID: queryReq.ActivationID, Executor: req.Executor, RetryNumber: len(prior) + 1, State: "running", Effect: "pure", StartedAt: time.Now()}
+		query := state.ExecutionAttempt{ID: queryReq.AttemptID, RunID: a.RunID, ActivationID: queryReq.ActivationID, Executor: req.Executor, RetryNumber: queryNumber, State: "running", Effect: "pure", StartedAt: time.Now()}
 		query.OperationAttemptID, query.OperationAction, query.OperationRef = a.ID, "poll", a.OperationRef
 		if err := e.admitAttempt(query); err != nil {
 			return workers.ExecuteResult{}, err
@@ -92,6 +96,9 @@ func (e *Engine) pollRemote(req workers.ExecuteRequest, a state.ExecutionAttempt
 			return e.store.RecordAccountingSnapshot(query.ID, snapshot)
 		}}
 		result, err := workers.ExecuteAttempt(e.executor, queryReq)
+		if _, queued := e.executor.(workers.QueuedExecutor); queued && e.Context != nil && e.Context.Err() != nil && err != nil {
+			return workers.ExecuteResult{}, e.Context.Err()
+		}
 		ctxErr := e.context().Err()
 		query.State, query.FinishedAt = "succeeded", time.Now()
 		query.Accounting, query.ExecutionDurationMS = result.Accounting, result.ExecutionDurationMS

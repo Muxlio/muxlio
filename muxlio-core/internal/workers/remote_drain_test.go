@@ -12,11 +12,13 @@ import (
 )
 
 type drainExecutor struct {
-	started chan ExecuteRequest
-	release chan struct{}
+	started     chan ExecuteRequest
+	release     chan struct{}
+	invocations atomic.Int32
 }
 
 func (e *drainExecutor) Execute(req ExecuteRequest) (ExecuteResult, error) {
+	e.invocations.Add(1)
 	select {
 	case e.started <- req:
 	case <-req.Context.Done():
@@ -31,11 +33,12 @@ func (e *drainExecutor) Execute(req ExecuteRequest) (ExecuteResult, error) {
 }
 
 func TestRemoteWorkerDrainAndGracefulShutdown(t *testing.T) {
-	for _, mode := range []string{"drain", "shutdown", "deadline"} {
+	for _, mode := range []string{"drain", "shutdown", "deadline", "force"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			drain := make(chan struct{})
+			force := make(chan struct{})
 			e := &drainExecutor{started: make(chan ExecuteRequest, 1), release: make(chan struct{})}
 			heartbeats := make(chan remoteHeartbeat, 100)
 			completions := make(chan remoteCompletion, 1)
@@ -72,7 +75,7 @@ func TestRemoteWorkerDrainAndGracefulShutdown(t *testing.T) {
 			}
 			stopped := make(chan error, 1)
 			go func() {
-				stopped <- RunRemoteWorker(ctx, RemoteWorkerConfig{CoordinatorURL: "http://coordinator", WorkerID: "worker", Capacity: 1, HTTPClient: client, Drain: drain, ShutdownGracePeriod: grace, HeartbeatInterval: time.Millisecond}, e)
+				stopped <- RunRemoteWorker(ctx, RemoteWorkerConfig{CoordinatorURL: "http://coordinator", WorkerID: "worker", Capacity: 1, HTTPClient: client, Drain: drain, ShutdownGracePeriod: grace, ForceStop: force, HeartbeatInterval: time.Millisecond}, e)
 			}()
 			watchdog := time.NewTimer(3 * time.Second)
 			defer watchdog.Stop()
@@ -101,7 +104,11 @@ func TestRemoteWorkerDrainAndGracefulShutdown(t *testing.T) {
 				}
 				break
 			}
-			if mode != "deadline" {
+			if mode == "force" {
+				close(force)
+			}
+			forced := mode == "deadline" || mode == "force"
+			if !forced {
 				if child.Context.Err() != nil {
 					t.Fatal("drain cancelled admitted work")
 				}
@@ -123,14 +130,18 @@ func TestRemoteWorkerDrainAndGracefulShutdown(t *testing.T) {
 			case <-watchdog.C:
 				t.Fatal("worker did not finish draining")
 			}
+			if e.invocations.Load() != 1 {
+				t.Fatalf("executor invoked %d times", e.invocations.Load())
+			}
 			if polls.Load() != 1 {
 				t.Fatalf("draining worker polled %d times", polls.Load())
 			}
-			if mode == "deadline" && child.Context.Err() == nil {
+			if forced && child.Context.Err() == nil {
 				t.Fatal("shutdown deadline left execution running")
 			}
 		})
 	}
+
 }
 
 func TestRemoteWorkerReregistrationKeepsDrainState(t *testing.T) {

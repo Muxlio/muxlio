@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/muxlio/muxlio-adapters/contract"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -13,6 +14,14 @@ import (
 // picked up by any worker, making it safe to replay.
 type unclaimedProver interface {
 	UnclaimedDispatch(activationID string) (bool, error)
+}
+
+type workerResultReader interface {
+	WorkerResult(attemptID string) ([]byte, error)
+}
+
+type dispatchRequestReader interface {
+	AssignmentRequest(attemptID string) ([]byte, error)
 }
 
 // checkActivationHistoryCompatibility rejects histories whose child invocations lack
@@ -33,34 +42,16 @@ func checkActivationHistoryCompatibility(acts []state.Activation) error {
 	return nil
 }
 
-// RecoverRuns reconstructs pinned engines for all non-terminal runs after a
-// coordinator restart. The rules are:
-//
-// Created forks remain dormant until explicitly started; recovery omits them.
-// For runs that have started:
-//
-//  1. Succeeded activations are preserved; their stored outputs are reused by
-//     the resumed Engine.Run walk.
-//  2. Failed or cancelled activations are terminal: the run cannot be safely
-//     resumed and is transitioned to failed, requiring manual intervention.
-//  3. Execute activations whose dispatch was already claimed by a worker
-//     (uncertain after StartCoordinator) are left in their current state. The
-//     resumed engine will poll via Coordinator.Execute until the worker
-//     reconnects and delivers its result. No replay occurs.
-//  4. Execute activations whose dispatch was never claimed (pending and
-//     unassigned) are reset to queued so the engine can re-dispatch them.
-//  5. Non-execute activations (project, join, branch, loop, map, child, wait)
-//     that were interrupted mid-run are reset to queued; they are pure /
-//     idempotent and safe to replay from scratch.
-//
-// A reboot must never require a human to restart the Engine.Run walk for the
-// remaining graph.
+// RecoverRuns reconstructs engines from pinned plans and durable checkpoints.
+// Dispatch recovery and epoch fencing happen in the coordinator store before
+// engines re-enter the interpreter.
 func RecoverRuns(store state.Store, executor workers.Executor) (map[string]*Engine, error) {
 	runs, err := store.ListRuns()
 	if err != nil {
 		return nil, err
 	}
 	engines := make(map[string]*Engine)
+runsToRecover:
 	for _, run := range runs {
 		switch run.State {
 		case RunSucceeded, RunFailed, RunCancelled:
@@ -113,108 +104,170 @@ func RecoverRuns(store state.Store, executor workers.Executor) (map[string]*Engi
 			continue
 		}
 
-		// Collect the set of execute node IDs across all subgraphs so we can
-		// distinguish effectful nodes from pure structural ones.
-		executeIDs := map[string]bool{}
-		for _, sg := range p.Subgraphs {
-			for _, node := range sg.Nodes {
-				if node.Kind == KindExecute {
-					executeIDs[node.ID] = true
-				}
-			}
-		}
-
 		prover, _ := store.(unclaimedProver)
-		unsafe := false
-		for _, act := range acts {
-			switch act.State {
-			case ActSucceeded:
-				// Preserve; outputs already stored.
-				continue
-			case ActFailed, ActCancelled:
-				// Terminal failure — we cannot know how much the node did
-				// before it stopped. Mark the run for manual reconciliation.
-				unsafe = true
-			}
-			if unsafe {
-				break
-			}
+		resultReader, _ := store.(workerResultReader)
+		requestReader, _ := store.(dispatchRequestReader)
+		assignments, err := store.ListAssignments(run.ID)
+		if err != nil {
+			return nil, err
 		}
-		if unsafe {
-			// Fail the run so observers can see it needs attention.
-			for _, act := range acts {
-				if act.State != ActSucceeded && act.State != ActFailed && act.State != ActCancelled {
-					if err := store.SetActivationError(act.ID, fmt.Errorf("muxlio: execution outcome uncertain after restart; manual reconciliation required")); err != nil {
-						return nil, err
-					}
-				}
-			}
-			if err := fail("execution interrupted; side effects may have occurred"); err != nil {
-				return nil, err
-			}
-			continue
+		assignmentsByAct := make(map[string]state.Assignment, len(assignments))
+		for _, as := range assignments {
+			assignmentsByAct[as.ActivationID] = as
 		}
 
-		// Reset activations that are safe to replay. Execute activations with
-		// uncertain dispatches are left as-is; the engine polls via
-		// Coordinator.Execute until the worker delivers its result.
+		// Classify each activation individually using persisted evidence.
+		// Never blanket-fail unrelated incomplete activations.
 		preserved, requeued, uncertain := 0, 0, 0
+		neverClaimed, committedResults, confirmedFailures, lostReplaySafe, detachedOperations := 0, 0, 0, 0, 0
 		for _, act := range acts {
 			if act.State == ActSucceeded {
 				preserved++
 				continue
 			}
-			// An exhausted loop has a durable waiting checkpoint. Preserve
-			// that status, including when the run was already paused; the
-			// interpreter re-enters waiting activations when execution resumes.
-			if _, _, checkpoint := loopProgressFromOutputs(act.Outputs); act.State == ActWaiting && checkpoint {
+			// Timers, input waits and exhausted loop checkpoints retain their
+			// activation state while the interpreter re-enters the wait.
+			if act.State == ActWaiting {
 				preserved++
 				continue
 			}
-			if executeIDs[act.NodeID] {
-				// Determine whether the dispatch was ever claimed by a worker.
-				claimed := true // assume claimed (conservative)
-				if prover != nil {
-					unclaimed, err := prover.UnclaimedDispatch(act.ID)
-					if err != nil {
-						return nil, err
-					}
-					claimed = !unclaimed
-				}
-				if claimed {
-					uncertain++
-					// Dispatch was claimed (uncertain): leave the activation in
-					// its current state so the engine polls for the result.
-					// Do NOT reset or re-dispatch — the worker may already have
-					// run its side effect.
-					continue
-				}
-				// Dispatch was never claimed: safe to queue again.
-				if err := store.SetActivationState(act.ID, ActQueued); err != nil {
+			if act.State == ActFailed || act.State == ActCancelled {
+				confirmedFailures++
+				continue
+			}
+			node := ActivationNode(&p, act)
+			if node == nil {
+				if err := fail(fmt.Sprintf("activation %q has no pinned node", act.ID)); err != nil {
 					return nil, err
 				}
-				requeued++
-			} else {
+				continue runsToRecover
+			}
+			if node.Kind != KindExecute {
 				// Non-execute (pure/structural) node: always safe to replay.
 				if err := store.SetActivationState(act.ID, ActQueued); err != nil {
 					return nil, err
 				}
 				requeued++
+				continue
 			}
-		}
 
-		// Transition the run back to running so Engine.Run can proceed.
-		// Paused runs stay paused; created runs stay created.
-		if run.State == RunRunning || run.State == RunWaiting {
-			if _, err := store.TransitionRunState(run.ID, []string{RunRunning, RunWaiting}, RunRunning); err != nil {
+			attempts, err := store.ListExecutionAttempts(run.ID, act.ID)
+			if err != nil {
 				return nil, err
 			}
+			var latest *state.ExecutionAttempt
+			for i := range attempts {
+				if attempts[i].ID == logicalAttemptID(act.ID, attempts[i].RetryNumber) && (latest == nil || attempts[i].RetryNumber > latest.RetryNumber) {
+					latest = &attempts[i]
+				}
+			}
+
+			// 1. Committed result: attempt already succeeded or worker result is stored.
+			hasCommittedResult := latest != nil && latest.State == "succeeded" && latest.Result != nil && latest.Result.ExecutionSucceeded
+			if !hasCommittedResult && latest != nil && resultReader != nil {
+				raw, err := resultReader.WorkerResult(latest.ID)
+				if err != nil {
+					return nil, err
+				}
+				hasCommittedResult = len(raw) > 0
+			}
+			if hasCommittedResult {
+				committedResults++
+				continue
+			}
+
+			// 2. Detached provider operation: resume polling using persisted remote task ref.
+			if latest != nil && latest.State == "detached" {
+				detachedOperations++
+				continue
+			}
+
+			// 3. Never claimed: unclaimed dispatch or no assignment/attempt started.
+			unclaimed := false
+			if prover != nil {
+				u, uErr := prover.UnclaimedDispatch(act.ID)
+				if uErr != nil {
+					return nil, uErr
+				}
+				unclaimed = u
+			}
+			assignment, hasAssignment := assignmentsByAct[act.ID]
+			if unclaimed || (!hasAssignment && latest == nil) {
+				if err := store.SetActivationState(act.ID, ActQueued); err != nil {
+					return nil, err
+				}
+				neverClaimed++
+				requeued++
+				continue
+			}
+
+			// Classify a lost attempt using its admitted constraints when available.
+			if latest != nil && latest.AwaitReconciliationReason == "" && state.ReplaySafeEffect(latest.Effect, latest.IdempotencyKey) {
+				replaySafe := node.Session == nil && node.WorkspaceMode != "shared-write" && len(node.ConcurrencyKeys) == 0
+				if requestReader != nil {
+					raw, err := requestReader.AssignmentRequest(latest.ID)
+					if err != nil {
+						return nil, err
+					}
+					if len(raw) != 0 {
+						var request workers.ExecuteRequest
+						replaySafe = contract.DecodeJSON(raw, &request) == nil &&
+							request.Session == nil && len(workers.ExclusiveDispatchKeys(request)) == 0
+					}
+				}
+				if replaySafe {
+					lostReplaySafe++
+					continue
+				}
+			}
+			if latest != nil && (latest.State == "failed" || latest.State == "cancelled" || latest.State == "resolved") && latest.AwaitReconciliationReason == "" {
+				continue // The interpreter handles the recorded result and retry budget.
+			}
+			if latest != nil && assignment.State == "uncertain" && assignment.AttemptID == latest.ID &&
+				latest.AwaitReconciliationReason == "" {
+				latest.State = "awaiting_reconciliation"
+				latest.AwaitReconciliationReason = state.UncertainRetryReason
+				if err := store.RecordExecutionAttempt(*latest); err != nil {
+					return nil, err
+				}
+			}
+			uncertain++
+		}
+
+		if confirmedFailures > 0 && run.State != RunPaused {
+			if err := fail("confirmed activation failure; retry required"); err != nil {
+				return nil, err
+			}
+			continue
 		}
 
 		engines[run.ID] = NewEngineWithStore(&p, executor, store)
-		if err := store.AppendEvent(run.ID, "run.recovered", run.ID, map[string]any{"preservedActivations": preserved, "requeuedActivations": requeued, "uncertainExecutions": uncertain}); err != nil {
+		if err := store.AppendEvent(run.ID, "run.recovered", run.ID, map[string]any{
+			"preservedActivations": preserved,
+			"requeuedActivations":  requeued,
+			"uncertainExecutions":  uncertain,
+			"neverClaimed":         neverClaimed,
+			"committedResults":     committedResults,
+			"confirmedFailures":    confirmedFailures,
+			"lostReplaySafe":       lostReplaySafe,
+			"detachedOperations":   detachedOperations,
+		}); err != nil {
 			return nil, err
 		}
 	}
 	return engines, nil
+}
+
+// ActivationNode finds the declaration in the pinned graph that owns an activation.
+func ActivationNode(p *Plan, act state.Activation) *Node {
+	graph, ok := graphAtActivationScope(p, act.ScopePath)
+	if !ok {
+		return nil
+	}
+	for _, node := range graph.Nodes {
+		if node.ID == act.NodeID {
+			return &node
+		}
+	}
+	return nil
 }

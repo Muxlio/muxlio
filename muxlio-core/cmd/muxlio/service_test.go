@@ -331,12 +331,12 @@ func TestServiceRemoteLifecycle(t *testing.T) {
 }
 
 func TestServiceRestart(t *testing.T) {
-	for _, capacity := range []int{0, 3} {
-		t.Run(fmt.Sprint(capacity), func(t *testing.T) { testServiceRestartCapacity(t, capacity) })
-	}
+	t.Run("queued", func(t *testing.T) { testServiceRestartCapacity(t, 0, false) })
+	t.Run("graceful", func(t *testing.T) { testServiceRestartCapacity(t, 3, false) })
+	t.Run("forced", func(t *testing.T) { testServiceRestartCapacity(t, 3, true) })
 }
 
-func testServiceRestartCapacity(t *testing.T, capacity int) {
+func testServiceRestartCapacity(t *testing.T, capacity int, force bool) {
 	root := t.TempDir()
 	adapters := filepath.Join(root, "installed", "libexec", "muxlio", "adapters")
 	workspace := filepath.Join(root, "authorized-workspace")
@@ -357,7 +357,8 @@ func testServiceRestartCapacity(t *testing.T, capacity int) {
 	}
 	write(filepath.Join(ui, "index.html"), "<html>UI</html>", 0600)
 	startedPath := filepath.Join(root, "adapter-started")
-	write(filepath.Join(adapters, "fake-slow"), fmt.Sprintf("#!/bin/sh\ntouch %q\nprintf '%%s' '{\"outputs\":{\"result\":\"ok\"}}'\n", startedPath), 0700)
+	releasePath := filepath.Join(root, "release-adapter")
+	write(filepath.Join(adapters, "fake-slow"), fmt.Sprintf("#!/bin/sh\nprintf x >> %q\nwhile [ ! -f %q ]; do sleep 0.02; done\nprintf '%%s' '{\"outputs\":{\"result\":\"ok\"}}'\n", startedPath, releasePath), 0700)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -372,6 +373,11 @@ func testServiceRestartCapacity(t *testing.T, capacity int) {
 	mcpAddr := mcpPort.Addr().String()
 	mcpPort.Close()
 	config := serviceConfig{WorkerCapacity: capacity, RuntimeDir: runtimeDir, Addr: addr, Adapters: adapters, UI: ui, Workspace: workspace, Capabilities: []string{"fake/slow"}, MCP: &serviceMCPConfig{Listen: mcpAddr}}
+	if force {
+		seconds := 0.3
+		config.ShutdownGracePeriodSeconds = &seconds
+	}
+
 	raw, _ := json.Marshal(config)
 	configPath := filepath.Join(root, "config.json")
 	write(configPath, string(raw), 0600)
@@ -453,10 +459,125 @@ func testServiceRestartCapacity(t *testing.T, capacity int) {
 		t.Fatal(err)
 	}
 
-	out, err = runCLI("restart")
+	// Submit before restarting so the same test exercises both a pending
+	// dispatch and one known to be executing inside the old process.
+	planPath, inputPath := filepath.Join(root, "plan.json"), filepath.Join(root, "input.json")
+	workspaceMode := "empty"
+	if force {
+		workspaceMode = "shared-write"
+	}
+	write(planPath, fmt.Sprintf(`{"irVersion":"1.0","name":"restart","root":"root","subgraphs":{"root":{"nodes":[{"id":"work","kind":"execute","executor":"fake/slow","workspaceMode":%q,"outputs":{"result":{"schema":{"type":"string"}}}}],"output":{"result":{"ref":{"node":"work","port":"result"}}}}}}`, workspaceMode), 0600)
+	write(inputPath, `{}`, 0600)
+	submit := exec.Command(os.Args[0], "-test.run=TestCLIProcess", "--", "submit", "--server", base, planPath, inputPath)
+	submit.Dir, submit.Env = root, env
+	submitted, err := submit.CombinedOutput()
+	if err != nil {
+		t.Fatalf("submit: %v: %s", err, submitted)
+	}
+	var result struct {
+		RunID string `json:"runId"`
+	}
+	if err := json.Unmarshal(submitted, &result); err != nil || result.RunID == "" {
+		t.Fatalf("submit output: %s (%v)", submitted, err)
+	}
+	waitFor := func(description string, ready func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for !ready() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", description)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	getRun := func(suffix string) []byte {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, base+"/v1/runs/"+result.RunID+suffix, nil)
+		req.Header.Set("Authorization", "Bearer "+readConfiguredAuthToken(configPath))
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("run: status=%d body=%s err=%v", resp.StatusCode, body, err)
+		}
+		return body
+	}
+	if capacity > 0 {
+		waitFor("adapter start", func() bool {
+			_, err := os.Stat(startedPath)
+			return err == nil
+		})
+	}
+	if capacity > 0 && !force {
+		type restartResult struct {
+			out []byte
+			err error
+		}
+		restarted := make(chan restartResult, 1)
+		go func() {
+			out, err := runCLI("restart")
+			restarted <- restartResult{out, err}
+		}()
+		waitFor("draining worker heartbeat", func() bool {
+			req, _ := http.NewRequest(http.MethodGet, base+"/v1/workers", nil)
+			req.Header.Set("Authorization", "Bearer "+readConfiguredAuthToken(configPath))
+			resp, err := client.Do(req)
+			if err != nil {
+				return false
+			}
+			defer resp.Body.Close()
+			var roster struct {
+				Workers []struct {
+					ID       string `json:"workerId"`
+					Capacity int    `json:"capacity"`
+				} `json:"registeredWorkers"`
+			}
+			if json.NewDecoder(resp.Body).Decode(&roster) != nil {
+				return false
+			}
+			for _, worker := range roster.Workers {
+				if worker.ID == "local" {
+					return worker.Capacity == 0
+				}
+			}
+			return false
+		})
+		pinned, err := os.ReadFile(planPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest(http.MethodPost, base+"/v1/runs", strings.NewReader(`{"plan":`+string(pinned)+`,"input":{}}`))
+		req.Header.Set("Authorization", "Bearer "+readConfiguredAuthToken(configPath))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusServiceUnavailable || !bytes.Contains(body, []byte("MUXLIO_SERVICE_DRAINING")) {
+			t.Fatalf("drain admission: status=%d body=%s err=%v", resp.StatusCode, body, err)
+		}
+		write(releasePath, "", 0600)
+		completed := <-restarted
+		out, err = completed.out, completed.err
+	} else {
+		out, err = runCLI("restart")
+	}
 	if err != nil {
 		t.Fatalf("service restart (warm): %v: %s", err, out)
 	}
+	expected := "(graceful)"
+	if force {
+		expected = "(forced)"
+	}
+	if !bytes.Contains(out, []byte(expected)) {
+		t.Fatalf("expected restart outcome %s: %s", expected, out)
+	}
+
 	if !bytes.Contains(out, []byte("service started")) {
 		t.Fatalf("restart should start replacement service: %s", out)
 	}
@@ -473,41 +594,13 @@ func testServiceRestartCapacity(t *testing.T, capacity int) {
 		t.Fatalf("restart should start a new process (old=%d new=%d)", oldPID, newPID)
 	}
 	if capacity == 0 {
-		// A drained service must retain submitted work until capacity is raised.
-		planPath, inputPath := filepath.Join(root, "plan.json"), filepath.Join(root, "input.json")
-		write(planPath, `{"irVersion":"1.0","name":"drained","root":"root","subgraphs":{"root":{"nodes":[{"id":"work","kind":"execute","executor":"fake/slow","workspaceMode":"empty","outputs":{"result":{}}}]}}}`, 0600)
-		write(inputPath, `{}`, 0600)
-		submit := exec.Command(os.Args[0], "-test.run=TestCLIProcess", "--", "submit", "--server", base, planPath, inputPath)
-		submit.Dir, submit.Env = root, env
-		out, err := submit.CombinedOutput()
-		if err != nil {
-			t.Fatalf("submit while drained: %v: %s", err, out)
-		}
-		var result struct {
-			RunID string `json:"runId"`
-		}
-		if err := json.Unmarshal(out, &result); err != nil || result.RunID == "" {
-			t.Fatalf("submit output: %s (%v)", out, err)
-		}
-		attempts := func() []byte {
-			t.Helper()
-			req, _ := http.NewRequest(http.MethodGet, base+"/v1/runs/"+result.RunID+"/attempts", nil)
-			req.Header.Set("Authorization", "Bearer "+readConfiguredAuthToken(configPath))
-			resp, err := client.Do(req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer resp.Body.Close()
-			body, err := io.ReadAll(resp.Body)
-			if err != nil || resp.StatusCode != http.StatusOK {
-				t.Fatalf("attempts: status=%d body=%s err=%v", resp.StatusCode, body, err)
-			}
-			return body
-		}
-		time.Sleep(1500 * time.Millisecond) // Multiple assignment poll opportunities.
+		waitFor("pending attempt", func() bool {
+			return bytes.Contains(getRun("/attempts"), []byte(`"state":"queued"`))
+		})
 		if _, err := os.Stat(startedPath); !os.IsNotExist(err) {
 			t.Fatalf("drained worker started an adapter: %v", err)
 		}
+		write(releasePath, "", 0600)
 		// Preserve generated credentials when changing the operator's setting.
 		raw, err := os.ReadFile(configPath)
 		if err != nil {
@@ -528,14 +621,50 @@ func testServiceRestartCapacity(t *testing.T, capacity int) {
 			t.Fatalf("restart after raising capacity: %v: %s", err, out)
 		}
 		waitHealthy()
-		deadline := time.Now().Add(8 * time.Second)
-		for !bytes.Contains(attempts(), []byte(`"state":"succeeded"`)) {
-			if time.Now().After(deadline) {
-				t.Fatal("queued work did not finish after raising capacity")
+	}
+	if force {
+		waitFor("run to require reconciliation", func() bool {
+			return bytes.Contains(getRun(""), []byte(`"state":"failed"`)) &&
+				bytes.Contains(getRun("/attempts"), []byte(`"state":"awaiting_reconciliation"`))
+		})
+		post := func(suffix, body string, status int) {
+			t.Helper()
+			req, _ := http.NewRequest(http.MethodPost, base+"/v1/runs/"+result.RunID+suffix, strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+readConfiguredAuthToken(configPath))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
 			}
-			time.Sleep(25 * time.Millisecond)
+			defer resp.Body.Close()
+			if resp.StatusCode != status {
+				raw, _ := io.ReadAll(resp.Body)
+				t.Fatalf("POST %s: got %d, want %d: %s", suffix, resp.StatusCode, status, raw)
+			}
+		}
+		resolve := "/attempts/" + result.RunID + ":work-attempt-1/resolve"
+		post(resolve, `{"outcome":"completed","reason":"checked output","result":{"executionSucceeded":true,"outputs":{"result":7}}}`, http.StatusBadRequest)
+		post(resolve, `{"outcome":"completed","reason":"checked output","result":{"executionSucceeded":true,"outputs":{"result":"ok"}}}`, http.StatusOK)
+		post("/retry", "", http.StatusOK)
+	}
+
+	assertResult := func() {
+		waitFor("original run result", func() bool {
+			body := getRun("")
+			return bytes.Contains(body, []byte(`"state":"succeeded"`)) && bytes.Contains(body, []byte(`"output":"ok"`))
+		})
+		invocations, err := os.ReadFile(startedPath)
+		if err != nil || string(invocations) != "x" {
+			t.Fatalf("expected one invocation, got %q (%v)", invocations, err)
 		}
 	}
+	assertResult()
+	if out, err := runCLI("restart"); err != nil {
+		t.Fatalf("repeat restart: %v: %s", err, out)
+	}
+	waitHealthy()
+	assertResult()
+
 	oldProc, _ := os.FindProcess(oldPID)
 	if oldProc != nil && oldProc.Signal(syscall.Signal(0)) == nil {
 		// The process may briefly remain as a zombie after it has released its

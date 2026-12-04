@@ -133,6 +133,8 @@ type RemoteWorkerConfig struct {
 	Drain <-chan struct{}
 	// ShutdownGracePeriod allows committed work to finish after ctx cancellation.
 	ShutdownGracePeriod time.Duration
+	// ForceStop ends an ongoing drain when the caller reaches its shutdown deadline.
+	ForceStop <-chan struct{}
 	// ExecutorFactory creates a runner owned by one attempt. Without a factory,
 	// executors must support concurrent Execute calls; attempt-aware executors
 	// can implement NewAttempt instead.
@@ -797,7 +799,7 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		if draining && drainReported && len(active) == 0 && len(inputBusy) == 0 && len(pendingInputReceipts) == 0 && !polling && !heartbeating {
 			return nil
 		}
-		if pollReady && !polling && len(active) < limit {
+		if !draining && pollReady && !polling && len(active) < limit {
 			polling = true
 			pollReady = false
 			children.Add(1)
@@ -824,6 +826,8 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 			shutdownDeadline = shutdownTimer.C
 			heartbeat()
 		case <-shutdownDeadline:
+			return nil
+		case <-cfg.ForceStop:
 			return nil
 		case <-drain:
 			drain = nil

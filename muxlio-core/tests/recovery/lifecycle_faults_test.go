@@ -259,6 +259,52 @@ type lifecycleTransport func(*http.Request) (*http.Response, error)
 
 func (f lifecycleTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestLifecycleCoordinatorKilledBeforeDispatchClaim(t *testing.T) {
+	dir := t.TempDir()
+	cfg := lifecycleProcessConfig{Kind: "coordinator", DB: filepath.Join(dir, "state.db"), Blobs: filepath.Join(dir, "blobs"), Ready: filepath.Join(dir, "ready"), Plan: lifecyclePlan()}
+	kill := lifecycleStartProcess(t, cfg)
+	var ready lifecycleReady
+	lifecycleWait(t, "coordinator startup", func() bool {
+		raw, _ := os.ReadFile(cfg.Ready)
+		return json.Unmarshal(raw, &ready) == nil
+	})
+	store := lifecycleOpen(t, cfg.DB)
+	lifecycleWait(t, "persisted unclaimed dispatch", func() bool {
+		unclaimed, err := store.UnclaimedDispatch(ready.RunID + ":work")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return unclaimed
+	})
+	kill()
+	c := api.NewCoordinator(store)
+	blobs, err := artifacts.NewLocal(cfg.Blobs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Artifacts = blobs
+	engines, err := plan.RecoverRuns(store, c)
+	if err != nil || engines[ready.RunID] == nil {
+		t.Fatalf("recovery: %v", err)
+	}
+	server := httptest.NewServer(api.NewRouterWithArtifacts(store, nil, blobs, api.NewWorkerProtocolHandler(c)))
+	t.Cleanup(server.Close)
+	adapters, ledger := lifecycleScript(t)
+	stop := lifecycleWorker(t, lifecycleWorkerConfig(server.URL, t.TempDir()), workers.NewScriptExecutor(adapters, t.TempDir()))
+	defer stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	engines[ready.RunID].Context = ctx
+	if err := engines[ready.RunID].Run(ready.RunID); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := store.ListExecutionAttempts(ready.RunID, "")
+	if err != nil || len(attempts) != 1 || attempts[0].State != "succeeded" {
+		t.Fatalf("pending attempt was replaced: %+v, %v", attempts, err)
+	}
+	lifecycleEffects(t, ledger, 1)
+}
+
 func TestLifecycleCoordinatorKilledAfterResultCommit(t *testing.T) {
 	dir := t.TempDir()
 	cfg := lifecycleProcessConfig{Kind: "coordinator", DB: filepath.Join(dir, "state.db"), Blobs: filepath.Join(dir, "blobs"), Ready: filepath.Join(dir, "ready"), Boundary: filepath.Join(dir, "committed"), Plan: lifecyclePlan()}

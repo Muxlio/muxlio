@@ -438,14 +438,18 @@ func (r *selectionDependencyResolver) nestedScopes(parent []string, prefix strin
 }
 
 func (r *selectionDependencyResolver) graphAtScope(scope []string) (Subgraph, bool) {
-	if r.plan == nil {
+	return graphAtActivationScope(r.plan, scope)
+}
+
+func graphAtActivationScope(p *Plan, scope []string) (Subgraph, bool) {
+	if p == nil {
 		return Subgraph{}, false
 	}
-	root := r.plan.Root
+	root := p.Root
 	if root == "" {
 		root = "root"
 	}
-	graph, ok := r.plan.Subgraphs[root]
+	graph, ok := p.Subgraphs[root]
 	if !ok {
 		return Subgraph{}, false
 	}
@@ -480,7 +484,7 @@ func (r *selectionDependencyResolver) graphAtScope(scope []string) (Subgraph, bo
 				break
 			}
 		}
-		graph, ok = r.plan.Subgraphs[ref]
+		graph, ok = p.Subgraphs[ref]
 		if ref == "" || !ok {
 			return Subgraph{}, false
 		}

@@ -18,6 +18,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -456,11 +457,24 @@ func newRouterWithQuota(store state.Store, runner Runner, artifactDriver artifac
 				return
 			}
 			var resolution state.AttemptResolution
-			if err := json.NewDecoder(r.Body).Decode(&resolution); err != nil {
+			decoder := json.NewDecoder(r.Body)
+			decoder.UseNumber()
+			if err := decoder.Decode(&resolution); err != nil {
 				writeError(w, http.StatusBadRequest, "MUXLIO_BAD_RESOLUTION", err.Error())
 				return
 			}
-			if err := store.ResolveExecutionAttempt(runID, strings.TrimSuffix(parts[2], "/resolve"), resolution); err != nil {
+			attemptID := strings.TrimSuffix(parts[2], "/resolve")
+			if err := resolution.Validate(); err != nil {
+				writeError(w, http.StatusConflict, "MUXLIO_RECONCILIATION_REQUIRED", err.Error())
+				return
+			}
+			if resolution.Outcome == "completed" {
+				if err := validateCompletedResolution(r.Context(), store, artifactDriver, runID, attemptID, resolution); err != nil {
+					writeError(w, http.StatusBadRequest, "MUXLIO_BAD_RESOLUTION", err.Error())
+					return
+				}
+			}
+			if err := store.ResolveExecutionAttempt(runID, attemptID, resolution); err != nil {
 				writeError(w, http.StatusConflict, "MUXLIO_RECONCILIATION_REQUIRED", err.Error())
 				return
 			}
@@ -1119,4 +1133,76 @@ func discoveryFilter(r *http.Request) (state.RunFilter, error) {
 		return f, fmt.Errorf("createdAfter must precede createdBefore")
 	}
 	return f, nil
+}
+
+func validateCompletedResolution(ctx context.Context, store state.Store, driver artifacts.Driver, runID, attemptID string, resolution state.AttemptResolution) error {
+	if resolution.Result == nil {
+		return fmt.Errorf("completed resolution requires a successful result")
+	}
+	run, err := store.GetRun(runID)
+	if err != nil {
+		return err
+	}
+	if len(run.PlanJSON) == 0 {
+		return nil
+	}
+	var p plan.Plan
+	if err := json.Unmarshal(run.PlanJSON, &p); err != nil {
+		return err
+	}
+	attempts, err := store.ListExecutionAttempts(runID, "")
+	if err != nil {
+		return err
+	}
+	var actID string
+	for _, a := range attempts {
+		if a.ID == attemptID {
+			actID = a.ActivationID
+			break
+		}
+	}
+	if actID == "" {
+		return nil
+	}
+	act, err := store.GetActivation(actID)
+	if err != nil {
+		return err
+	}
+	node := plan.ActivationNode(&p, *act)
+	if node == nil || node.Kind != plan.KindExecute {
+		return fmt.Errorf("attempt has no pinned execution declaration")
+	}
+	if err := plan.ValidateExecuteOutputs(node.Outputs, resolution.Result.Outputs); err != nil {
+		return err
+	}
+	for port, decl := range node.Outputs {
+		if decl.Path == "" {
+			continue
+		}
+		val, ok := resolution.Result.Outputs[port]
+		if !ok {
+			return fmt.Errorf("completed resolution missing artifact port %q", port)
+		}
+		raw, err := json.Marshal(val)
+		if err != nil {
+			return fmt.Errorf("invalid artifact reference for port %q: %w", port, err)
+		}
+		var ref struct {
+			Digest string `json:"digest"`
+			Size   *int64 `json:"size"`
+			Mime   string `json:"mime"`
+		}
+		if json.Unmarshal(raw, &ref) != nil || ref.Digest == "" || ref.Size == nil || driver == nil {
+			return fmt.Errorf("artifact port %q requires a stored artifact reference", port)
+		}
+		reader, stored, err := driver.GetStream(ctx, ref.Digest)
+		if err != nil {
+			return fmt.Errorf("artifact port %q: %w", port, err)
+		}
+		reader.Close()
+		if *ref.Size != stored.Size || (decl.Mime != "" && ref.Mime != decl.Mime) {
+			return fmt.Errorf("artifact port %q has incompatible size or media type", port)
+		}
+	}
+	return nil
 }

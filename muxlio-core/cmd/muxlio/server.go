@@ -37,10 +37,31 @@ type serverRunner struct {
 	artifacts        artifacts.Driver
 	authorityChecker func(callerID string, pinned *state.ExecutionAuthority) (*state.ExecutionAuthority, string, error)
 	mu               sync.Mutex
+	draining         bool
 	engines          map[string]*plan.Engine
 	workers          map[string]chan struct{}
+	admissionCtx     context.Context
 	ctx              context.Context
 	wg               sync.WaitGroup
+}
+
+type drainingError struct{}
+
+func (drainingError) Error() string { return "service is shutting down and not accepting new runs" }
+func (drainingError) ProtocolError() (int, string, string) {
+	return http.StatusServiceUnavailable, "MUXLIO_SERVICE_DRAINING", "service is shutting down and not accepting new runs"
+}
+
+func (r *serverRunner) startDrain() {
+	r.mu.Lock()
+	r.draining = true
+	r.mu.Unlock()
+}
+
+func (r *serverRunner) isDraining() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.draining
 }
 
 func liveAuthorityCheckerFromGrants(loadGrants func() ([]api.AccessGrant, error)) func(callerID string, pinned *state.ExecutionAuthority) (*state.ExecutionAuthority, string, error) {
@@ -178,6 +199,9 @@ func (r *serverRunner) CreateWorkspacePlanRun(p *plan.Plan, input json.RawMessag
 }
 
 func (r *serverRunner) CreatePlanRun(p *plan.Plan, input json.RawMessage) (string, error) {
+	if r.isDraining() {
+		return "", drainingError{}
+	}
 	if c, ok := r.exec.(*api.Coordinator); ok {
 		if err := c.AuthorizePlanWorkspace(p, input); err != nil {
 			return "", err
@@ -185,16 +209,19 @@ func (r *serverRunner) CreatePlanRun(p *plan.Plan, input json.RawMessage) (strin
 	}
 	engine := plan.NewEngineWithStore(p, r.exec, r.store)
 	r.attachEnginePolicies(engine, state.SubmissionMetadata{})
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.draining {
+		return "", drainingError{}
+	}
 	runID, err := engine.CreateRun(input)
 	if err != nil {
 		return "", err
 	}
 	coordinatorlog.RunAccepted(runID, p.Name)
-	r.mu.Lock()
 	r.engines[runID] = engine
 	r.workers[runID] = make(chan struct{})
 	r.wg.Add(1)
-	r.mu.Unlock()
 	return runID, nil
 }
 
@@ -205,6 +232,9 @@ func (r *serverRunner) CreateIdempotentRun(p *plan.Plan, input json.RawMessage, 
 }
 
 func (r *serverRunner) createIdempotentRun(p *plan.Plan, input json.RawMessage, workspaceID, idempotencyKey string, metadata state.SubmissionMetadata) (string, bool, error) {
+	if r.isDraining() {
+		return "", false, drainingError{}
+	}
 	// Normalize: apply workspace authorization and compute the plan digest the
 	// same way CreateWorkspacePlanRun / CreatePlanRun would, so the binding is
 	// consistent regardless of whether a workspaceID is provided.
@@ -267,6 +297,11 @@ func (r *serverRunner) createIdempotentRun(p *plan.Plan, input json.RawMessage, 
 	// validation, and plan pinning happen exactly as in CreatePlanRun.
 	engine := plan.NewEngineWithStore(&pcopy, r.exec, r.store)
 	r.attachEnginePolicies(engine, metadata)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.draining {
+		return "", false, drainingError{}
+	}
 	runID, isDuplicate, err := engine.CreateRunIdempotent(rawInput, idempotencyKey, inputDigest)
 	if err != nil {
 		return "", false, err
@@ -275,11 +310,9 @@ func (r *serverRunner) createIdempotentRun(p *plan.Plan, input json.RawMessage, 
 		// Existing run returned without creating or running a duplicate.
 		return runID, true, nil
 	}
-	r.mu.Lock()
 	r.engines[runID] = engine
 	r.workers[runID] = make(chan struct{})
 	r.wg.Add(1)
-	r.mu.Unlock()
 	coordinatorlog.RunAccepted(runID, pcopy.Name)
 	return runID, false, nil
 }
@@ -291,6 +324,9 @@ func (r *serverRunner) CreateRegisteredRun(raw []byte, input json.RawMessage, wo
 }
 
 func (r *serverRunner) createRegisteredRun(raw []byte, input json.RawMessage, workspaceID, key string, metadata state.SubmissionMetadata) (string, bool, error) {
+	if r.isDraining() {
+		return "", false, drainingError{}
+	}
 	var p plan.Plan
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return "", false, err
@@ -331,15 +367,18 @@ func (r *serverRunner) createRegisteredRun(raw []byte, input json.RawMessage, wo
 	h := sha256.Sum256(input)
 	engine := plan.NewEngineWithStore(&p, r.exec, r.store)
 	r.attachEnginePolicies(engine, metadata)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.draining {
+		return "", false, drainingError{}
+	}
 	id, duplicate, err := engine.CreateRegisteredRun(raw, input, selected.WorkspaceID, key, hex.EncodeToString(h[:]))
 	if err != nil || duplicate {
 		return id, duplicate, err
 	}
-	r.mu.Lock()
 	r.engines[id] = engine
 	r.workers[id] = make(chan struct{})
 	r.wg.Add(1)
-	r.mu.Unlock()
 	coordinatorlog.RunAccepted(id, p.Name)
 	return id, false, nil
 }
@@ -365,6 +404,17 @@ func (r *serverRunner) StartPersistedRun(id string) error {
 	if err := p.VerifyDigest(); err != nil {
 		return err
 	}
+	// Persist a fork's explicit start request before attaching its engine.
+	// Created forks otherwise remain dormant across coordinator restarts.
+	if run.Fork != nil && run.State == plan.RunCreated {
+		changed, err := r.store.TransitionRunState(id, []string{plan.RunCreated}, plan.RunRunning)
+		if err != nil || !changed {
+			return err
+		}
+	}
+	if r.draining {
+		return nil // The persisted run will attach on the next startup.
+	}
 	engine := plan.NewEngineWithStore(&p, r.exec, r.store)
 	r.attachEnginePolicies(engine, run.SubmissionMetadata)
 	r.engines[id] = engine
@@ -376,10 +426,14 @@ func (r *serverRunner) StartPersistedRun(id string) error {
 }
 
 func (r *serverRunner) runSchedules() {
+	ctx := r.admissionCtx
+	if ctx == nil {
+		ctx = r.ctx
+	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		if r.ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
 		ids, err := r.store.TickSchedulesWithAuthority(time.Now().UTC(), r.scheduleLaunchAuthority)
@@ -387,12 +441,15 @@ func (r *serverRunner) runSchedules() {
 			fmt.Fprintln(os.Stderr, "schedule tick:", err)
 		}
 		for _, id := range ids {
+			if ctx.Err() != nil {
+				return
+			}
 			if err := r.StartPersistedRun(id); err != nil {
 				fmt.Fprintln(os.Stderr, "schedule launch:", err)
 			}
 		}
 		select {
-		case <-r.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
@@ -435,12 +492,10 @@ func (r *serverRunner) Run(runID string) error {
 	r.mu.Lock()
 	engine := r.engines[runID]
 	done := r.workers[runID]
+	draining := r.draining
 	r.mu.Unlock()
 	if engine == nil {
 		return errors.New("run engine not found")
-	}
-	if run, err := r.store.GetRun(runID); err == nil && run.State == plan.RunPaused {
-		engine.Pause()
 	}
 	defer r.wg.Done()
 	defer func() {
@@ -458,6 +513,12 @@ func (r *serverRunner) Run(runID string) error {
 		}
 		r.mu.Unlock()
 	}()
+	if draining {
+		return drainingError{}
+	}
+	if run, err := r.store.GetRun(runID); err == nil && run.State == plan.RunPaused {
+		engine.Pause()
+	}
 	if run, err := r.store.GetRun(runID); err == nil && run != nil && run.SubmissionMetadata.EnvironmentProfile != "" {
 		if c := r.Coordinator(); c != nil && c.EnvironmentManager != nil {
 			var env *state.ManagedEnvironment
@@ -472,7 +533,7 @@ func (r *serverRunner) Run(runID string) error {
 				_ = r.store.SetRunError(runID, provErr)
 				_, _ = r.store.TransitionRunState(runID, []string{plan.RunCreated, plan.RunRunning, plan.RunWaiting, plan.RunPaused}, plan.RunFailed)
 				if failedRun, gErr := r.store.GetRun(runID); gErr == nil && failedRun != nil {
-					_ = c.EnvironmentManager.OnRunTerminal(context.Background(), failedRun, 1)
+					_ = c.EnvironmentManager.OnRunTerminal(r.ctx, failedRun, 1)
 				}
 				return provErr
 			}
@@ -485,7 +546,7 @@ func (r *serverRunner) Run(runID string) error {
 	if run, err := r.store.GetRun(runID); err == nil && run != nil && run.SubmissionMetadata.EnvironmentProfile != "" {
 		if run.State == plan.RunSucceeded || run.State == plan.RunFailed || run.State == plan.RunCancelled {
 			if c := r.Coordinator(); c != nil && c.EnvironmentManager != nil {
-				_ = c.EnvironmentManager.OnRunTerminal(context.Background(), run, 1)
+				_ = c.EnvironmentManager.OnRunTerminal(r.ctx, run, 1)
 			}
 		}
 	}
@@ -525,6 +586,10 @@ func (r *serverRunner) ControlRun(runID, action string) error {
 			return errors.New("run state changed before pause could be applied")
 		}
 	case "resume":
+		if r.draining {
+			r.mu.Unlock()
+			return drainingError{}
+		}
 		if run.State != plan.RunPaused {
 			r.mu.Unlock()
 			return fmt.Errorf("cannot resume run in state %q", run.State)
@@ -578,6 +643,10 @@ func (r *serverRunner) ControlRun(runID, action string) error {
 			}
 		}
 	case "retry":
+		if r.draining {
+			r.mu.Unlock()
+			return drainingError{}
+		}
 		if run.State != plan.RunFailed && run.State != plan.RunCancelled {
 			r.mu.Unlock()
 			return fmt.Errorf("cannot retry run in state %q; only failed or cancelled runs can be retried", run.State)
@@ -664,10 +733,22 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		}
 	}
 
+	drainDeadline := defaultShutdownGracePeriod
+	if config != nil {
+		drainDeadline = config.drainDeadline()
+	}
 	coordinator := api.NewCoordinator(store)
-	ctx, stop := context.WithCancel(context.Background())
-	defer stop()
-	coordinator.Context = ctx
+	if err := coordinator.InitializationError(); err != nil {
+		fmt.Fprintln(os.Stderr, "error: initializing coordinator:", err)
+		return 1
+	}
+	admissionCtx, stopAdmission := context.WithCancel(context.Background())
+	defer stopAdmission()
+	execCtx, stopExec := context.WithCancel(context.Background())
+	defer stopExec()
+	workerCtx, stopWorker := context.WithCancel(context.Background())
+	defer stopWorker()
+	coordinator.Context = execCtx
 	if config != nil {
 		coordinator.Workspaces = config.Workspaces
 		coordinator.Workspace = config.Workspace
@@ -702,7 +783,7 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		coordinator.ProtectedProfiles = config.ProtectedProfiles
 	}
 	coordinator.Artifacts = artifactDriver
-	runner := &serverRunner{store: store, exec: coordinator, artifacts: artifactDriver, engines: make(map[string]*plan.Engine), workers: make(map[string]chan struct{}), ctx: ctx}
+	runner := &serverRunner{store: store, exec: coordinator, artifacts: artifactDriver, engines: make(map[string]*plan.Engine), workers: make(map[string]chan struct{}), admissionCtx: admissionCtx, ctx: execCtx}
 	coordinator.EnvironmentManager = &environments.Manager{
 		Store:             store,
 		Provider:          &environments.SBXProvider{},
@@ -712,7 +793,7 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		UnbindWorkspace:   coordinator.UnbindDynamicWorkspace,
 		CancelEngine:      runner.interruptEngine,
 	}
-	_ = coordinator.EnvironmentManager.ReconcileAll(ctx)
+	_ = coordinator.EnvironmentManager.ReconcileAll(admissionCtx)
 	recovered, err := plan.RecoverRuns(store, coordinator)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error: recover:", err)
@@ -848,14 +929,14 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 	subscriptionsDone := make(chan struct{})
 	go func() {
 		defer close(subscriptionsDone)
-		(&subscription.Dispatcher{Store: store, Events: store}).Run(ctx)
+		(&subscription.Dispatcher{Store: store, Events: store}).Run(admissionCtx)
 	}()
 	schedulesDone := make(chan struct{})
 	go func() { defer close(schedulesDone); runner.runSchedules() }()
 	retentionDone := make(chan struct{})
 	go func() {
 		defer close(retentionDone)
-		runRetentionMaintenance(ctx, store, artifactDriver, dataDir, &maintenanceGate)
+		runRetentionMaintenance(admissionCtx, store, artifactDriver, dataDir, &maintenanceGate)
 	}()
 	envReconcileDone := make(chan struct{})
 	go func() {
@@ -864,18 +945,19 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-admissionCtx.Done():
 				return
 			case <-ticker.C:
-				_ = coordinator.EnvironmentManager.ReconcileAll(ctx)
-				_ = api.ReconcileArtifactTransfers(ctx, store, artifactDriver)
+				_ = coordinator.EnvironmentManager.ReconcileAll(admissionCtx)
+				_ = api.ReconcileArtifactTransfers(admissionCtx, store, artifactDriver)
 			}
 		}
 	}()
 	workerDone := make(chan struct{})
+	forceWorker := make(chan struct{})
 	if config != nil {
 		executor := workers.NewScriptExecutor(config.Adapters, filepath.Join(dataDir, "work"))
-		executor.Context = ctx
+		executor.Context = context.Background()
 		executor.Workspaces = config.Workspaces
 		executor.Workspace = config.Workspace
 		executor.AgentHome = config.AgentHome
@@ -892,7 +974,7 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		}
 		caps := make([]workers.RemoteCapability, 0, len(config.Capabilities))
 		for _, name := range config.Capabilities {
-			report := executor.Probe(ctx, name)
+			report := executor.Probe(admissionCtx, name)
 			descriptor, _ := executor.Descriptor(name)
 			capability := workers.RemoteCapability{Name: name, Contract: descriptor, Readiness: &report}
 			if descriptor != nil {
@@ -909,16 +991,18 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 			backoff := time.Second
 			const maxBackoff = 30 * time.Second
 			for {
-				if ctx.Err() != nil {
+				if workerCtx.Err() != nil || admissionCtx.Err() != nil {
 					return
 				}
-				err := workers.RunRemoteWorker(ctx, workers.RemoteWorkerConfig{CoordinatorURL: workerURL, WorkerID: "local", Labels: isolationLabels, Capacity: config.WorkerCapacity, CapacityLimit: func() int { return config.WorkerCapacity }, Capabilities: caps, Token: workerToken, WorkBase: filepath.Join(dataDir, "work"), Workspace: config.Workspace, Workspaces: config.Workspaces}, executor)
-				if err == nil || ctx.Err() != nil {
+				err := workers.RunRemoteWorker(workerCtx, workers.RemoteWorkerConfig{CoordinatorURL: workerURL, WorkerID: "local", Labels: isolationLabels, Capacity: config.WorkerCapacity, CapacityLimit: func() int { return config.WorkerCapacity }, Capabilities: caps, Token: workerToken, WorkBase: filepath.Join(dataDir, "work"), Workspace: config.Workspace, Workspaces: config.Workspaces, ShutdownGracePeriod: drainDeadline, ForceStop: forceWorker}, executor)
+				if err == nil || workerCtx.Err() != nil || admissionCtx.Err() != nil {
 					return
 				}
 				fmt.Fprintf(os.Stderr, "local worker stopped: %v; restarting in %s\n", err, backoff)
 				select {
-				case <-ctx.Done():
+				case <-workerCtx.Done():
+					return
+				case <-admissionCtx.Done():
 					return
 				case <-time.After(backoff):
 				}
@@ -966,31 +1050,96 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 			code = 1
 		}
 	}
-	stop()
-	<-envReconcileDone
-	<-retentionDone
-	<-schedulesDone
-	<-subscriptionsDone
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if mcpServer != nil {
-		if err := mcpServer.Shutdown(shutdownCtx); err != nil {
-			_ = mcpServer.Close()
-			code = 1
+	// Fence dispatch admission before starting the worker's grace period.
+	deadline := time.Now().Add(drainDeadline)
+	coordinator.StartDrain()
+	runner.startDrain()
+	stopAdmission()
+	stopWorker()
+
+	graceful := true
+	workerStopped := workerDone
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+drain:
+	for {
+		select {
+		case <-workerStopped:
+			workerStopped = nil
+		default:
+		}
+		active, err := store.HasActiveAssignments()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "checking active assignments:", err)
+			graceful = false
+			break
+		}
+		if !active && (workerStopped == nil || drainDeadline == 0) {
+			break
+		}
+		select {
+		case <-workerStopped:
+			workerStopped = nil
+		case <-ticker.C:
+		case <-timer.C:
+			graceful = false
+			break drain
+		case <-quit:
+			graceful = false
+			break drain
 		}
 	}
-	servers.shutdown(shutdownCtx)
-	select {
-	case <-workerDone:
-	case <-shutdownCtx.Done():
-		return 1
-	}
+
+	// Stop engines at their durable checkpoints. All teardown shares one
+	// bounded window and never waits for the rest of a workflow.
+	stopExec()
+	close(forceWorker)
+	teardownCtx, cancelTeardown := context.WithTimeout(context.Background(), shutdownTeardownTimeout)
+	defer cancelTeardown()
+	drained := graceful
+	listenersDone := make(chan struct{})
+	go func() {
+		defer close(listenersDone)
+		if drained {
+			servers.shutdown(teardownCtx)
+		} else {
+			_ = servers.httpSrv.Close()
+			if servers.tlsSrv != nil {
+				_ = servers.tlsSrv.Close()
+			}
+		}
+		if mcpServer != nil {
+			_ = mcpServer.Shutdown(teardownCtx)
+		}
+	}()
 	enginesDone := make(chan struct{})
 	go func() { runner.wg.Wait(); close(enginesDone) }()
-	select {
-	case <-enginesDone:
-	case <-shutdownCtx.Done():
-		return 1
+	for _, done := range []<-chan struct{}{listenersDone, workerDone, enginesDone, envReconcileDone, retentionDone, schedulesDone, subscriptionsDone} {
+		select {
+		case <-done:
+		case <-teardownCtx.Done():
+			graceful = false
+		}
+	}
+	if teardownCtx.Err() != nil {
+		graceful = false
+	}
+	if config != nil {
+		writeServiceShutdownStatus(dataDir, graceful)
+	}
+
+	if !graceful {
+		code = 1
+	}
+	if jsonOut {
+		out, _ := json.Marshal(map[string]any{"status": "stopped", "graceful": graceful, "forced": !graceful})
+		fmt.Println(string(out))
+	} else if graceful {
+		fmt.Println("shutdown complete (graceful)")
+	} else {
+		fmt.Fprintln(os.Stderr, "shutdown complete (forced)")
 	}
 	return code
 }

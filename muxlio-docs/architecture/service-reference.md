@@ -55,6 +55,7 @@ cat > "$HOME/.muxlio/config.json" <<EOF
   "workspace": "$HOME/.muxlio/workspaces/overnight",
   "capabilities": ["agent/a2a", "agent/acp", "agent/antigravity", "agent/claude", "agent/codex", "agent/cursor", "agent/kiro", "command"],
   "attemptTimeoutSeconds": 600,
+  "shutdownGracePeriodSeconds": 10,
   "workerCapacity": 1,
   "executors": {"agent/kiro": {"timeoutSeconds": 3600}},
   "mcp": {"listen": "127.0.0.1:7602"}
@@ -74,6 +75,17 @@ that capability; explicit workflow timeouts can still impose a shorter limit.
 Set `mcp` to `null` to disable it. See [MCP configuration](mcp-reference.md#network-transport-streamable-http)
 for TLS, separate listener credentials, and client setup. Prefer loopback with
 SSH forwarding; use MCP TLS or an authenticated TLS gateway for remote access.
+
+### Service shutdown and restart
+
+Set `shutdownGracePeriodSeconds` to control how long stop and restart allow
+claimed work to finish. The default is 10 seconds. During that window the
+coordinator stops admitting new executions and accepts worker heartbeats,
+completions, accounting, and artifact transfers. A second shutdown signal ends
+the drain early. Stop and restart report whether the drain was graceful or
+forced. On startup, runs continue from durable checkpoints. If a lost operation
+may have applied an external effect, inspect and resolve its attempt before
+retrying the same run.
 
 ### Service worker capacity
 

@@ -114,6 +114,149 @@ func TestQueuedDispatchResumesAfterCoordinatorRestart(t *testing.T) {
 	}
 }
 
+func TestRestartAndRetryPreserveMixedParallelDispatches(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mixed.db")
+	store := lifecycleOpen(t, path)
+	c := api.NewCoordinator(store)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	concurrency := 4
+	p := &plan.Plan{IRVersion: "1.0", Name: "mixed", Root: "root", Subgraphs: map[string]plan.Subgraph{
+		"root": {Nodes: []plan.Node{{ID: "fanout", Kind: plan.KindMap, BodyRef: "body", Concurrency: &concurrency, Items: &plan.Expr{Op: "literal", Value: json.RawMessage(`[0,1,2,3]`)}}}},
+		"body": {Nodes: []plan.Node{{ID: "work", Kind: plan.KindExecute, Executor: "test/echo", WorkspaceMode: "empty", Retry: &plan.RetryPolicy{Effect: "manual"}}}},
+	}}
+	engine, id := createReconciliationRun(t, p, store, c)
+	engine.Context = ctx
+	register := func(c *api.Coordinator) {
+		t.Helper()
+		if _, err := c.Register(api.WorkerRegistration{WorkerID: "worker", Capacity: 4, Capabilities: []api.WorkerCapability{{Name: "test/echo"}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claim := func(c *api.Coordinator) *api.WorkerAssignment {
+		t.Helper()
+		var a *api.WorkerAssignment
+		lifecycleWait(t, "assignment", func() bool {
+			var err error
+			a, err = c.NextAssignment("worker")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return a != nil
+		})
+		return a
+	}
+	complete := func(c *api.Coordinator, a *api.WorkerAssignment) {
+		t.Helper()
+		if err := c.Complete("worker", api.WorkerCompletion{
+			AssignmentID: a.AssignmentID, RunID: a.RunID, ActivationID: a.ActivationID,
+			AttemptID: a.AttemptID, CoordinatorEpoch: a.CoordinatorEpoch, Generation: a.Generation, State: "succeeded",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	register(c)
+	finished := make(chan error, 1)
+	go func() { finished <- engine.Run(id) }()
+	committed, uncertain, failed := claim(c), claim(c), claim(c)
+	lifecycleWait(t, "all child dispatches to exist", func() bool {
+		attempts, err := store.ListExecutionAttempts(id, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(attempts) == 4
+	})
+	cancel()
+	select {
+	case err := <-finished:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("interrupted run returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("interrupted run did not stop")
+	}
+
+	// Commit one result after the interpreter has stopped, before its
+	// activation checkpoint. Leave a second claimed, a third failed and
+	// a fourth pending when the coordinator epoch changes.
+	complete(c, committed)
+	complete(c, failed)
+	if err := store.SetActivationError(failed.ActivationID, errors.New("confirmed activation failure")); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := store.ListExecutionAttempts(id, failed.ActivationID)
+	if err != nil || len(attempts) != 1 {
+		t.Fatalf("failed child attempts: %+v, %v", attempts, err)
+	}
+	attempts[0].State = "failed"
+	if err := store.RecordExecutionAttempt(attempts[0]); err != nil {
+		t.Fatal(err)
+	}
+	var pending state.ExecutionAttempt
+	activations, err := store.ListActivations(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, act := range activations {
+		if act.NodeID != "work" || act.ID == committed.ActivationID || act.ID == uncertain.ActivationID || act.ID == failed.ActivationID {
+			continue
+		}
+		pendingAttempts, err := store.ListExecutionAttempts(id, act.ID)
+		if err != nil || len(pendingAttempts) != 1 {
+			t.Fatalf("pending child attempts: %+v, %v", pendingAttempts, err)
+		}
+		pending = pendingAttempts[0]
+	}
+	if ok, err := store.UnclaimedDispatch(pending.ActivationID); err != nil || !ok {
+		t.Fatalf("missing unclaimed dispatch: %v, %v", ok, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store = lifecycleOpen(t, path)
+	c = api.NewCoordinator(store)
+	if _, err := plan.RecoverRuns(store, c); err != nil {
+		t.Fatal(err)
+	}
+	engine = plan.NewEngineWithStore(nil, c, store)
+	if err := engine.Retry(id); err == nil {
+		t.Fatal("retry accepted without explicit resolution")
+	}
+	if err := store.ResolveExecutionAttempt(id, uncertain.AttemptID, state.AttemptResolution{
+		Outcome: "not-applied", Reason: "verified that the old operation cannot commit",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Retry(id); err != nil {
+		t.Fatal(err)
+	}
+	// The committed result and original pending attempt must survive retry.
+	register(c)
+	runCtx, stopRun := context.WithTimeout(context.Background(), 6*time.Second)
+	defer stopRun()
+	engine.Context = runCtx
+	go func() { finished <- engine.Run(id) }()
+	seen := map[string]string{}
+	for range 3 {
+		a := claim(c)
+		seen[a.ActivationID] = a.AttemptID
+		complete(c, a)
+	}
+	if seen[pending.ActivationID] != pending.ID || seen[failed.ActivationID] == "" || seen[failed.ActivationID] == failed.AttemptID ||
+		seen[uncertain.ActivationID] == "" || seen[uncertain.ActivationID] == uncertain.AttemptID {
+		t.Fatalf("retry dispatched unexpected attempts: %v", seen)
+	}
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+	run, err := store.GetRun(id)
+	if err != nil || run.State != plan.RunSucceeded {
+		t.Fatalf("original run did not succeed: %+v, %v", run, err)
+	}
+}
+
 func TestRunSurvivesCoordinatorRestart(t *testing.T) {
 	p := &plan.Plan{
 		IRVersion: "1.0",
@@ -539,12 +682,17 @@ func TestUncertainExecuteContextCancelStopsWait(t *testing.T) {
 
 	eng2 := engines[runID]
 	eng2.Context = ctx2
+	eng2.Pause()
 
 	done2 := make(chan error, 1)
 	go func() { done2 <- eng2.Run(runID) }()
 
-	// Give the engine a moment to enter the uncertain-wait poll loop.
-	time.Sleep(200 * time.Millisecond)
+	// A recovered ambiguous attempt is held even if the run is paused before
+	// its interpreter enters the activation. Shutdown must interrupt the pause.
+	attempts, err := st2.ListExecutionAttempts(runID, a1.ActivationID)
+	if err != nil || len(attempts) != 1 || attempts[0].AwaitReconciliationReason == "" {
+		t.Fatalf("missing reconciliation hold: %+v, %v", attempts, err)
+	}
 
 	// Cancel the context — the engine must stop promptly.
 	cancel2()

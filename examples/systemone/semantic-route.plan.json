@@ -1,18 +1,11 @@
 {
-  "digest": "sha256:3baa8758675ad4967735010a67b4019710d75ff657cb98d3738095b145947063",
+  "digest": "sha256:dd5c05ac0659207c82ae9ff89a229301c532945a416d9705a1a9fb9e677d8fe5",
   "inputSchema": {
     "type": "object",
     "properties": {
       "text": {
         "type": "string",
         "minLength": 1
-      },
-      "provider": {
-        "type": "string",
-        "default": "ollama"
-      },
-      "model": {
-        "type": "string"
       }
     },
     "required": [

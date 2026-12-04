@@ -1647,6 +1647,15 @@ func (s *Store) GetLogChunkPage(runID, activationID string, offset, limit int) (
 	return chunks, rows.Err()
 }
 
+// HasActiveAssignments reports whether any claimed worker execution still holds a live lease.
+func (s *Store) HasActiveAssignments() (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var active bool
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM assignments WHERE state='active' AND lease_until>?)`, leaseTimestamp(time.Now())).Scan(&active)
+	return active, err
+}
+
 func (s *Store) ListAssignments(runID string) ([]state.Assignment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2306,19 +2315,24 @@ func (s *Store) RetryRun(id string) error {
 		}
 		return fmt.Errorf("run has attempts awaiting reconciliation; resolve their external outcomes before retrying")
 	}
-	rows, err := tx.Query(`SELECT id, node_id, scope_path_json FROM activations WHERE run_id=? AND state!='succeeded'`, id)
+	rows, err := tx.Query(`SELECT id, node_id, scope_path_json,
+		EXISTS (SELECT 1 FROM dispatches d JOIN execution_attempts e ON e.id=d.attempt_id
+		        WHERE d.activation_id=activations.id AND (e.state='detached' OR (e.state IN ('queued','running')
+		        AND (d.state='pending' OR EXISTS (SELECT 1 FROM worker_results w WHERE w.attempt_id=d.attempt_id)))))
+		FROM activations WHERE run_id=? AND state!='succeeded'`, id)
 	if err != nil {
 		return err
 	}
 	type queuedActivation struct {
-		id, node string
-		scope    []string
+		id, node     string
+		scope        []string
+		keepDispatch bool
 	}
 	var queued []queuedActivation
 	for rows.Next() {
 		var a queuedActivation
 		var scopeJSON string
-		if err := rows.Scan(&a.id, &a.node, &scopeJSON); err != nil {
+		if err := rows.Scan(&a.id, &a.node, &scopeJSON, &a.keepDispatch); err != nil {
 			rows.Close()
 			return err
 		}
@@ -2378,16 +2392,20 @@ func (s *Store) RetryRun(id string) error {
 			return err
 		}
 	}
-	if len(queued) > 0 {
-		activationIDs := make([]string, len(queued))
-		for i, a := range queued {
-			activationIDs[i] = a.id
+	var reset []string
+	for _, a := range queued {
+		if a.keepDispatch {
+			continue
 		}
-		if err := retryClearWork(tx, id, activationIDs); err != nil {
+		reset = append(reset, a.id)
+		if _, err := tx.Exec(`UPDATE activations SET attempt_base=MAX(attempt_base, COALESCE((SELECT MAX(retry_number) FROM execution_attempts WHERE activation_id=?),0)) WHERE id=?`, a.id, a.id); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE activations SET state='queued', error='', attempt_base=MAX(attempt_base, COALESCE((SELECT MAX(retry_number) FROM execution_attempts WHERE activation_id=activations.id),0)) WHERE run_id=? AND state!='succeeded'`, id); err != nil {
+	if err := retryClearWork(tx, id, reset); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE activations SET state='queued', error='' WHERE run_id=? AND state!='succeeded'`, id); err != nil {
 		return err
 	}
 	for _, a := range queued {
@@ -2436,7 +2454,12 @@ func retryClearWork(tx *sql.Tx, runID string, activationIDs []string) error {
 // uncertain and whose effect is not replay-safe as awaiting reconciliation.
 // Retrying them under a new attempt identity could repeat an external effect.
 func holdUncertainAttempts(tx *sql.Tx, runID string) (bool, error) {
-	rows, err := tx.Query(`SELECT e.id,e.activation_id,e.effect,e.idempotency_key FROM execution_attempts e JOIN assignments a ON a.attempt_id=e.id AND a.activation_id=e.activation_id WHERE e.run_id=? AND a.state='uncertain' AND e.state NOT IN ('succeeded','failed','cancelled','resolved')`, runID)
+	rows, err := tx.Query(`SELECT e.id,e.activation_id,e.effect,e.idempotency_key,d.request_json
+		FROM execution_attempts e JOIN assignments a ON a.attempt_id=e.id AND a.activation_id=e.activation_id
+		LEFT JOIN dispatches d ON d.attempt_id=e.id
+		WHERE e.run_id=? AND a.state='uncertain'
+		AND e.state NOT IN ('succeeded','failed','cancelled','resolved','detached')
+		AND NOT EXISTS (SELECT 1 FROM worker_results w WHERE w.attempt_id=e.id)`, runID)
 	if err != nil {
 		return false, err
 	}
@@ -2445,11 +2468,14 @@ func holdUncertainAttempts(tx *sql.Tx, runID string) (bool, error) {
 	for rows.Next() {
 		var a heldAttempt
 		var effect, key string
-		if err := rows.Scan(&a.id, &a.activationID, &effect, &key); err != nil {
+		var raw sql.NullString
+		if err := rows.Scan(&a.id, &a.activationID, &effect, &key, &raw); err != nil {
 			rows.Close()
 			return false, err
 		}
-		if !state.ReplaySafeEffect(effect, key) {
+		var req workers.ExecuteRequest
+		valid := !raw.Valid || decodePersistedValue(raw.String, &req) == nil
+		if !valid || req.Session != nil || len(workers.ExclusiveDispatchKeys(req)) > 0 || !state.ReplaySafeEffect(effect, key) {
 			held = append(held, a)
 		}
 	}

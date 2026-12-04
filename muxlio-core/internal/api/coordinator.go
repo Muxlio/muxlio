@@ -56,6 +56,7 @@ type Coordinator struct {
 	// Serialize registration with heartbeat snapshots so a late heartbeat cannot
 	// restore a replaced process identity or overwrite its capacity.
 	workerMu             sync.Mutex
+	draining             bool
 	dynamicWsMu          sync.RWMutex
 	dynamicWorkspaces    workers.WorkspaceRegistry
 	Workspaces           workers.WorkspaceRegistry
@@ -81,6 +82,9 @@ func NewCoordinator(store state.Store) *Coordinator {
 	}
 	return c
 }
+
+// InitializationError reports a failure to establish the coordinator epoch.
+func (c *Coordinator) InitializationError() error { return c.initErr }
 
 func (c *Coordinator) enrollmentStore() state.WorkerEnrollmentStore {
 	if c == nil || c.store == nil {
@@ -226,6 +230,14 @@ func (c *Coordinator) heartbeatCommands(workerID string, active []string, leases
 	return commands, nil
 }
 
+// StartDrain stops new dispatch claims while allowing already admitted work
+// to finish and report completions.
+func (c *Coordinator) StartDrain() {
+	c.workerMu.Lock()
+	defer c.workerMu.Unlock()
+	c.draining = true
+}
+
 func (c *Coordinator) NextAssignment(workerID string) (*WorkerAssignment, error) {
 	return c.NextAssignmentForInstance(workerID, "")
 }
@@ -235,6 +247,9 @@ func (c *Coordinator) NextAssignment(workerID string) (*WorkerAssignment, error)
 func (c *Coordinator) NextAssignmentForInstance(workerID, instanceID string) (*WorkerAssignment, error) {
 	c.workerMu.Lock()
 	defer c.workerMu.Unlock()
+	if c.draining {
+		return nil, nil
+	}
 	if c.store == nil {
 		return nil, errors.New("worker dispatch storage unavailable")
 	}
@@ -713,38 +728,41 @@ func (c *Coordinator) Execute(req workers.ExecuteRequest) (workers.ExecuteResult
 		return workers.ExecuteResult{}, err
 	}
 	reattaching := persistedRequest != nil
-	guarded, err = c.authorizeDispatchWorkspace(guarded, !reattaching)
-	if err != nil {
-		return workers.ExecuteResult{}, err
-	}
-	if workers.IsAnyAgent(guarded.Executor) {
-		if err := c.prepareAgentSelection(&guarded, reattaching); err != nil {
+	if reattaching {
+		// Follow the admitted request and its original queue deadline. Workspace
+		// preparation and availability checks apply to new dispatches.
+		guarded = *persistedRequest
+		if guarded.QueueDeadline != nil {
+			req.QueueDeadline = guarded.QueueDeadline
+		} else {
+			guarded.QueueDeadline = req.QueueDeadline
+		}
+	} else {
+		guarded, err = c.authorizeDispatchWorkspace(guarded, true)
+		if err != nil {
 			return workers.ExecuteResult{}, err
 		}
-	}
-	guarded.TraceContext = telemetry.Inject(ctx)
-	queuedAt := time.Now()
-	guarded.QueuedAt = &queuedAt
-	guarded = workers.PrepareRemoteDispatch(guarded)
-	guarded = workers.StripInlineArtifactBytes(guarded)
-	if guarded.Session != nil && guarded.Session.Mode == "resume" {
-		s := c.store
-		// Reuse the persisted batch on recovery; newly accepted input waits for the
-		// next turn instead of changing an already dispatched attempt.
-		q, queueErr := s.GetSessionQueue(req.RunID, guarded.Session.Handle.ID)
-		if queueErr != nil && !errors.Is(queueErr, state.ErrSessionQueueNotFound) {
-			return workers.ExecuteResult{}, queueErr
+		if workers.IsAnyAgent(guarded.Executor) {
+			if err := c.prepareAgentSelection(&guarded, false); err != nil {
+				return workers.ExecuteResult{}, err
+			}
 		}
-		if q != nil && !q.Handle.Equal(*guarded.Session.Handle) {
-			return workers.ExecuteResult{}, errors.New("session queue identity conflict")
-		}
-		prior, lookupErr := c.assignmentRequest(req.AttemptID)
-		if lookupErr != nil {
-			return workers.ExecuteResult{}, lookupErr
-		}
-		if prior != nil {
-			guarded.SessionInputs = prior.SessionInputs
-		} else {
+		guarded.TraceContext = telemetry.Inject(ctx)
+		queuedAt := time.Now()
+		guarded.QueuedAt = &queuedAt
+		guarded = workers.PrepareRemoteDispatch(guarded)
+		guarded = workers.StripInlineArtifactBytes(guarded)
+		if guarded.Session != nil && guarded.Session.Mode == "resume" {
+			s := c.store
+			// Reuse the persisted batch on recovery; newly accepted input waits for the
+			// next turn instead of changing an already dispatched attempt.
+			q, queueErr := s.GetSessionQueue(req.RunID, guarded.Session.Handle.ID)
+			if queueErr != nil && !errors.Is(queueErr, state.ErrSessionQueueNotFound) {
+				return workers.ExecuteResult{}, queueErr
+			}
+			if q != nil && !q.Handle.Equal(*guarded.Session.Handle) {
+				return workers.ExecuteResult{}, errors.New("session queue identity conflict")
+			}
 			inputs, inputErr := state.BoundaryInputs(s, req.RunID, guarded.Session.Handle.ID, req.AttemptID)
 			if inputErr != nil && !errors.Is(inputErr, state.ErrSessionQueueNotFound) {
 				return workers.ExecuteResult{}, inputErr
@@ -859,14 +877,10 @@ func (c *Coordinator) Execute(req workers.ExecuteRequest) (workers.ExecuteResult
 	if err != nil {
 		return workers.ExecuteResult{}, err
 	}
-	if uncertain && (req.Effect != "" || req.Session != nil) && req.Action != "reconcile" {
+	if uncertain && (req.Effect != "" || req.Session != nil || len(workers.ExclusiveDispatchKeys(req)) > 0) && req.Action != "reconcile" {
 		return handleUncertain()
 	}
-	// If the previous attempt has an uncertain or expired assignment, do NOT
-	// enqueue a new dispatch — the worker may have already performed the side
-	// effect. Instead, poll until the worker reconnects and delivers its result
-	// or the context is cancelled. This satisfies the durable-resume contract:
-	// the engine waits for reconciliation without replaying effectful work.
+	// An uncertain dispatch remains held until reconciliation or context cancellation.
 	if (req.Action == "reconcile" || (req.Session != nil && req.Session.Mode == "create")) && !reattaching {
 		candidates, err := c.store.ListWorkers(time.Now().Add(-c.heartbeat))
 		if err != nil {
@@ -949,7 +963,7 @@ func (c *Coordinator) Execute(req workers.ExecuteRequest) (workers.ExecuteResult
 				return workers.ExecuteResult{}, err
 			}
 			if stillUncertain {
-				if (req.Effect != "" || req.Session != nil) && req.Action != "reconcile" {
+				if (req.Effect != "" || req.Session != nil || len(workers.ExclusiveDispatchKeys(req)) > 0) && req.Action != "reconcile" {
 					return handleUncertain()
 				}
 				// Worker may already have run the step; wait for reconciliation.
