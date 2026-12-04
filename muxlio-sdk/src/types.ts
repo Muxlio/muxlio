@@ -84,6 +84,8 @@ export type SessionPolicy = 'reuse' | 'required' | 'fresh';
 
 export interface ExecutorRequirements {
   environment?: EnvironmentManifest;
+  /** Concrete executor names that may not run this task, including on retry. */
+  excludedExecutors?: string[];
   executorVersion?: string;
   contractVersion?: string;
   requiredCapabilities?: Record<string, string>;

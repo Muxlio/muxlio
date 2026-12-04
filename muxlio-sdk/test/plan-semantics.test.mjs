@@ -69,3 +69,21 @@ test('defineWorkflow matches workflow requiredExecutors ordering', () => {
   }).plan.requiredExecutors;
   assert.deepEqual(symbolic, builder);
 });
+
+test('executor exclusions compile identically through task and builder APIs', () => {
+  const opts = { executor: 'agent/any', excludedExecutors: ['agent/excluded'] };
+  const symbolic = workflow('executor-exclusions', {
+    build: ({ step }) => {
+      step('work', task(opts), {});
+    },
+  }).plan;
+  const builder = defineWorkflow({
+    name: 'executor-exclusions',
+    build: (g) => {
+      g.execute('work', opts);
+    },
+  }).plan;
+  assert.deepEqual(symbolic.subgraphs.root.nodes[0].excludedExecutors, ['agent/excluded']);
+  assert.deepEqual(symbolic.requiredExecutors, ['agent/any']);
+  assert.equal(builder.digest, symbolic.digest);
+});

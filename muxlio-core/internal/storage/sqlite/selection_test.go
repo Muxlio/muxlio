@@ -74,6 +74,24 @@ func TestAnyAdmissionPrefersFreeWorkerOverDiversity(t *testing.T) {
 	}
 }
 
+func TestAnyAdmissionRespectsTaskExclusions(t *testing.T) {
+	s := openTemp(t)
+	selectionRun(t, s)
+	selectionWorker(t, s, "worker-a", 1, "agent/a")
+	selectionWorker(t, s, "worker-b", 1, "agent/b")
+	selectionDispatch(t, s, "filtered", workers.ExecuteRequest{ExcludedExecutors: []string{"agent/a"}})
+	if d, _ := admissionClaim(t, s, "worker-a"); d != nil {
+		t.Fatalf("excluded executor claimed the task: %+v", d)
+	}
+	if d, _ := admissionClaim(t, s, "worker-b"); d == nil || d.Executor != "agent/b" {
+		t.Fatalf("expected eligible worker to claim the task: %+v", d)
+	}
+	selectionDispatch(t, s, "unfiltered", workers.ExecuteRequest{})
+	if d, _ := admissionClaim(t, s, "worker-a"); d == nil || d.Executor != "agent/a" {
+		t.Fatalf("exclusion leaked into a different task: %+v", d)
+	}
+}
+
 func TestAnyAdmissionUsesPollingWorkerForSelectedAgent(t *testing.T) {
 	s := openTemp(t)
 	selectionRun(t, s)

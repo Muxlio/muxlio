@@ -156,6 +156,11 @@ func (e *Engine) prepareProtectedInvocation(
 			"Fix the operator protected profile configuration.", runID, subgraph, node.ID)
 	}
 	norm := prof.Normalized()
+	if req.ExcludesExecutor(norm.Executor) {
+		return nil, protectedDiag("MUXLIO_EXCLUDED_EXECUTOR",
+			fmt.Sprintf("this task excludes the executor %q configured by the protected profile", norm.Executor),
+			"Use a protected profile with an eligible executor or update excludedExecutors.", runID, subgraph, node.ID)
+	}
 	profRev := norm.Revision()
 
 	// 1. Caller & workflow version authorization (F08 + F12) BEFORE credentials/quota/dispatch!

@@ -26,6 +26,13 @@ work, with the same workspace, version, capability and execution-policy checks
 as an explicitly named executor. Required policy allowlists must name the
 concrete agents they permit.
 
+Set `excludedExecutors` on a task or template step to make specific executor
+capability names ineligible, including on retries. Preflight checks for
+eligible workers, and plan validation rejects explicitly naming an excluded
+executor as the primary or a fallback. With a managed session, `reuse` can
+start a new conversation on an eligible executor, while `required` reports an
+incompatible session if its executor is excluded.
+
 The coordinator chooses an agent when it reserves execution capacity, using
 current worker, executor and shared admission limits. It prefers immediately
 available capacity, then a different agent from the step's dependencies, then
@@ -47,11 +54,16 @@ domain, and resumed sessions retain their original agent and owner.
 The concrete choice is persisted atomically with admission, before worker
 dispatch, and recovery reuses it. Direct local runs use active attempts in the
 run for load and serialize selection with attempt admission. If no agent
-qualifies, selection fails with a clear error. Selection does not rank agents
-by quality, cost or speed.
+qualifies, the attempt fails as unavailable. The task can try a configured
+fallback when its retry policy permits another attempt. Selection does not
+rank agents by quality, cost or speed.
 
 ```ts
-const review = task({ executor: 'any', task: 'Review the supplied changes.' });
+const review = task({
+  executor: 'agent/any',
+  excludedExecutors: ['agent/example'],
+  task: 'Review the supplied changes.',
+});
 ```
 
 ## Summarize and verify a museum guide

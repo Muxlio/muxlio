@@ -476,6 +476,7 @@ class IRBuilder implements BuildContext {
       retry: opts.retry,
     };
     if (opts.fallbackExecutors?.length) node.fallbackExecutors = opts.fallbackExecutors;
+    if (opts.excludedExecutors?.length) node.excludedExecutors = opts.excludedExecutors;
     if (opts.inputs && Object.keys(opts.inputs).length > 0) node.inputs = opts.inputs;
     if (opts.outputs && Object.keys(opts.outputs).length > 0) node.outputs = opts.outputs;
     this.nodes.push(node);

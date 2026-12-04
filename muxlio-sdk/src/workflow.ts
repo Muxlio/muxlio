@@ -823,6 +823,7 @@ function compileStepExecute<TOutputs extends TaskOutputSchema>(
     retry: def.retry,
   };
   if (def.fallbackExecutors?.length) node.fallbackExecutors = def.fallbackExecutors;
+  if (def.excludedExecutors?.length) node.excludedExecutors = def.excludedExecutors;
 
   state.activeNodes.push(node);
   return createStepProxy(id, Object.keys(outputs)) as StepResult<TOutputs>;

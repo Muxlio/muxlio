@@ -792,6 +792,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		Context:              parent,
 		LifetimeContext:      e.Context,
 		Executor:             node.Executor,
+		ExcludedExecutors:    node.ExcludedExecutors,
 		ExecutorVersion:      node.ExecutorVersion,
 		Environment:          node.Environment,
 		ContractVersion:      node.ContractVersion,

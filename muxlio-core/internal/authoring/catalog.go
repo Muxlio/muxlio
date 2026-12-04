@@ -20,10 +20,11 @@ type WorkflowTemplate struct {
 }
 
 type templateStep struct {
-	Executor string          `json:"executor"`
-	Task     string          `json:"task,omitempty"`
-	Params   json.RawMessage `json:"params,omitempty"`
-	Output   plan.OutputDecl `json:"output,omitempty"`
+	Executor          string          `json:"executor"`
+	ExcludedExecutors []string        `json:"excludedExecutors,omitempty"`
+	Task              string          `json:"task,omitempty"`
+	Params            json.RawMessage `json:"params,omitempty"`
+	Output            plan.OutputDecl `json:"output,omitempty"`
 }
 
 type templateParameters struct {
@@ -69,14 +70,17 @@ func approvalSchema(verified bool) map[string]any {
 // versioned catalog. No template code or provider protocol is executed.
 func ListWorkflowTemplates() []WorkflowTemplate {
 	text := map[string]any{"type": "string", "minLength": 1}
+	exclusions := map[string]any{"type": "array", "items": text, "description": "Concrete executor capability names this step excludes."}
 	step := objectSchema(map[string]any{
-		"executor": map[string]any{"type": "string", "minLength": 1, "description": "Executor capability selected from get_workers, or any / agent/any for automatic compatible agent selection with a preference for variety across steps; independent of the authoring client."},
-		"task":     text, "params": map[string]any{"type": "object", "description": "Opaque parameters passed unchanged to the selected executor. Run inputs are supplied separately through bindings."},
-		"output": objectSchema(map[string]any{"mime": text, "path": text, "schema": map[string]any{"type": []string{"object", "boolean"}}}),
+		"executor":          map[string]any{"type": "string", "minLength": 1, "description": "Executor capability selected from get_workers, or any / agent/any for automatic compatible agent selection with a preference for variety across steps; independent of the authoring client."},
+		"excludedExecutors": exclusions,
+		"task":              text,
+		"params":            map[string]any{"type": "object", "description": "Opaque parameters passed unchanged to the selected executor. Run inputs are supplied separately through bindings."},
+		"output":            objectSchema(map[string]any{"mime": text, "path": text, "schema": map[string]any{"type": []string{"object", "boolean"}}}),
 	}, "executor")
 	step["description"] = "An execute node with a result output port. Defaults to inline JSON; use output.schema to constrain it or output.path for an artifact."
 	// Verification/review must produce inline JSON for the shared predicate.
-	check := objectSchema(map[string]any{"executor": text, "task": text, "params": map[string]any{"type": "object"}}, "executor")
+	check := objectSchema(map[string]any{"executor": text, "excludedExecutors": exclusions, "task": text, "params": map[string]any{"type": "object"}}, "executor")
 	check["description"] = "Receives request and result. Must emit inline JSON on result: {approved: boolean, feedback?: any}. Sequential verification requires approved:true."
 	bound := map[string]any{"type": "integer", "minimum": 1, "maximum": 10000}
 	input := objectSchema(map[string]any{"request": map[string]any{}}, "request")
@@ -158,7 +162,7 @@ func InstantiateWorkflowTemplate(name, version string, parameters json.RawMessag
 		if output.Path == "" && len(output.Schema) == 0 {
 			output.Schema = schemaJSON(map[string]any{})
 		}
-		return plan.Node{ID: id, Kind: plan.KindExecute, Executor: step.Executor, Task: step.Task, Params: step.Params,
+		return plan.Node{ID: id, Kind: plan.KindExecute, Executor: step.Executor, ExcludedExecutors: step.ExcludedExecutors, Task: step.Task, Params: step.Params,
 			Inputs: inputs, Outputs: map[string]plan.OutputDecl{"result": output}}
 	}
 	request := exprBinding(fieldExpr(&plan.Expr{Op: "input"}, "request"))

@@ -357,6 +357,40 @@ func defaultTestEnvironmentProfile(serverURL string) environments.RuntimeProfile
 	}
 }
 
+func TestManagedPreflightIntersectsPolicyAndExecutorExclusions(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "preflight.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	coord := api.NewCoordinator(store)
+	coord.EnvironmentProfiles = map[string]environments.RuntimeProfile{
+		"test": defaultTestEnvironmentProfile("http://127.0.0.1:8080"),
+	}
+	coord.EnvironmentManager = &environments.Manager{Provider: newFakeSBXProvider(t)}
+
+	for _, tc := range []struct {
+		name, policy string
+		feasible     bool
+	}{
+		{"required with no eligible agent", `{"required":true,"allowedCapabilities":["agent/alpha"]}`, false},
+		{"required with an eligible agent", `{"required":true,"allowedCapabilities":["agent/alpha","agent/beta"]}`, true},
+		{"optional policy", `{"allowedCapabilities":["agent/alpha"]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := plan.Node{ID: "work", Kind: plan.KindExecute, Executor: "agent/any", WorkspaceMode: "empty",
+				ExcludedExecutors: []string{"agent/alpha"}, Params: json.RawMessage(`{"executionPolicy":` + tc.policy + `}`)}
+			p := plan.Plan{IRVersion: "1.0", Name: "exclusions", Root: "root",
+				Subgraphs: map[string]plan.Subgraph{"root": {Nodes: []plan.Node{node}}}}
+			resp := coord.PreflightRun(api.PreflightRequest{Plan: p, EnvironmentProfile: "test"})
+			if len(resp.Executors) != 1 || resp.Feasible != tc.feasible ||
+				resp.Executors[0].ProvisionableViaEnvironment != tc.feasible {
+				t.Fatalf("expected feasible=%t, got %+v", tc.feasible, resp)
+			}
+		})
+	}
+}
+
 func startEnrolledFakeSandboxWorker(t *testing.T, ctx context.Context, serverURL string, spec environments.CreateSpec, hostSandboxDir string, stepExec workers.Executor, unreadyCap string) {
 	t.Helper()
 	// Redeem single-use F07 bootstrap token over HTTP without any cluster/admin token!

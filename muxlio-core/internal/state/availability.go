@@ -7,8 +7,7 @@ import (
 	"github.com/muxlio/muxlio-adapters/contract"
 )
 
-// ErrExecutorUnavailable is returned when admission rejects a blocked
-// worker/executor binding before a new attempt is recorded.
+// ErrExecutorUnavailable indicates there is no eligible executor to admit.
 var ErrExecutorUnavailable = errors.New("muxlio: executor unavailable")
 
 // ExecutorBinding is the only trustworthy unavailability identity a worker can

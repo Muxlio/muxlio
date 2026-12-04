@@ -9,6 +9,7 @@ test('async compilation records extended execute node fields', async () => {
       await ctx.execute('run', {
         executor: 'primary',
         fallbackExecutors: ['fallback'],
+        excludedExecutors: ['agent/excluded'],
         workspaceMode: 'shared-write',
         concurrencyKeys: ['package-bugfix-workspace'],
         timeoutSeconds: 600,
@@ -20,6 +21,7 @@ test('async compilation records extended execute node fields', async () => {
   });
   const node = plan.subgraphs.root.nodes[0];
   assert.deepEqual(node.fallbackExecutors, ['fallback']);
+  assert.deepEqual(node.excludedExecutors, ['agent/excluded']);
   assert.equal(node.workspaceMode, 'shared-write');
   assert.deepEqual(node.concurrencyKeys, ['package-bugfix-workspace']);
   assert.equal(node.timeoutSeconds, 600);

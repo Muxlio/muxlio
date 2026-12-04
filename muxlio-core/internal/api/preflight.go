@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"time"
 
@@ -142,7 +143,8 @@ type PreflightWorkerEvidence struct {
 // ExecutorConstraints captures the matching requirements derived from plan
 // nodes for a single executor.
 type ExecutorConstraints struct {
-	WorkspaceMode string `json:"workspaceMode,omitempty"`
+	WorkspaceMode     string   `json:"workspaceMode,omitempty"`
+	ExcludedExecutors []string `json:"excludedExecutors,omitempty"`
 	// RequiredCapabilities are the optional adapter capabilities all matching
 	// nodes require (e.g. {"session":"","artifacts":"1"}).
 	RequiredCapabilities map[string]string `json:"requiredCapabilities,omitempty"`
@@ -214,7 +216,8 @@ func collectExecutorRequirements(p *plan.Plan) []*executorRequirements {
 				placementLabels: node.PlacementLabels, workspaceRequired: node.WorkspaceMode != "empty",
 				sessionAffinity: spec.AffinityID, sessionPolicy: spec.Policy, sessionRequired: sessionRequired,
 				request: workers.ExecuteRequest{Executor: node.Executor, ExecutorVersion: node.ExecutorVersion,
-					ContractVersion: node.ContractVersion, RequiredCapabilities: reqCaps,
+					ExcludedExecutors: node.ExcludedExecutors,
+					ContractVersion:   node.ContractVersion, RequiredCapabilities: reqCaps,
 					Environment: node.Environment, Session: sessReq, RemoteTask: node.RemoteTask,
 					PlacementLabels: node.PlacementLabels, WorkspaceMode: node.WorkspaceMode,
 					ConcurrencyKeys: node.ConcurrencyKeys, Params: node.Params},
@@ -374,6 +377,7 @@ func buildExecutorPreflight(execName string, req *executorRequirements, liveWork
 		Subgraph: req.subgraph,
 		Constraints: ExecutorConstraints{
 			WorkspaceMode:     req.request.WorkspaceMode,
+			ExcludedExecutors: req.request.ExcludedExecutors,
 			ExecutorVersion:   req.executorVersion,
 			IsolationRequired: req.isolationRequired,
 			IsolationRuntime:  req.isolationRuntime,
@@ -547,7 +551,7 @@ func collectBlockingReasons(execName string, req *executorRequirements, w state.
 			anyAgentRegistered := false
 			anySessionSupported := false
 			for _, c := range w.Capabilities {
-				if workers.IsAgent(c.Name) {
+				if workers.IsAgent(c.Name) && !req.request.ExcludesExecutor(c.Name) {
 					anyAgentRegistered = true
 					if c.Contract.Supports(contract.CapabilitySession) {
 						anySessionSupported = true
@@ -804,6 +808,13 @@ func (c *Coordinator) applyProtectedProfilePreflight(resp PreflightResponse) Pre
 				continue
 			}
 			norm := prof.Normalized()
+			if slices.Contains(ep.Constraints.ExcludedExecutors, norm.Executor) {
+				ep.Satisfiable = false
+				ep.BlockingReasons = []string{"executor_excluded"}
+				ep.Diagnostics = []string{fmt.Sprintf("This task excludes the executor %q configured by the protected profile.", norm.Executor)}
+				allSatisfiable = false
+				continue
+			}
 			probeReq := workers.ExecuteRequest{
 				Executor:        norm.Executor,
 				WorkspaceMode:   "empty",
@@ -912,9 +923,11 @@ func (c *Coordinator) applyEnvironmentProfilePreflight(profileName string, p *pl
 		}
 		var reasons []string
 		var diags []string
-		if !norm.SupportsExecutor(ep.Executor) {
+		if !norm.SupportsExecutor(workers.ExecuteRequest{
+			Executor: ep.Executor, ExcludedExecutors: ep.Constraints.ExcludedExecutors, Policy: ep.Policy,
+		}) {
 			reasons = append(reasons, "executor_not_in_environment_profile")
-			diags = append(diags, fmt.Sprintf("profile %q does not allow executor %q", profileName, ep.Executor))
+			diags = append(diags, fmt.Sprintf("profile %q provides no eligible executor for %q under the task's policy and exclusions", profileName, ep.Executor))
 		}
 		if ep.Constraints.ExecutorVersion != "" && !workers.IsAnyAgent(ep.Executor) {
 			if gotVer, ok := norm.RunnerVersions[ep.Executor]; !ok || gotVer != ep.Constraints.ExecutorVersion {

@@ -94,6 +94,7 @@ type Node struct {
 	WorkspaceMode        string                        `json:"workspaceMode,omitempty"`
 	ConcurrencyKeys      []string                      `json:"concurrencyKeys,omitempty"`
 	FallbackExecutors    []string                      `json:"fallbackExecutors,omitempty"`
+	ExcludedExecutors    []string                      `json:"excludedExecutors,omitempty"`
 
 	// Task is the natural-language or structured task description.
 	Task string `json:"task,omitempty"`

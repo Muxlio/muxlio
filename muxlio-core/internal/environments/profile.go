@@ -370,20 +370,14 @@ func (p RuntimeProfile) PermitsSourceMode(mode string) bool {
 	return false
 }
 
-// SupportsExecutor reports whether the profile provisions capName (or any concrete
-// agent when capName is agent/any).
-func (p RuntimeProfile) SupportsExecutor(capName string) bool {
+// SupportsExecutor reports whether the profile can provision an executor
+// matching the task's selector, exclusions, and capability policy.
+func (p RuntimeProfile) SupportsExecutor(req workers.ExecuteRequest) bool {
 	n := p.Normalized()
-	if workers.IsAnyAgent(capName) {
-		for _, c := range n.AllowedCapabilities {
-			if workers.IsAgent(c) {
-				return true
-			}
-		}
-		return false
-	}
+	anyAgent := workers.IsAnyAgent(req.Executor)
 	for _, c := range n.AllowedCapabilities {
-		if c == capName {
+		if (c == req.Executor || (anyAgent && workers.IsAgent(c))) &&
+			!req.ExcludesExecutor(c) && req.Policy.AllowsCapability(c) {
 			return true
 		}
 	}

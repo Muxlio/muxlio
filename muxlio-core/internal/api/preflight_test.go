@@ -193,6 +193,25 @@ func TestPreflightRun_WithMatchingWorker(t *testing.T) {
 	}
 }
 
+func TestPreflightRun_ExecutorExclusions(t *testing.T) {
+	p := minimalPlan("agent/any")
+	p.Subgraphs[p.Root].Nodes[0].ExcludedExecutors = []string{"agent/a"}
+	store := newSQLiteStoreForPreflight(t)
+	registerWorker(t, store, "worker-a", []state.WorkerCapability{readyCapability("agent/a", "1.0")}, nil)
+	if resp := PreflightRun(&p, nil, store); resp.Feasible {
+		t.Fatalf("excluded agent satisfied preflight: %+v", resp.Executors)
+	}
+	registerWorker(t, store, "worker-b", []state.WorkerCapability{readyCapability("agent/b", "1.0")}, nil)
+	resp := PreflightRun(&p, nil, store)
+	if !resp.Feasible || len(resp.Executors) != 1 {
+		t.Fatalf("expected eligible agent to satisfy preflight: %+v", resp)
+	}
+	matches := resp.Executors[0].MatchingWorkers
+	if len(matches) != 1 || matches[0] != "worker-b" {
+		t.Fatalf("expected only the eligible worker, got %v", matches)
+	}
+}
+
 func TestPreflightRun_WorkerUnready(t *testing.T) {
 	p := minimalPlan("agent/test")
 	store := newSQLiteStoreForPreflight(t)

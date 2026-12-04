@@ -69,6 +69,20 @@ func TestCatalogSchemasPlansAndDigests(t *testing.T) {
 	}
 }
 
+func TestTemplateStepExecutorExclusions(t *testing.T) {
+	parameters := json.RawMessage(`{"work":{"executor":"agent/any","excludedExecutors":["agent/a"]},"verify":{"executor":"agent/any","excludedExecutors":["agent/b"]}}`)
+	p, err := InstantiateWorkflowTemplate("sequential-verification", "1", parameters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes := p.Subgraphs[p.Root].Nodes
+	if !reflect.DeepEqual(nodes[0].ExcludedExecutors, []string{"agent/a"}) ||
+		!reflect.DeepEqual(nodes[1].ExcludedExecutors, []string{"agent/b"}) ||
+		!reflect.DeepEqual(p.RequiredExecutors, []string{"agent/any"}) {
+		t.Fatalf("unexpected compiled executor requirements: nodes=%+v required=%v", nodes, p.RequiredExecutors)
+	}
+}
+
 func TestCatalogRejectsInvalidParametersAndInputs(t *testing.T) {
 	for _, tc := range []struct{ name, parameters string }{
 		{"bounded-parallel-map", `{"work":{"executor":"x"},"concurrency":0,"maxItems":2}`},

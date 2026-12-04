@@ -238,6 +238,9 @@ class RecordingContext {
     if (opts.fallbackExecutors?.length) {
       node.fallbackExecutors = opts.fallbackExecutors;
     }
+    if (opts.excludedExecutors?.length) {
+      node.excludedExecutors = opts.excludedExecutors;
+    }
     this.nodes.push(node);
     return createExecuteResult(id, Object.keys(outputDecls));
   }

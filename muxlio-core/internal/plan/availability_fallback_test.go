@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -48,6 +49,39 @@ func TestExecuteFallsBackWhenPrimaryAlreadyUnavailable(t *testing.T) {
 	}
 	if !sawPrimaryFail || !sawFallbackOK {
 		t.Fatalf("expected primary unavailable failure then fallback success: %+v", attempts)
+	}
+}
+
+func TestEmptyLocalAgentPoolRespectsFallbackRetryPolicy(t *testing.T) {
+	for _, effect := range []string{"retryable", "nonretryable"} {
+		t.Run(effect, func(t *testing.T) {
+			store := state.New()
+			fake := workers.NewFake().
+				ByExecutor("agent/a", workers.ExecuteResult{}).
+				ByExecutor("generic/backup", workers.ExecuteResult{})
+			engine := NewEngineWithStore(&Plan{}, fake, store)
+			node := &Node{
+				ID: "step", Executor: "agent/any", ExcludedExecutors: []string{"agent/a"},
+				FallbackExecutors: []string{"generic/backup"},
+				Retry:             &RetryPolicy{MaxAttempts: 2, Effect: effect},
+			}
+			_, err := engine.executeExecute("run", node, nil, &EvalContext{})
+			calls := fake.Calls()
+			if effect == "nonretryable" {
+				if !errors.Is(err, state.ErrExecutorUnavailable) || len(calls) != 0 {
+					t.Fatalf("expected an unavailable error without dispatch: err=%v calls=%+v", err, calls)
+				}
+				return
+			}
+			if err != nil || len(calls) != 1 || calls[0].Executor != "generic/backup" {
+				t.Fatalf("expected only the backup to run: err=%v calls=%+v", err, calls)
+			}
+			attempts, err := store.ListExecutionAttempts("run", "run:step")
+			if err != nil || len(attempts) != 2 || attempts[0].Executor != "agent/any" ||
+				attempts[0].State != "failed" || attempts[1].State != "succeeded" {
+				t.Fatalf("expected failed selection and successful backup attempts: err=%v attempts=%+v", err, attempts)
+			}
+		})
 	}
 }
 

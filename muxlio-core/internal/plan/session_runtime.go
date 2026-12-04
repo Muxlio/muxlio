@@ -395,6 +395,8 @@ func (e *Engine) prepareManagedSession(runID, subgraph string, node *Node, scope
 		var mismatchReason string
 		if binding.CompatibilityFingerprint != compatFP {
 			mismatchReason = "compatibility_fingerprint_changed"
+		} else if req.ExcludesExecutor(binding.SelectedExecutor) || req.ExcludesExecutor(binding.Handle.Executor) {
+			mismatchReason = fmt.Sprintf("executor_excluded:%s", binding.Handle.Executor)
 		} else if !workers.IsAnyAgent(node.Executor) && binding.SelectedExecutor != "" && binding.SelectedExecutor != node.Executor && !slices.Contains(node.FallbackExecutors, binding.SelectedExecutor) {
 			mismatchReason = fmt.Sprintf("executor_changed:%s->%s", binding.SelectedExecutor, node.Executor)
 		} else if !now.Before(binding.Handle.ExpiresAt) {

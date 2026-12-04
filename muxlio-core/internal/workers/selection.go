@@ -77,7 +77,7 @@ func ChooseAgent(candidates []AgentCandidate, preferences *AgentSelectionPrefere
 		}
 	}
 	if len(choices) == 0 {
-		return AgentCandidate{}, fmt.Errorf("no available compatible agent satisfies the execution requirements")
+		return AgentCandidate{}, fmt.Errorf("%w: no available compatible agent satisfies the execution requirements", state.ErrExecutorUnavailable)
 	}
 	preferSession := preferences != nil && preferences.PreferSession
 	sort.Slice(choices, func(i, j int) bool {
@@ -146,9 +146,13 @@ func GuardSelectionRequest(req ExecuteRequest) (ExecuteRequest, error) {
 		if IsAnyAgent(req.Executor) {
 			return ExecuteRequest{}, fmt.Errorf("execution policy must allow at least one concrete agent")
 		}
+		// The named agent is only a placeholder for validating the policy.
+		// CompatibleAgents checks exclusions for every actual candidate.
+		req.ExcludedExecutors = nil
 	}
 	guarded, err := GuardRequest(req)
 	guarded.Executor = selector
+	guarded.ExcludedExecutors = configured.ExcludedExecutors
 	return guarded, err
 }
 
@@ -251,7 +255,7 @@ func (s *ScriptExecutor) SelectExecutor(req ExecuteRequest, usage map[string]int
 	}
 	for _, entry := range entries {
 		name := strings.Replace(entry.Name(), "-", "/", 1)
-		if !IsAgent(name) || entry.IsDir() || strings.HasSuffix(entry.Name(), ".json") {
+		if !IsAgent(name) || req.ExcludesExecutor(name) || entry.IsDir() || strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
 		info, err := entry.Info()
@@ -316,7 +320,7 @@ func (f *FakeExecutor) SelectExecutor(req ExecuteRequest, usage map[string]int) 
 	var names []string
 	sessionCapable := map[string]bool{}
 	for name := range f.byExec {
-		if IsAgent(name) {
+		if IsAgent(name) && !req.ExcludesExecutor(name) {
 			names = append(names, name)
 			if f.sessionsEnabled || f.sessionExecutors[name] {
 				sessionCapable[name] = true

@@ -31,6 +31,47 @@ func TestAnyAgentPrefersDifferentDependencyExecutor(t *testing.T) {
 	}
 }
 
+func TestAnyAgentRetriesWithinTaskExclusions(t *testing.T) {
+	x := workers.NewFake().
+		ByExecutor("agent/a", workers.ExecuteResult{}).
+		ByExecutor("agent/b", workers.ExecuteResult{Error: "temporary failure"}).
+		ByExecutor("agent/c", workers.ExecuteResult{})
+	e := NewEngine(&Plan{}, x)
+	node := &Node{
+		ID: "work", Executor: "agent/any", ExcludedExecutors: []string{"agent/a"},
+		Retry: &RetryPolicy{Effect: "retryable", MaxAttempts: 2},
+	}
+	if _, err := e.executeExecute("run", node, nil, &EvalContext{}); err != nil {
+		t.Fatal(err)
+	}
+	if calls := x.Calls(); len(calls) != 2 || calls[0].Executor != "agent/b" || calls[1].Executor != "agent/c" {
+		t.Fatalf("expected eligible executors on both attempts, got %+v", calls)
+	}
+}
+
+func TestValidateExecutorExclusions(t *testing.T) {
+	for _, tc := range []struct {
+		name, primary, excluded string
+		fallbacks               []string
+	}{
+		{name: "primary", primary: "agent/a", excluded: "agent/a"},
+		{name: "fallback", primary: "agent/a", excluded: "agent/b", fallbacks: []string{"agent/b"}},
+		{name: "selector", primary: "agent/a", excluded: "agent/any"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := Node{ID: "work", Kind: KindExecute, Executor: tc.primary, ExcludedExecutors: []string{tc.excluded}, FallbackExecutors: tc.fallbacks}
+			p := &Plan{IRVersion: CurrentIRVersion, Name: "exclusions", Root: "root",
+				Subgraphs: map[string]Subgraph{"root": {Nodes: []Node{node}}}}
+			for _, issue := range Validate(p) {
+				if issue.Code == "MUXLIO_EXCLUDED_EXECUTOR" && issue.Severity == "error" {
+					return
+				}
+			}
+			t.Fatal("expected a plan error for the exclusion")
+		})
+	}
+}
+
 func TestLocalAnyAgentConcurrentAdmissionUsesCurrentLoad(t *testing.T) {
 	x := workers.NewFake().ByExecutor("agent/a", workers.ExecuteResult{}).ByExecutor("agent/b", workers.ExecuteResult{})
 	e := NewEngine(&Plan{}, x)

@@ -55,6 +55,9 @@ func ExplainDispatch(executor string, requestJSON []byte, caps []state.WorkerCap
 		}
 	}
 	req.Executor = executor
+	if req.ExcludesExecutor(executor) {
+		return mismatch("executor_excluded", "This task excludes the executor.")
+	}
 	descriptor := cap.Contract
 	if descriptor == nil {
 		descriptor = &adapterManifest{ExecutorVersion: cap.Version}

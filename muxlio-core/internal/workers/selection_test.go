@@ -254,6 +254,21 @@ func TestCompatibleAgentsEnforcesConcreteContractAndPolicy(t *testing.T) {
 	}
 }
 
+func TestAnyAgentExclusionsNarrowExecutionPolicy(t *testing.T) {
+	req := ExecuteRequest{Executor: "agent/any", ExcludedExecutors: []string{"agent/a"},
+		Policy: &ExecutionPolicy{Required: true, AllowedCapabilities: []string{"agent/a", "agent/b"}}}
+	guarded, err := GuardSelectionRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := state.Worker{Capabilities: []state.WorkerCapability{
+		{Name: "agent/a"}, {Name: "agent/b"}, {Name: "agent/c"},
+	}}
+	if names := CompatibleAgents(guarded, worker); len(names) != 1 || names[0] != "agent/b" {
+		t.Fatalf("expected the intersection of exclusions and policy, got %v", names)
+	}
+}
+
 func TestAnyAgentResumeKeepsSessionOwner(t *testing.T) {
 	descriptor := &contract.AdapterManifest{Capabilities: map[string]bool{contract.CapabilitySession: true}}
 	w := state.Worker{ID: "owner", Labels: map[string]string{SessionEnvironmentLabel: "env"}, Capabilities: []state.WorkerCapability{{Name: "agent/a", Contract: descriptor}, {Name: "agent/b", Contract: descriptor}}}

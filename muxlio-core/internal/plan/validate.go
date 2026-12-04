@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -286,6 +287,13 @@ func validateNode(p *Plan, sgName string, node Node) []ValidationError {
 				Fix:     "Set the executor capability, e.g. \"agent/claude\".",
 			})
 		}
+		if err := validateExcludedExecutors(node); err != nil {
+			errs = append(errs, ValidationError{
+				Code: "MUXLIO_EXCLUDED_EXECUTOR", Severity: "error", Phase: "plan",
+				Subgraph: sgName, NodeID: node.ID, Message: err.Error(),
+				Fix: "List concrete executor names in excludedExecutors and keep them out of the task's explicit executor choices.",
+			})
+		}
 		// Warn when a scalar output port is never mentioned in the task prompt.
 		// Agents won't know what to write to the output file if it isn't named.
 		promptedAgent := workers.IsAgent(node.Executor) || workers.IsAnyAgent(node.Executor)
@@ -489,6 +497,21 @@ func validateNode(p *Plan, sgName string, node Node) []ValidationError {
 	}
 
 	return errs
+}
+
+func validateExcludedExecutors(node Node) error {
+	for _, name := range node.ExcludedExecutors {
+		if name == "" || strings.TrimSpace(name) != name || workers.IsAnyAgent(name) {
+			return fmt.Errorf("excludedExecutors entry %q must be a concrete executor name", name)
+		}
+		if node.Executor == name || slices.Contains(node.FallbackExecutors, name) {
+			return fmt.Errorf("executor %q is both explicitly selected and excluded", name)
+		}
+		if node.Session != nil && node.Session.Mode == "resume" && node.Session.Handle != nil && node.Session.Handle.Executor == name {
+			return fmt.Errorf("the session requires excluded executor %q", name)
+		}
+	}
+	return nil
 }
 
 // ValidateInput checks that the run input conforms to the plan's input schema.

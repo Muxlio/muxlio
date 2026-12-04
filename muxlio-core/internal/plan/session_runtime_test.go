@@ -223,6 +223,45 @@ func TestAgentAnyPrefersSessionCapableAndPinsExecutorAcrossResume(t *testing.T) 
 	}
 }
 
+func TestManagedSessionExcludesPreviousExecutor(t *testing.T) {
+	for _, policy := range []string{SessionPolicyReuse, SessionPolicyRequired} {
+		t.Run(policy, func(t *testing.T) {
+			nodes := []Node{
+				{ID: "start", Kind: KindExecute, Executor: "agent/a", SessionAffinity: "shared", SessionPolicy: policy,
+					Outputs: map[string]OutputDecl{"out": {Mime: "application/json"}}},
+				{ID: "next", Kind: KindExecute, Executor: "agent/any", SessionAffinity: "shared", SessionPolicy: policy,
+					ExcludedExecutors: []string{"agent/a"},
+					Inputs:            map[string]Binding{"prior": {Ref: &ValueRef{Node: "start", Port: "out"}}}},
+			}
+			p := &Plan{IRVersion: CurrentIRVersion, Name: "session-exclusions", Root: "root",
+				Subgraphs: map[string]Subgraph{"root": {Nodes: nodes}}}
+			fake := workers.NewFake().WithSessionSupport("agent/a", "agent/b").
+				ByExecutor("agent/a", workers.ExecuteResult{Outputs: map[string]any{"out": "value"}}).
+				ByExecutor("agent/b", workers.ExecuteResult{})
+			engine := NewEngine(p, fake)
+			runID, err := engine.CreateRun(json.RawMessage(`{}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = engine.Run(runID)
+			calls := fake.Calls()
+			if policy == SessionPolicyRequired {
+				if err == nil || !strings.Contains(err.Error(), "executor_excluded:agent/a") || len(calls) != 1 {
+					t.Fatalf("required session should stop before a second dispatch: calls=%+v, err=%v", calls, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(calls) != 2 || calls[1].Executor != "agent/b" || calls[1].Session == nil ||
+				calls[1].Session.Mode != "create" || calls[1].Session.Generation != 2 {
+				t.Fatalf("expected a fresh session on an eligible agent: %+v", calls)
+			}
+		})
+	}
+}
+
 func TestFailedSessionTurnsPreserveReceiptsAndRunRetryCreatesSession(t *testing.T) {
 	store, err := sqlite.Open(filepath.Join(t.TempDir(), "fencing.db"))
 	if err != nil {

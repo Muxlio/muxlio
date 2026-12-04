@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 // ExecuteRequest is the envelope sent to an executor.
 type ExecuteRequest struct {
 	AgentSelection    *AgentSelectionPreferences `json:"agentSelection,omitempty"`
+	ExcludedExecutors []string                   `json:"excludedExecutors,omitempty"`
 	WorkspaceDigest   string                     `json:"workspaceDigest,omitempty"`
 	WorkspaceID       string                     `json:"workspaceId,omitempty"`
 	WorkspaceWorkerID string                     `json:"workspaceWorkerId,omitempty"`
@@ -113,10 +115,17 @@ type ExecutionPolicy struct {
 	AllowedCapabilities []string `json:"allowedCapabilities,omitempty"`
 }
 
-// GuardRequest enforces explicit capability/secret allowlists and returns a
-// copy safe to pass to an executor. A required policy must name the selected
-// executor and every secret being propagated.
+// AllowsCapability reports whether the policy permits the concrete executor.
+func (p *ExecutionPolicy) AllowsCapability(name string) bool {
+	return p == nil || !p.Required || slices.Contains(p.AllowedCapabilities, name)
+}
+
+// GuardRequest enforces task exclusions and capability/secret allowlists.
+// A required policy must name the selected executor and every propagated secret.
 func GuardRequest(req ExecuteRequest) (ExecuteRequest, error) {
+	if req.ExcludesExecutor(req.Executor) {
+		return ExecuteRequest{}, fmt.Errorf("executor %q is excluded by this task", req.Executor)
+	}
 	if err := (&contract.Request{Executor: req.Executor, Session: req.Session, Params: req.Params}).CheckSession(); err != nil {
 		return ExecuteRequest{}, err
 	}
@@ -135,13 +144,7 @@ func GuardRequest(req ExecuteRequest) (ExecuteRequest, error) {
 	if err := ValidatePermissions(req); err != nil {
 		return ExecuteRequest{}, err
 	}
-	capabilityAllowed := false
-	for _, capability := range policy.AllowedCapabilities {
-		if capability == req.Executor {
-			capabilityAllowed = true
-		}
-	}
-	if policy.Required && !capabilityAllowed {
+	if !policy.AllowsCapability(req.Executor) {
 		return ExecuteRequest{}, fmt.Errorf("execution policy does not allow capability %q", req.Executor)
 	}
 	allowed := make(map[string]bool, len(policy.AllowedSecrets))
@@ -168,6 +171,10 @@ func GuardRequest(req ExecuteRequest) (ExecuteRequest, error) {
 	req.SecretRefs = refs
 	req.Secrets = filtered
 	return req, nil
+}
+
+func (req ExecuteRequest) ExcludesExecutor(name string) bool {
+	return slices.Contains(req.ExcludedExecutors, name)
 }
 
 // OutputDecl declares a named output port and its file contract.
