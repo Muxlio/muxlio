@@ -139,3 +139,70 @@ func TestAvailabilityTrialUsesCoordinatorLeaseAndCompletion(t *testing.T) {
 		})
 	}
 }
+
+func TestPlacementCooldownTrialAdmitsExactlyOneWaitingAssignment(t *testing.T) {
+	s := openTemp(t)
+	selectionRun(t, s)
+	selectionWorker(t, s, "w1", 4, "agent/a")
+	now := time.Now()
+	future := now.Add(time.Hour)
+	binding := state.ExecutorBinding{WorkerID: "w1", Executor: "agent/a"}
+	if err := s.MarkExecutorUnavailable(binding, contract.Availability{
+		Reason: contract.AvailabilityQuotaExhausted, Message: "quota", RetryAt: &future,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	// Two durable waiting dispatches for the same blocked executor.
+	selectionDispatch(t, s, "wait-1", workers.ExecuteRequest{Executor: "agent/a"})
+	selectionDispatch(t, s, "wait-2", workers.ExecuteRequest{Executor: "agent/a"})
+	if d, _ := admissionClaim(t, s, "w1"); d != nil {
+		t.Fatalf("nothing may be admitted during the cooldown: %+v", d)
+	}
+	// Cooldown elapses: exactly one assignment probes recovery.
+	s.mu.Lock()
+	_, err := s.db.Exec(`UPDATE executor_unavailability SET retry_at=? WHERE worker_id=? AND executor=?`,
+		rfc3339(now.Add(-time.Minute)), binding.WorkerID, binding.Executor)
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	trial, generation := admissionClaim(t, s, "w1")
+	if trial == nil || trial.AttemptID != "wait-1" {
+		t.Fatalf("expected a single recovery trial: %+v", trial)
+	}
+	if other, _ := admissionClaim(t, s, "w1"); other != nil {
+		t.Fatalf("concurrent claims must stay fenced while the trial runs: %+v", other)
+	}
+	// The trial fails and reports renewed quota: both dispatches keep waiting
+	// on the pushed cooldown instead of thrashing the binding.
+	started := time.Now()
+	result := workers.ExecuteResult{WorkerStartedAt: &started, Error: "quota",
+		Availability: &contract.Availability{Reason: contract.AvailabilityQuotaExhausted, Message: "quota"}}
+	raw, mErr := json.Marshal(result)
+	if mErr != nil {
+		t.Fatal(mErr)
+	}
+	if accepted, err := s.CompleteWorkerAssignment(state.Assignment{RunID: trial.RunID, ActivationID: trial.ActivationID,
+		AssignmentID: trial.AssignmentID, AttemptID: trial.AttemptID, WorkerID: "w1", Generation: generation},
+		"failed", time.Now(), raw); err != nil || !accepted {
+		t.Fatalf("completion accepted=%v err=%v", accepted, err)
+	}
+	if d, _ := admissionClaim(t, s, "w1"); d != nil {
+		t.Fatalf("renewed quota must keep waiting dispatches blocked: %+v", d)
+	}
+	block, err := s.GetExecutorUnavailability(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if block == nil || block.RetryAt == nil || !block.RetryAt.After(now) {
+		t.Fatalf("failed trial must push the cooldown forward: %+v", block)
+	}
+	// Operator repair clears the block; the remaining waiting dispatch runs.
+	if err := s.ClearExecutorUnavailable(binding); err != nil {
+		t.Fatal(err)
+	}
+	next, _ := admissionClaim(t, s, "w1")
+	if next == nil || next.AttemptID != "wait-2" {
+		t.Fatalf("the second waiting dispatch must be admitted after repair: %+v", next)
+	}
+}

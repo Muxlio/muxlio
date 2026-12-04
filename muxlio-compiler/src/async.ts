@@ -25,6 +25,7 @@ import type {
   Node,
   OutputDecl,
   Plan,
+  PlacementPolicy,
   RetryPolicy,
   Subgraph,
 } from '@muxlio/sdk';
@@ -403,6 +404,8 @@ export interface AsyncWorkflowDefinition {
   workspaceDigest?: string;
   input?: JSONSchema;
   output?: JSONSchema;
+  /** Opt-in, versioned placement policy; see PlacementPolicy. */
+  placement?: PlacementPolicy;
   run: (ctx: RecordingContext, input: any) => unknown | Promise<unknown>;
 }
 
@@ -433,6 +436,7 @@ export async function defineAsyncWorkflow(
     name: def.name,
     workspaceId: def.workspaceId,
     workspaceDigest: def.workspaceDigest,
+    placement: def.placement,
     root: 'root',
     inputSchema: def.input,
     outputSchema: def.output,
@@ -445,6 +449,21 @@ export async function defineAsyncWorkflow(
 
   assertNoLiteralCredentials(plan);
   assertValidPlanSessionAffinity(plan);
+  assertValidPlacementPolicy(plan);
   plan.digest = computeDigest(plan);
   return { plan };
+}
+
+function assertValidPlacementPolicy(plan: Plan): void {
+  const p = plan.placement;
+  if (!p) return;
+  if (p.version !== '1' && p.version !== '1.0') {
+    throw new Error(`unsupported placement policy version ${p.version}`);
+  }
+  if (p.mode !== undefined && p.mode !== '' && p.mode !== 'wait') {
+    throw new Error(`unsupported placement policy mode ${p.mode}`);
+  }
+  if (p.pollSeconds !== undefined && (!Number.isFinite(p.pollSeconds) || p.pollSeconds <= 0)) {
+    throw new Error('placement pollSeconds must be a positive finite number');
+  }
 }

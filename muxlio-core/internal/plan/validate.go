@@ -38,6 +38,11 @@ func Validate(p *Plan) (errs []ValidationError) {
 	if !validDuration(p.DeadlineSeconds) {
 		errs = append(errs, ValidationError{Code: "MUXLIO_BAD_DEADLINE", Severity: "error", Phase: "plan", Message: "deadlineSeconds must be finite, nonnegative and fit a duration"})
 	}
+	if p.Placement != nil {
+		if err := p.Placement.validate(); err != nil {
+			errs = append(errs, ValidationError{Code: "MUXLIO_BAD_PLACEMENT_POLICY", Severity: "error", Phase: "plan", Message: err.Error()})
+		}
+	}
 
 	if p.IRVersion == "" {
 		errs = append(errs, ValidationError{

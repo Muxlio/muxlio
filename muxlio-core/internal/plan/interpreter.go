@@ -1034,25 +1034,53 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 			return nil, resumeFailure
 		}
 	}
+	placementWait := e.placementWaitEnabled()
+	placementChoice := ""
+	suppressPacing := false
 	for attempt := firstAttempt; attempt <= maxAttempts; attempt++ {
 		reattaching := resumedAttempt != nil && attempt == firstAttempt
 		req.Inputs = nil
 		if err := decodeExecutionInputs(inputSnapshot, &req.Inputs); err != nil {
 			return nil, err
 		}
-		if attempt > 1 && !reattaching {
+		if attempt > 1 && !reattaching && !suppressPacing {
 			if err := e.wait(retryDelay(node.Retry, attempt-1, lastErr)); err != nil {
 				return nil, err
 			}
 		}
+		suppressPacing = false
 		executor := node.Executor
+		if placementChoice != "" && placementWait && !reattaching {
+			// A pre-dispatch placement switch survives into this iteration;
+			// nothing was invoked on the previous choice.
+			executor = placementChoice
+		}
 		if reattaching && resumedAttempt.Executor != "" {
 			executor = resumedAttempt.Executor
 		} else if protectedInv != nil && protectedInv.enabled {
 			executor = protectedInv.resolvedExecutor
-		} else if (req.Session == nil || retryManagedSession) && attempt > 1 && len(node.FallbackExecutors) > 0 && (req.Effect == "" || req.Effect == "retryable" || req.Effect == "pure" || req.Effect == "none") {
+		} else if !placementWait && (req.Session == nil || retryManagedSession) && attempt > 1 && len(node.FallbackExecutors) > 0 && (req.Effect == "" || req.Effect == "retryable" || req.Effect == "pure" || req.Effect == "none") {
 			fallbackIndex := min(attempt-2, len(node.FallbackExecutors)-1)
 			executor = node.FallbackExecutors[fallbackIndex]
+		}
+		placementCands := []string{executor}
+		if placementWait && !reattaching && !workers.IsAnyAgent(executor) {
+			// Opt-in durable placement: check authorized eligible candidates
+			// before invoking an executor. When none is available, wait
+			// without consuming an invocation or retry slot.
+			ceiling, _, authErr := e.resolveEffectiveAuthority(runID)
+			if authErr != nil {
+				return nil, fmt.Errorf("muxlio: execution authority: %w", authErr)
+			}
+			restricted := keyedExecutor != "" || pinnedSessionExecutor != "" || (protectedInv != nil && protectedInv.enabled)
+			allowFallback := (req.Session == nil || retryManagedSession) && len(node.FallbackExecutors) > 0
+			placementCands = e.placementCandidates(req, node, executor, restricted, allowFallback, ceiling)
+			chosen, waitErr := e.awaitPlacementExecutor(runID, actID, node, placementCands, attemptBase+attempt)
+			if waitErr != nil {
+				return nil, waitErr
+			}
+			placementChoice = chosen
+			executor = chosen
 		}
 		if !reattaching && managedSession != nil && managedSession.enabled &&
 			(attempt > firstAttempt || (attempt > 1 && executor != node.Executor && pinnedSessionExecutor == "")) {
@@ -1070,7 +1098,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		if pinnedSessionExecutor != "" && (protectedInv == nil || !protectedInv.enabled) {
 			executor = pinnedSessionExecutor
 		}
-		if attempt > 1 && !reattaching {
+		if attempt > 1 && !reattaching && !suppressPacing {
 			coordinatorlog.AttemptRetry(runID, actID, executor, attempt)
 		}
 		req.Executor = executor
@@ -1079,6 +1107,49 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		req.AttemptID = logicalAttemptID(actID, attemptBase+attempt)
 		guarded, started, prepareErr := e.prepareExecutionAttempt(req, node, scope, prior, keyedExecutor, attemptBase+attempt, reattaching)
 		if prepareErr != nil {
+			if placementWait && errors.Is(prepareErr, state.ErrExecutorUnavailable) {
+				// Known pre-dispatch unavailability under the durable
+				// placement policy: nothing was invoked, so this must not
+				// consume an invocation or retry slot. Wait for an eligible
+				// candidate and retry the same attempt ordinal.
+				if !workers.IsAnyAgent(executor) {
+					chosen, waitErr := e.awaitPlacementExecutor(runID, actID, node, placementCands, attemptBase+attempt)
+					if waitErr != nil {
+						return nil, waitErr
+					}
+					placementChoice = chosen
+				} else {
+					// Deferred any-agent selection found no eligible agent. A
+					// named authorized fallback that is currently eligible may
+					// take the slot because nothing was invoked yet.
+					ceiling, _, authErr := e.resolveEffectiveAuthority(runID)
+					if authErr != nil {
+						return nil, fmt.Errorf("muxlio: execution authority: %w", authErr)
+					}
+					chosen := ""
+					for _, cand := range e.placementAuthorizedFallbacks(req, node, executor, ceiling) {
+						if workers.IsAnyAgent(cand) {
+							continue
+						}
+						row, lookupErr := e.executorAdmissionBlock(cand, node)
+						if lookupErr != nil {
+							return nil, lookupErr
+						}
+						if row == nil {
+							chosen = cand
+							break
+						}
+					}
+					if chosen != "" {
+						placementChoice = chosen
+					} else if paceErr := e.placementPacing(runID, actID, attemptBase+attempt, node); paceErr != nil {
+						return nil, paceErr
+					}
+				}
+				attempt--
+				suppressPacing = true
+				continue
+			}
 			// Pre-existing unavailability is a failed attempt so retry rules can
 			// select FallbackExecutors on the next iteration instead of aborting.
 			if errors.Is(prepareErr, state.ErrExecutorUnavailable) {
@@ -1100,6 +1171,9 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		}
 		req.Executor, req.AgentSelection = guarded.Executor, guarded.AgentSelection
 		executor = req.Executor
+		// The attempt is durably bound to its executor; later attempts
+		// re-run placement from the node's own requirements.
+		placementChoice = ""
 		if req.IdempotencyKey != "" && !workers.IsAnyAgent(executor) {
 			keyedExecutor = executor
 		}

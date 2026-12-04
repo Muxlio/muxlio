@@ -201,6 +201,22 @@ export interface RunLimits {
   maxActiveAttempts?: number;
 }
 
+/**
+ * Opt-in, versioned executor placement policy. Version "1" (or "1.0") mode
+ * "wait" checks authorized eligible candidates before invoking an executor;
+ * when none is available the run waits durably until one becomes eligible or
+ * the original queue/run deadline elapses. Pre-dispatch unavailability never
+ * consumes invocation or retry budget.
+ */
+export interface PlacementPolicy {
+  /** Policy version; only "1" (or "1.0") is supported. */
+  version: string;
+  /** Only "wait" is defined in version 1; omitted defaults to "wait". */
+  mode?: string;
+  /** Availability re-check interval in seconds while waiting. */
+  pollSeconds?: number;
+}
+
 export interface Plan {
   /** Operator-authorized workspace identity, independent of the client directory. */
   workspaceId?: string;
@@ -209,6 +225,13 @@ export interface Plan {
   limits?: RunLimits;
   /** Wall-clock limit from persisted run creation, including queueing and pauses. */
   deadlineSeconds?: number;
+  /**
+   * Opt-in, versioned placement policy. Omitted keeps the legacy semantics
+   * where pre-dispatch unavailability is a failed attempt. Version "1" mode
+   * "wait" checks authorized eligible candidates before invoking an executor
+   * and waits durably for eligibility without consuming retry budget.
+   */
+  placement?: PlacementPolicy;
   irVersion: string;
   name: string;
   /** Entry subgraph name. Defaults to "root". */

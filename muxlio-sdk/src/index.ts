@@ -8,6 +8,7 @@ export type { Count, Amount, AccountingFidelity, Reading, Measure, TokenMeasures
 export type {
   Plan,
   RunLimits,
+  PlacementPolicy,
   Subgraph,
   Node,
   NodeKind,

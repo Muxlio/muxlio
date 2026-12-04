@@ -112,23 +112,10 @@ func (e *Engine) prepareExecutionAttempt(req workers.ExecuteRequest, node *Node,
 // retry/session/effect rules before prepare; this must not switch executors.
 func (e *Engine) resolveAvailableExecutor(executor string, node *Node) (string, error) {
 	_ = node
-	store, _ := e.store.(workers.AvailabilityStore)
-	if store == nil || executor == "" || workers.IsAnyAgent(executor) {
+	if workers.IsAnyAgent(executor) {
 		return executor, nil
 	}
-	now := time.Now()
-	if workerID := e.knownAvailabilityWorkerID(); workerID != "" {
-		u, err := store.GetExecutorUnavailability(state.ExecutorBinding{WorkerID: workerID, Executor: executor})
-		if err != nil {
-			return "", err
-		}
-		if !state.AvailabilityBlocksAdmission(u, now) {
-			return executor, nil
-		}
-		mismatch := workers.AvailabilityMismatch(u)
-		return "", fmt.Errorf("%w: %s", state.ErrExecutorUnavailable, mismatch.Message)
-	}
-	blocked, err := e.namedExecutorBlockedOnAllWorkers(store, executor, now)
+	blocked, err := e.executorAdmissionBlock(executor, node)
 	if err != nil {
 		return "", err
 	}

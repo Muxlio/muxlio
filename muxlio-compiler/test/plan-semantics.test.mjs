@@ -39,3 +39,29 @@ test('async compilation sorts requiredExecutors for canonical digests', async ()
   });
   assert.deepEqual(plan.requiredExecutors, ['alpha', 'mango', 'zebra']);
 });
+
+test('async compilation passes the placement policy into the plan', async () => {
+  const { plan } = await defineAsyncWorkflow({
+    name: 'placement-wait',
+    placement: { version: '1', pollSeconds: 30 },
+    run: async ctx => {
+      await ctx.execute('s', { executor: 'agent/x', fallbackExecutors: ['agent/y'] });
+      return {};
+    },
+  });
+  assert.deepEqual(plan.placement, { version: '1', pollSeconds: 30 });
+});
+
+test('async compilation rejects an unsupported placement policy', async () => {
+  await assert.rejects(
+    defineAsyncWorkflow({
+      name: 'placement-bad',
+      placement: { version: '9' },
+      run: async ctx => {
+        await ctx.execute('s', { executor: 'agent/x' });
+        return {};
+      },
+    }),
+    /unsupported placement policy version/,
+  );
+});

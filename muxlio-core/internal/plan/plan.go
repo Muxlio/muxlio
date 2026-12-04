@@ -12,6 +12,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"time"
+
 	"github.com/muxlio/muxlio-adapters/contract"
 )
 
@@ -51,6 +54,11 @@ type Plan struct {
 
 	// RequiredExecutors lists executor capabilities the plan needs.
 	RequiredExecutors []string `json:"requiredExecutors,omitempty"`
+
+	// Placement is the explicit opt-in, versioned placement policy. nil keeps
+	// the legacy semantics where known pre-dispatch unavailability is a failed
+	// attempt. See PlacementPolicy.
+	Placement *PlacementPolicy `json:"placement,omitempty"`
 
 	// Digest is the content digest of the canonical IR JSON, set by
 	// the compiler or ComputeDigest. Plans with the same digest are
@@ -213,6 +221,77 @@ type Node struct {
 
 // OutputDecl declares a named output port and its file contract.
 type OutputDecl = contract.OutputDecl
+
+// PlacementPolicy selects how the coordinator places an execute node before
+// any invocation. Version "1" (also written "1.0") defines mode "wait": check
+// authorized eligible candidates before invoking an executor; when no
+// candidate is available, wait durably (reusing the existing admission queue
+// and durable availability rows) until one becomes eligible or the original
+// queue/run deadline elapses. Under this policy known pre-dispatch
+// unavailability never consumes an invocation or retry budget; only actually
+// invoked operations count. The availability scope stays the existing
+// worker/executor binding.
+type PlacementPolicy struct {
+	// Version pins the policy semantics. Only "1" (or "1.0") is supported.
+	Version string `json:"version"`
+	// Mode selects the behaviour. Only "wait" is defined in version 1; empty
+	// defaults to "wait".
+	Mode string `json:"mode,omitempty"`
+	// PollSeconds overrides the availability re-check interval while waiting.
+	// Zero uses the default pacing.
+	PollSeconds *float64 `json:"pollSeconds,omitempty"`
+}
+
+// SupportedPlacementVersions lists the placement policy versions this
+// coordinator implements.
+
+// validate checks the placement policy document. The policy is opt-in and
+// versioned; unknown versions or modes are rejected so behaviour stays
+// explicit rather than silently defaulting.
+func (p *PlacementPolicy) validate() error {
+	if p == nil {
+		return nil
+	}
+	supported := false
+	for _, v := range SupportedPlacementVersions {
+		if p.Version == v {
+			supported = true
+			break
+		}
+	}
+	if !supported {
+		return fmt.Errorf("unsupported placement policy version %q (supported: %s)", p.Version, strings.Join(SupportedPlacementVersions, ", "))
+	}
+	if p.Mode != "" && p.Mode != "wait" {
+		return fmt.Errorf("unsupported placement policy mode %q (version 1 defines \"wait\")", p.Mode)
+	}
+	if p.PollSeconds != nil && (!validDuration(p.PollSeconds) || *p.PollSeconds <= 0) {
+		return fmt.Errorf("placement pollSeconds must be a positive finite duration")
+	}
+	return nil
+}
+
+var SupportedPlacementVersions = []string{"1", "1.0"}
+
+// waitingEnabled reports whether the policy selects durable waiting for
+// eligible executors.
+func (p *PlacementPolicy) waitingEnabled() bool {
+	if p == nil {
+		return false
+	}
+	if p.Version != "1" && p.Version != "1.0" {
+		return false
+	}
+	return p.Mode == "" || p.Mode == "wait"
+}
+
+// pollInterval returns the availability re-check pacing while waiting.
+func (p *PlacementPolicy) pollInterval() time.Duration {
+	if p != nil && p.PollSeconds != nil && *p.PollSeconds > 0 {
+		return time.Duration(*p.PollSeconds * float64(time.Second))
+	}
+	return defaultPlacementPollInterval
+}
 
 // RetryPolicy defines retry behaviour for an execute node.
 type RetryPolicy struct {
