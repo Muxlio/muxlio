@@ -110,7 +110,7 @@ func writeAtomicWorkerJSON(path string, v any) error {
 	if path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := makeWorkerDirectory(filepath.Dir(path)); err != nil {
 		return err
 	}
 	raw, err := json.Marshal(v)
@@ -131,12 +131,37 @@ func writeAtomicWorkerJSON(path string, v any) error {
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return err
 	}
-	dir, err := os.Open(filepath.Dir(path))
+	return syncWorkerDirectory(filepath.Dir(path))
+}
+
+func syncWorkerDirectory(path string) error {
+	dir, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
 	return dir.Sync()
+}
+
+// Sync newly created directory entries before relying on files inside them.
+func makeWorkerDirectory(path string) error {
+	parent := filepath.Dir(path)
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := makeWorkerDirectory(parent); err != nil {
+			return err
+		}
+		if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	} else if err != nil {
+		return err
+	} else if !info.IsDir() {
+		return errors.New("worker state path is not a directory")
+	}
+	// Sync the parent on retries too. An earlier mkdir may have succeeded
+	// before its directory sync failed.
+	return syncWorkerDirectory(parent)
 }
 
 // executeSession fences local mutable state across attempts and processes.
@@ -331,6 +356,11 @@ func (s *ScriptExecutor) executeSession(req ExecuteRequest) (ExecuteResult, erro
 		}
 	}
 	if err := writeAtomicWorkerJSON(s.sessionReceiptPath(req.AttemptID), receipt); err != nil {
+		if req.sessionAssignment != nil {
+			// The full completion outbox can still retain the confirmed turn.
+			result.Error = "persisting session turn receipt: " + err.Error()
+			return result, nil
+		}
 		return fail("persisting session turn receipt: " + err.Error())
 	}
 	if intentPath != "" {

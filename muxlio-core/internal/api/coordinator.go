@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -53,6 +54,7 @@ type dispatchStore interface {
 
 // Coordinator implements the worker protocol over durable worker and dispatch state.
 type Coordinator struct {
+	completionMu sync.Mutex
 	// Serialize registration with heartbeat snapshots so a late heartbeat cannot
 	// restore a replaced process identity or overwrite its capacity.
 	workerMu             sync.Mutex
@@ -351,23 +353,77 @@ func (c *Coordinator) checkDispatchAuthority(runID string, req workers.ExecuteRe
 	return nil
 }
 
+type workerCompletionEvidence struct {
+	workers.ExecuteResult
+	Diagnostic    *diagnostic.Diagnostic `json:"diagnostic,omitempty"`
+	ReceiptDigest string                 `json:"receiptDigest,omitempty"`
+	Assignment    *state.Assignment      `json:"assignment,omitempty"`
+}
+
 func (c *Coordinator) Complete(workerID string, req WorkerCompletion) error {
+	_, err := c.CompleteWithDisposition(workerID, req)
+	return err
+}
+
+// CompleteWithDisposition processes a worker completion and returns a machine-readable
+// disposition indicating how the completion was handled. Workers should use the
+// disposition to decide when a pending outbox receipt may be safely removed.
+func (c *Coordinator) CompleteWithDisposition(workerID string, req WorkerCompletion) (string, error) {
 	if c.store == nil {
-		return errors.New("worker dispatch storage unavailable")
+		return "", errors.New("worker dispatch storage unavailable")
 	}
 	if c.initErr != nil {
-		return c.initErr
+		return "", c.initErr
 	}
+	c.completionMu.Lock()
+	defer c.completionMu.Unlock()
+	assignment := state.Assignment{CoordinatorEpoch: req.CoordinatorEpoch, RunID: req.RunID, ActivationID: req.ActivationID, WorkerID: workerID, Generation: req.Generation, AssignmentID: req.AssignmentID, AttemptID: req.AttemptID}
 	if req.ExecutionDurationMS != nil && *req.ExecutionDurationMS < 0 {
-		return invalidCompletionError{message: "executionDurationMs must be non-negative"}
+		return "", invalidCompletionError{message: "executionDurationMs must be non-negative"}
+	}
+	known, err := c.store.LookupWorkerAssignment(workerID, req.AssignmentID)
+	if err != nil {
+		return "", err
+	}
+	if known == nil || known.RunID != req.RunID || known.ActivationID != req.ActivationID ||
+		known.AttemptID != req.AttemptID || known.CoordinatorEpoch != req.CoordinatorEpoch {
+		// The timing store also recognizes retired assignment identities.
+		if known == nil {
+			if err := c.recordExecutionDuration(assignment, req.ExecutionDurationMS); err != nil {
+				return "", err
+			}
+		}
+		return state.CompletionRejected, staleAssignmentError{}
+	}
+	fencedGeneration := known.Generation == req.Generation+1 &&
+		(known.State == "uncertain" || known.State == "cancelled" || known.State == "failed")
+	legacyDiagnostic := req.receiptDigest == "" && req.CoordinatorEpoch == c.epoch && req.State != "cancelled" && req.Session == nil
+	if known.Generation != req.Generation && !fencedGeneration && !legacyDiagnostic {
+		return state.CompletionRejected, staleAssignmentError{}
+	}
+	saved, err := c.store.WorkerResult(req.AttemptID)
+	if err != nil {
+		return "", err
+	}
+	exactIdentity := known.Generation == req.Generation && known.State == req.State
+	if len(saved) != 0 && exactIdentity && req.receiptDigest != "" {
+		var previous struct {
+			ReceiptDigest string `json:"receiptDigest"`
+		}
+		if err := json.Unmarshal(saved, &previous); err != nil {
+			return "", err
+		}
+		if previous.ReceiptDigest == req.receiptDigest {
+			return c.duplicateCompletion(req.AssignmentID, saved)
+		}
 	}
 	if req.Accounting != nil {
 		if _, err := contract.CanonicalAccounting(*req.Accounting); err != nil {
-			return invalidCompletionError{message: "invalid completion accounting: " + err.Error()}
+			return "", invalidCompletionError{message: "invalid completion accounting: " + err.Error()}
 		}
 	}
 	if err := req.RemoteAccounting.Validate(); err != nil {
-		return invalidCompletionError{message: "invalid remote completion accounting: " + err.Error()}
+		return "", invalidCompletionError{message: "invalid remote completion accounting: " + err.Error()}
 	}
 	result := workers.ExecuteResult{OutputErrors: req.OutputErrors, AcknowledgedInputs: req.AcknowledgedInputs, Outputs: req.Outputs, Logs: req.Logs, Accounting: req.Accounting, RemoteAccounting: req.RemoteAccounting, Session: req.Session, SessionUnavailable: req.SessionUnavailable, TurnCompleted: req.TurnCompleted, FirstOutputAt: req.FirstOutputAt, Reconciliation: req.Reconciliation, RemoteTask: req.RemoteTask, ExecutionDurationMS: req.ExecutionDurationMS, WorkerStartedAt: req.WorkerStartedAt, Availability: req.Availability}
 	if result.Session != nil && (result.Session.OwnerWorker == "" || result.Session.OwnerEnvironment == "") {
@@ -394,60 +450,57 @@ func (c *Coordinator) Complete(workerID string, req WorkerCompletion) error {
 	}
 	if result.Availability != nil {
 		if err := result.Availability.Validate(); err != nil {
-			return invalidCompletionError{message: "invalid completion availability: " + err.Error()}
+			return "", invalidCompletionError{message: "invalid completion availability: " + err.Error()}
 		}
 	}
 	if req.State != "succeeded" && result.Error == "" {
 		result.Error = "worker assignment " + req.State
 	}
-	if req.State == "succeeded" {
+	if len(req.Outputs) != 0 {
 		if req.scopedWorker && c.Artifacts != nil {
 			if as, ok := c.store.(state.AssignmentArtifactStore); ok {
 				if err := as.VerifyAssignmentCommittedArtifacts(workerID, req.AssignmentID, req.Generation, collectOutputDigests(req.Outputs)); err != nil {
-					return invalidCompletionError{message: err.Error()}
+					return "", invalidCompletionError{message: err.Error()}
 				}
 			}
 		}
 		if err := workers.VerifyOutputArtifacts(c.Artifacts, req.Outputs); err != nil {
-			return invalidCompletionError{message: err.Error()}
+			return "", invalidCompletionError{message: err.Error()}
 		}
 	}
 	var detail *diagnostic.Diagnostic
 	if req.Error != nil {
 		detail = req.Error.Diagnostic
 	}
-	raw, err := json.Marshal(struct {
-		workers.ExecuteResult
-		Diagnostic *diagnostic.Diagnostic `json:"diagnostic,omitempty"`
-	}{result, detail})
+	evidence := workerCompletionEvidence{ExecuteResult: result, Diagnostic: detail, ReceiptDigest: req.receiptDigest}
+	raw, err := json.Marshal(evidence)
 	if err != nil {
-		return err
+		return "", err
 	}
-	assignment := state.Assignment{CoordinatorEpoch: req.CoordinatorEpoch, RunID: req.RunID, ActivationID: req.ActivationID, WorkerID: workerID, Generation: req.Generation, AssignmentID: req.AssignmentID, AttemptID: req.AttemptID}
 	if req.State != "succeeded" && req.State != "failed" && req.State != "cancelled" {
-		return invalidCompletionError{message: "invalid worker completion state"}
+		return "", invalidCompletionError{message: "invalid worker completion state"}
 	}
 	if req.EvidenceOnly && (req.State != "failed" || !req.TurnCompleted || result.Session == nil ||
 		len(req.Outputs) != 0 || req.Accounting != nil || len(req.AcknowledgedInputs) != 0) {
-		return invalidCompletionError{message: "invalid recovered session evidence"}
+		return "", invalidCompletionError{message: "invalid recovered session evidence"}
 	}
 	var persisted *workers.ExecuteRequest
 	if result.Session != nil || result.SessionUnavailable || result.TurnCompleted || len(result.AcknowledgedInputs) > 0 {
 		persisted, err = c.assignmentRequest(req.AssignmentID)
 		if err != nil {
-			return err
+			return "", err
 		}
 	}
 	if result.SessionUnavailable && (persisted == nil || persisted.Session == nil || persisted.Session.Mode != "create" ||
 		!persisted.Session.AllowStateless || result.Session != nil || result.TurnCompleted || len(result.AcknowledgedInputs) > 0) {
-		return invalidCompletionError{message: "stateless fallback does not match an optional session assignment"}
+		return "", invalidCompletionError{message: "stateless fallback does not match an optional session assignment"}
 	}
 	if len(result.AcknowledgedInputs) > 0 {
 		if persisted == nil || persisted.Session == nil || persisted.Session.Mode != "resume" || persisted.Session.Handle == nil {
-			return invalidCompletionError{message: "input acknowledgment requires a resumed session assignment"}
+			return "", invalidCompletionError{message: "input acknowledgment requires a resumed session assignment"}
 		}
 		if err := state.CheckSessionInputAcknowledgments(persisted.SessionInputs, result.AcknowledgedInputs); err != nil {
-			return invalidCompletionError{message: err.Error()}
+			return "", invalidCompletionError{message: err.Error()}
 		}
 	}
 	var receipt *state.SessionTurnReceipt
@@ -455,7 +508,7 @@ func (c *Coordinator) Complete(workerID string, req WorkerCompletion) error {
 		if err := result.Session.Validate(); err != nil || result.Session.OwnerWorker != workerID ||
 			result.Session.Executor != persisted.Executor ||
 			(persisted.Session.Handle != nil && !result.Session.Equal(*persisted.Session.Handle)) {
-			return invalidCompletionError{message: "session completion does not match the assigned session"}
+			return "", invalidCompletionError{message: "session completion does not match the assigned session"}
 		}
 		receipt = &state.SessionTurnReceipt{
 			AttemptID: req.AttemptID, RunID: req.RunID, ActivationID: req.ActivationID,
@@ -467,81 +520,75 @@ func (c *Coordinator) Complete(workerID string, req WorkerCompletion) error {
 		}
 	}
 	if req.EvidenceOnly && receipt == nil {
-		return invalidCompletionError{message: "recovered evidence requires an assigned managed session"}
+		return "", invalidCompletionError{message: "recovered evidence requires an assigned managed session"}
+	}
+	if exactIdentity && bytes.Equal(saved, raw) {
+		return c.duplicateCompletion(req.AssignmentID, saved)
 	}
 	if err := c.recordExecutionDuration(assignment, req.ExecutionDurationMS); err != nil {
-		return err
+		return "", err
 	}
-	if req.CoordinatorEpoch != c.epoch {
-		return c.reconcileWorkerSessionEvidence(assignment, req.State, raw, receipt)
-	}
-	ok, err := c.store.CompleteWorkerAssignment(assignment, req.State, time.Now(), raw)
-	if err != nil {
-		return err
-	}
-	if ok {
-		if persisted != nil && (result.Session != nil || len(result.AcknowledgedInputs) > 0) {
-			return c.applySessionInputResult(*persisted, result)
-		}
-		return nil
-	}
-	if receipt != nil && receipt.ProviderCompleted {
-		return c.reconcileWorkerSessionEvidence(assignment, req.State, raw, receipt)
-	}
-
-	if req.State == "cancelled" {
-		// This receipt confirms executor return, separately from revocation intent.
-		// It makes no claim about completion or rollback of external effects.
-		if err := c.store.RecordWorkerDiagnostic(assignment.AttemptID, raw); err != nil {
-			return err
-		}
-		ok, err = c.store.AckWorkerCompletionWithoutResult(assignment, req.State, req.Generation)
+	if !req.EvidenceOnly && req.CoordinatorEpoch == c.epoch && known.Generation == req.Generation && len(saved) == 0 {
+		ok, err := c.store.CompleteWorkerAssignment(assignment, req.State, time.Now(), raw)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if ok {
-			return nil
+			if persisted != nil && (result.Session != nil || len(result.AcknowledgedInputs) > 0) {
+				if err := c.applySessionInputResult(*persisted, result); err != nil {
+					return "", err
+				}
+			}
+			return state.CompletionCommitted, nil
 		}
 	}
-	if req.State != "cancelled" {
-		return c.recordDiagnosticCompletion(assignment, req.State, raw)
-	}
-	return staleAssignmentError{}
-}
-
-// A fenced assignment can prove its conversation advanced. Its workflow
-// outputs and accounting still belong to the fenced dispatch and are not adopted.
-func (c *Coordinator) reconcileWorkerSessionEvidence(a state.Assignment, terminal string, raw []byte, receipt *state.SessionTurnReceipt) error {
-	known, err := c.store.LookupWorkerAssignment(a.WorkerID, a.AssignmentID)
-	if err != nil {
-		return err
-	}
-	if known == nil || known.RunID != a.RunID || known.ActivationID != a.ActivationID ||
-		known.AttemptID != a.AttemptID || known.CoordinatorEpoch != a.CoordinatorEpoch ||
-		(known.Generation != a.Generation && !(known.State == "uncertain" && known.Generation == a.Generation+1)) {
-		return staleAssignmentError{}
-	}
+	// A fenced turn can prove the conversation advanced. Only matching
+	// uncertain bindings are eligible for session reconciliation.
 	if receipt != nil && receipt.ProviderCompleted && known.State == "uncertain" {
 		if store, ok := c.store.(state.SessionBindingStore); ok {
-			bindings, err := store.ListSessionBindings(a.RunID)
+			bindings, err := store.ListSessionBindings(assignment.RunID)
 			if err != nil {
-				return err
+				return "", err
 			}
 			for _, binding := range bindings {
-				if binding.LogicalKey != receipt.LogicalKey || binding.InFlightAttemptID != a.AttemptID || binding.Generation != receipt.SessionGeneration ||
+				if binding.LogicalKey != receipt.LogicalKey || binding.InFlightAttemptID != assignment.AttemptID || binding.Generation != receipt.SessionGeneration ||
 					binding.LastCommittedTurn+1 != receipt.TurnNumber ||
-					binding.InFlightAssignmentID != a.AssignmentID || binding.InFlightGeneration != a.Generation {
+					binding.InFlightAssignmentID != assignment.AssignmentID || binding.InFlightGeneration != assignment.Generation {
 					continue
 				}
-				receipt.LogicalKey = binding.LogicalKey
 				if err := store.RecordSessionTurnReceipt(*receipt); err != nil {
-					return err
+					return "", err
 				}
 				break
 			}
 		}
 	}
-	return c.recordDiagnosticCompletion(a, terminal, raw)
+	assignment.State = req.State
+	evidence.Assignment = &assignment
+	raw, err = json.Marshal(evidence)
+	if err != nil {
+		return "", err
+	}
+	return c.recordDiagnosticCompletion(assignment, req.State, raw)
+}
+
+func (c *Coordinator) duplicateCompletion(assignmentID string, saved []byte) (string, error) {
+	var result workers.ExecuteResult
+	if err := contract.DecodeJSON(saved, &result); err != nil {
+		return "", err
+	}
+	if result.Session != nil || len(result.AcknowledgedInputs) != 0 {
+		req, err := c.assignmentRequest(assignmentID)
+		if err != nil {
+			return "", err
+		}
+		if req != nil {
+			if err := c.applySessionInputResult(*req, result); err != nil {
+				return "", err
+			}
+		}
+	}
+	return state.CompletionDuplicate, nil
 }
 
 func (c *Coordinator) recordExecutionDuration(a state.Assignment, duration *int64) error {
@@ -551,18 +598,18 @@ func (c *Coordinator) recordExecutionDuration(a state.Assignment, duration *int6
 	return c.store.RecordWorkerExecutionDuration(a, *duration)
 }
 
-func (c *Coordinator) recordDiagnosticCompletion(a state.Assignment, terminalState string, raw []byte) error {
+func (c *Coordinator) recordDiagnosticCompletion(a state.Assignment, terminalState string, raw []byte) (string, error) {
 	if err := c.store.RecordWorkerDiagnostic(a.AttemptID, raw); err != nil {
-		return err
+		return "", err
 	}
 	ackState := terminalState
 	if ackState == "succeeded" {
 		ackState = "cancelled"
 	}
 	if _, err := c.store.AckWorkerCompletionWithoutResult(a, ackState, a.Generation); err != nil {
-		return err
+		return "", err
 	}
-	return nil
+	return state.CompletionDiagnostic, nil
 }
 
 func (c *Coordinator) AppendWorkerLog(workerID string, req WorkerLogAppend) error {

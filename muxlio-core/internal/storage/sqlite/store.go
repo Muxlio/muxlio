@@ -3080,7 +3080,8 @@ func (s *Store) LookupWorkerAssignment(workerID, assignmentID string) (*state.As
 func (s *Store) RecordWorkerDiagnostic(attemptID string, payload []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec(`INSERT INTO worker_diagnostics(attempt_id,payload_json,recorded_at) VALUES(?,?,?)`, attemptID, payload, rfc3339(time.Now()))
+	_, err := s.db.Exec(`INSERT INTO worker_diagnostics(attempt_id,payload_json,recorded_at) SELECT ?,?,?
+		WHERE NOT EXISTS (SELECT 1 FROM worker_diagnostics WHERE attempt_id=? AND payload_json=?)`, attemptID, payload, rfc3339(time.Now()), attemptID, payload)
 	return err
 }
 

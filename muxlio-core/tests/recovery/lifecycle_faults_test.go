@@ -22,6 +22,7 @@ import (
 	"github.com/muxlio/muxlio-core/internal/api"
 	"github.com/muxlio/muxlio-core/internal/artifacts"
 	"github.com/muxlio/muxlio-core/internal/plan"
+	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -75,7 +76,7 @@ func TestLifecycleFaultProcess(t *testing.T) {
 		inner := workers.NewScriptExecutor(cfg.Adapters, cfg.Work)
 		gate := lifecycleExecutor(func(req workers.ExecuteRequest) (workers.ExecuteResult, error) {
 			r, err := inner.Execute(req)
-			if err != nil || r.Error != "" {
+			if cfg.Boundary == "" || err != nil || r.Error != "" {
 				return r, err
 			}
 			lifecycleWrite(t, cfg.Boundary, true)
@@ -383,7 +384,8 @@ func TestLifecycleDroppedCompletionResponseIsIdempotent(t *testing.T) {
 	var completions atomic.Int32
 	var first []byte // only the completion goroutine accesses this
 	retried := make(chan struct{})
-	cfg := lifecycleWorkerConfig(server.URL, t.TempDir())
+	work := t.TempDir()
+	cfg := lifecycleWorkerConfig(server.URL, work)
 	cfg.HTTPClient = &http.Client{Transport: lifecycleTransport(func(req *http.Request) (*http.Response, error) {
 		if !strings.HasSuffix(req.URL.Path, "/complete") {
 			return http.DefaultTransport.RoundTrip(req)
@@ -404,11 +406,30 @@ func TestLifecycleDroppedCompletionResponseIsIdempotent(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
+		ackRaw, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(ackRaw))
+		var ack state.CompletionAcknowledgement
+		want := state.CompletionDuplicate
+		if n == 1 {
+			want = state.CompletionCommitted
+		}
+		if err := json.Unmarshal(ackRaw, &ack); err != nil || ack.Disposition != want || ack.ReceiptDigest != state.CompletionDigest(raw) {
+			t.Errorf("completion acknowledgement = %s (%v), want %s", ackRaw, err, want)
+		}
 		if n == 1 {
 			resp.Body.Close()
 			return nil, io.ErrUnexpectedEOF // coordinator committed; acknowledgement lost
 		}
 		if n == 2 {
+			resp.Body.Close()
+			resp.Body = io.NopCloser(bytes.NewReader(ackRaw[:len(ackRaw)/2]))
+			resp.ContentLength = int64(len(ackRaw))
+		}
+		if n == 3 {
 			close(retried)
 		}
 		return resp, nil
@@ -431,8 +452,12 @@ func TestLifecycleDroppedCompletionResponseIsIdempotent(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("completion was not retried after lost acknowledgement")
 	}
+	lifecycleWait(t, "acknowledged receipt removal", func() bool {
+		entries, err := os.ReadDir(filepath.Join(work, "pending-completions"))
+		return err == nil && len(entries) == 0
+	})
 	stop()
-	if completions.Load() != 2 {
+	if completions.Load() != 3 {
 		t.Fatalf("completions=%d", completions.Load())
 	}
 	acts, err := store.ListActivations(id)

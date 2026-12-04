@@ -238,7 +238,7 @@ func cmdWorkerStart(coordinator, workerID, capabilities, capacityArg, adaptersDi
 	} else {
 		executor.SupervisorIsolation = "trusted-sandbox-only"
 	}
-	err = workers.RunRemoteWorker(ctx, workers.RemoteWorkerConfig{CoordinatorURL: coordinator, WorkerID: workerID, Labels: isolationLabels, Capacity: capacity, Capabilities: caps, Token: token, BootstrapToken: bootstrapToken, CredentialStateFile: credStateFile, WorkBase: filepath.Join(dataDir, "work"), Workspace: workspace, Workspaces: bindings, ShutdownGracePeriod: 30 * time.Second}, executor)
+	err = workers.RunRemoteWorker(ctx, workers.RemoteWorkerConfig{CoordinatorURL: coordinator, WorkerID: workerID, Labels: isolationLabels, Capacity: capacity, Capabilities: caps, Token: token, BootstrapToken: bootstrapToken, CredentialStateFile: credStateFile, RequireDurableReceipts: true, WorkBase: filepath.Join(dataDir, "work"), Workspace: workspace, Workspaces: bindings, ShutdownGracePeriod: 30 * time.Second}, executor)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "worker stopped:", err)
 		return 1

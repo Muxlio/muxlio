@@ -9,10 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -124,8 +125,10 @@ type RemoteWorkerConfig struct {
 	HeartbeatInterval   time.Duration
 	HTTPClient          *http.Client
 	WorkBase            string
-	Workspaces          WorkspaceRegistry
-	Workspace           string
+	// RequireDurableReceipts rejects configuration without a receipt directory.
+	RequireDurableReceipts bool
+	Workspaces             WorkspaceRegistry
+	Workspace              string
 	// CapacityLimit optionally supplies a live admission limit (zero drains).
 	// It is read by the supervisor, never by executor goroutines.
 	CapacityLimit func() int
@@ -167,10 +170,14 @@ func loadPersistedWorkerCredential(path, workerID, coordinatorURL string) persis
 
 // RunRemoteWorker registers and polls until cancellation or drain. With a
 // shutdown grace period, cancellation drains admitted assignments first.
-func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Executor) error {
+func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Executor) (runErr error) {
 	if cfg.WorkerID == "" || cfg.CoordinatorURL == "" || (executor == nil && cfg.ExecutorFactory == nil) {
 		return fmt.Errorf("worker id, coordinator URL, and executor are required")
 	}
+	if cfg.RequireDurableReceipts && strings.TrimSpace(cfg.WorkBase) == "" {
+		return errors.New("durable worker requires a completion receipt directory")
+	}
+	var undurable sync.Map
 	parent := ctx
 	shutdown := parent.Done()
 	ctx, stop := context.WithCancel(ctx)
@@ -182,6 +189,10 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 			cancelActive()
 		}
 		children.Wait()
+		undurable.Range(func(_, _ any) bool {
+			runErr = errors.Join(runErr, errors.New("worker stopped with completion evidence lacking durable confirmation"))
+			return false
+		})
 	}()
 	base, err := url.Parse(strings.TrimRight(cfg.CoordinatorURL, "/"))
 	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" ||
@@ -248,7 +259,21 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		defer resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			if ack, ok := target.(*state.CompletionAcknowledgement); ok && resp.StatusCode == http.StatusConflict {
+				_ = json.Unmarshal(data, ack)
+			}
 			return resp.StatusCode, fmt.Errorf("coordinator returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+		}
+		if ack, ok := target.(*state.CompletionAcknowledgement); ok {
+			data, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+			if err != nil || (resp.ContentLength >= 0 && int64(len(data)) < resp.ContentLength && len(data) <= 4096) {
+				// Headers arrived, but delivery of the response did not finish.
+				return 0, errors.New("completion acknowledgement interrupted")
+			}
+			if len(data) > 4096 {
+				return resp.StatusCode, errors.New("completion acknowledgement exceeds size limit")
+			}
+			return resp.StatusCode, contract.DecodeJSON(data, ack)
 		}
 		if target != nil && resp.StatusCode != http.StatusNoContent {
 			if e = json.NewDecoder(resp.Body).Decode(target); e != nil {
@@ -418,6 +443,9 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 			if err == nil {
 				return status, nil
 			}
+			if attempt == 3 && strings.HasSuffix(path, "/complete") {
+				return status, err
+			}
 
 			// Check if error is retryable (network error or 5xx)
 			if status >= 500 || status == 0 {
@@ -447,10 +475,15 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 	if registered.ProtocolVersion != "" && registered.ProtocolVersion != remoteProtocolVersion {
 		return fmt.Errorf("coordinator selected unsupported worker protocol %q", registered.ProtocolVersion)
 	}
+	outbox := completionOutbox{workBase: cfg.WorkBase, path: "/v1/workers/" + url.PathEscape(cfg.WorkerID) + "/assignments/complete", call: retryableCall}
+	var persistenceDegraded bool
 	if cfg.WorkBase != "" {
-		replayPendingRemoteCompletions(cfg.WorkBase, cfg.WorkerID, retryableCall)
-		replayLocalSessionReceipts(cfg.WorkBase, cfg.WorkerID, retryableCall)
+		if err := outbox.replay(); err != nil {
+			slog.Error("worker completion receipt recovery degraded", "error", err)
+			persistenceDegraded = true
+		}
 	}
+
 	// Registration remains cancellable. Once registered, signal cancellation
 	// initiates drain while requests and children retain a live grace context.
 	if cfg.ShutdownGracePeriod > 0 {
@@ -528,10 +561,15 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		secrets map[string]string
 	}
 	type receipt struct {
-		id     string
-		status int
-		err    error
+		id               string
+		completion       remoteCompletion
+		raw              json.RawMessage
+		retained         bool
+		quarantine       bool
+		err              error
+		recoveryAttempts int
 	}
+
 	type pollResult struct {
 		assignment remoteAssignment
 		status     int
@@ -562,6 +600,7 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 	polling := false
 	limit := cfg.Capacity
 	draining := false
+	held := make(map[string]receipt)
 	drain := cfg.Drain
 	var shutdownDeadline <-chan time.Time
 	var shutdownTimer *time.Timer
@@ -572,7 +611,7 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 	}()
 	updateLimit := func() {
 		defer func() { advertised.Store(int64(limit)) }()
-		if draining {
+		if draining || persistenceDegraded {
 			limit = 0
 			return
 		}
@@ -707,7 +746,6 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 			telemetry.Duration(execCtx, "muxlio.execution.duration", time.Since(started), executeReq.Executor)
 			if execCtx.Err() != nil {
 				e = execCtx.Err()
-				r.Outputs = nil
 			}
 			if r.ExecutionDurationMS == nil && r.WorkerStartedAt != nil {
 				elapsed := time.Since(*r.WorkerStartedAt).Milliseconds()
@@ -759,7 +797,7 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		// Capture the snapshot before starting I/O; only the supervisor owns active.
 		capacity := limit
 		receiptSnapshot := append([]remoteInputReceipt(nil), pendingInputReceipts...)
-		body := remoteHeartbeat{InputReceipts: receiptSnapshot, InstanceID: registration.InstanceID, ProtocolVersion: remoteProtocolVersion, Active: ids, Leases: leases, Capacity: &capacity, AvailableSlots: slots, Draining: draining}
+		body := remoteHeartbeat{InputReceipts: receiptSnapshot, InstanceID: registration.InstanceID, ProtocolVersion: remoteProtocolVersion, Active: ids, Leases: leases, Capacity: &capacity, AvailableSlots: slots, Draining: draining || persistenceDegraded}
 		sentAt := time.Now()
 		children.Add(1)
 		go func() {
@@ -796,10 +834,10 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 			heartbeat()
 		}
 		updateLimit()
-		if draining && drainReported && len(active) == 0 && len(inputBusy) == 0 && len(pendingInputReceipts) == 0 && !polling && !heartbeating {
+		if draining && drainReported && len(held) == 0 && len(active) == 0 && len(inputBusy) == 0 && len(pendingInputReceipts) == 0 && !polling && !heartbeating {
 			return nil
 		}
-		if !draining && pollReady && !polling && len(active) < limit {
+		if !draining && !persistenceDegraded && pollReady && !polling && len(active) < limit {
 			polling = true
 			pollReady = false
 			children.Add(1)
@@ -919,6 +957,21 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 				heartbeat()
 			}
 		case <-ticker.C:
+			for id, pending := range held {
+				if pending.recoveryAttempts >= 3 {
+					continue
+				}
+				pending.recoveryAttempts++
+				held[id] = pending
+				path, err := outbox.persist(pending.completion, pending.raw)
+				if err == nil && pending.quarantine {
+					err = quarantinePendingRecord(path)
+				}
+				if err == nil {
+					delete(held, id)
+					undurable.Delete(id)
+				}
+			}
 			for _, child := range active {
 				if !child.leaseUntil.IsZero() && !child.leaseUntil.After(time.Now()) {
 					child.revoked = true
@@ -932,6 +985,9 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 			polling = false
 			if ctx.Err() != nil {
 				return nil
+			}
+			if persistenceDegraded {
+				continue
 			}
 			if p.err != nil {
 				return p.err
@@ -958,10 +1014,13 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 				reconciliation.Reason = diagnostic.Redact(RedactSecrets(reconciliation.Reason, executeReq.Secrets))
 				result.Reconciliation = &reconciliation
 			}
+			result.OutputErrors = maps.Clone(result.OutputErrors)
+			for port, message := range result.OutputErrors {
+				result.OutputErrors[port] = diagnostic.Redact(RedactSecrets(message, executeReq.Secrets))
+			}
 			completion := remoteCompletion{OutputErrors: result.OutputErrors, AcknowledgedInputs: result.AcknowledgedInputs, AssignmentID: assignment.AssignmentID, RunID: assignment.RunID, ActivationID: assignment.ActivationID, AttemptID: assignment.AttemptID, CoordinatorEpoch: assignment.CoordinatorEpoch, Generation: assignment.Generation, State: "succeeded", Outputs: result.Outputs, Logs: result.Logs, Accounting: result.Accounting, RemoteAccounting: result.RemoteAccounting, Session: result.Session, SessionUnavailable: result.SessionUnavailable, TurnCompleted: result.TurnCompleted, FirstOutputAt: result.FirstOutputAt, Reconciliation: result.Reconciliation, RemoteTask: result.RemoteTask, ExecutionDurationMS: result.ExecutionDurationMS, WorkerStartedAt: result.WorkerStartedAt, Availability: result.Availability}
 			if child.revoked {
 				completion.State = "cancelled"
-				completion.Outputs = nil
 				completion.Error = &remoteError{Code: "assignment_revoked", Message: "executor returned after assignment revocation; external effects may have completed", Retryable: false}
 			} else if execErr != nil || result.Error != "" {
 				completion.State = "failed"
@@ -979,103 +1038,59 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 				}
 			}
 
-			receiptFile := writePendingRemoteCompletion(cfg.WorkBase, completion)
+			var raw json.RawMessage
+			var receiptFile string
+			var persistErr error
+			if cfg.WorkBase != "" {
+				raw, persistErr = json.Marshal(completion)
+				if persistErr != nil {
+					persistErr = errors.New("cannot encode completion receipt")
+				} else {
+					receiptFile, persistErr = outbox.persist(completion, raw)
+				}
+			}
+			if persistErr != nil {
+				undurable.Store(completion.AssignmentID, true)
+				persistenceDegraded = true
+				slog.Error("worker completion persistence failed; crash durability unavailable", "error", persistErr)
+				heartbeat()
+			}
 			children.Add(1)
 			go func() {
 				defer children.Done()
-				status, err := retryableCall(http.MethodPost, "/v1/workers/"+url.PathEscape(cfg.WorkerID)+"/assignments/complete", completion, nil)
-				if err == nil || status == http.StatusConflict {
-					removePendingRemoteCompletion(receiptFile)
-					if err == nil && cfg.WorkBase != "" {
-						removePendingRemoteCompletion(filepath.Join(cfg.WorkBase, "session-receipts", safePathPart(completion.AttemptID)+".json"))
+				if cfg.WorkBase == "" {
+					status, err := retryableCall(http.MethodPost, outbox.path, completion, nil)
+					if status == http.StatusConflict {
+						err = nil // preserve behavior in ephemeral worker mode
 					}
+					select {
+					case receipts <- receipt{id: completion.AssignmentID, retained: true, err: err}:
+					case <-ctx.Done():
+					}
+					return
+				}
+				retained, quarantine, err := outbox.deliver(receiptFile, completion, raw, false)
+				if retained {
+					undurable.Delete(completion.AssignmentID)
 				}
 				select {
-				case receipts <- receipt{completion.AssignmentID, status, err}:
+				case receipts <- receipt{id: completion.AssignmentID, completion: completion, raw: raw, retained: retained, quarantine: quarantine, err: err}:
 				case <-ctx.Done():
 				}
 			}()
 		case r := <-receipts:
 			delete(active, r.id)
-			if ctx.Err() != nil {
-				return nil
-			}
-			if r.err != nil && r.status != 409 {
+			if cfg.WorkBase == "" && r.err != nil && ctx.Err() == nil {
 				return r.err
 			}
-			pollReady = true
-		}
-	}
-}
-
-func writePendingRemoteCompletion(workBase string, completion remoteCompletion) string {
-	if workBase == "" || completion.AssignmentID == "" {
-		return ""
-	}
-	target := filepath.Join(workBase, "pending-completions", safePathPart(completion.AssignmentID)+".json")
-	if err := writeAtomicWorkerJSON(target, completion); err != nil {
-		return ""
-	}
-	return target
-}
-
-func removePendingRemoteCompletion(path string) {
-	if path != "" {
-		_ = os.Remove(path)
-	}
-}
-
-func replayPendingRemoteCompletions(workBase, workerID string, call func(string, string, any, any) (int, error)) {
-	dir := filepath.Join(workBase, "pending-completions")
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		full := filepath.Join(dir, entry.Name())
-		raw, readErr := os.ReadFile(full)
-		if readErr != nil {
-			continue
-		}
-		var completion remoteCompletion
-		if json.Unmarshal(raw, &completion) != nil || completion.AssignmentID == "" {
-			continue
-		}
-		status, sendErr := call(http.MethodPost, "/v1/workers/"+url.PathEscape(workerID)+"/assignments/complete", completion, nil)
-		if sendErr == nil || status == http.StatusConflict {
-			_ = os.Remove(full)
-			if sendErr == nil {
-				removePendingRemoteCompletion(filepath.Join(workBase, "session-receipts", safePathPart(completion.AttemptID)+".json"))
+			if !r.retained {
+				held[r.id] = r
+				persistenceDegraded = true
 			}
-		}
-	}
-}
-
-func replayLocalSessionReceipts(workBase, workerID string, call func(string, string, any, any) (int, error)) {
-	dir := filepath.Join(workBase, "session-receipts")
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		full := filepath.Join(dir, entry.Name())
-		raw, err := os.ReadFile(full)
-		if err != nil {
-			continue
-		}
-		var receipt localSessionTurnReceipt
-		if json.Unmarshal(raw, &receipt) != nil || receipt.Completion == nil {
-			continue
-		}
-		status, err := call(http.MethodPost, "/v1/workers/"+url.PathEscape(workerID)+"/assignments/complete", *receipt.Completion, nil)
-		if err == nil || status == http.StatusConflict {
-			_ = os.Remove(full)
+			if r.err != nil && ctx.Err() == nil {
+				slog.Warn("worker completion receipt remains unresolved", "error", r.err)
+			}
+			pollReady = true
 		}
 	}
 }

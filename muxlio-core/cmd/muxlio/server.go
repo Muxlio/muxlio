@@ -994,7 +994,7 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 				if workerCtx.Err() != nil || admissionCtx.Err() != nil {
 					return
 				}
-				err := workers.RunRemoteWorker(workerCtx, workers.RemoteWorkerConfig{CoordinatorURL: workerURL, WorkerID: "local", Labels: isolationLabels, Capacity: config.WorkerCapacity, CapacityLimit: func() int { return config.WorkerCapacity }, Capabilities: caps, Token: workerToken, WorkBase: filepath.Join(dataDir, "work"), Workspace: config.Workspace, Workspaces: config.Workspaces, ShutdownGracePeriod: drainDeadline, ForceStop: forceWorker}, executor)
+				err := workers.RunRemoteWorker(workerCtx, workers.RemoteWorkerConfig{CoordinatorURL: workerURL, WorkerID: "local", Labels: isolationLabels, Capacity: config.WorkerCapacity, CapacityLimit: func() int { return config.WorkerCapacity }, Capabilities: caps, Token: workerToken, RequireDurableReceipts: true, WorkBase: filepath.Join(dataDir, "work"), Workspace: config.Workspace, Workspaces: config.Workspaces, ShutdownGracePeriod: drainDeadline, ForceStop: forceWorker}, executor)
 				if err == nil || workerCtx.Err() != nil || admissionCtx.Err() != nil {
 					return
 				}

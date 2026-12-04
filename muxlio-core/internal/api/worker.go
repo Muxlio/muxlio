@@ -82,6 +82,7 @@ type WorkerAssignment struct {
 
 type WorkerCompletion struct {
 	scopedWorker        bool
+	receiptDigest       string
 	EvidenceOnly        bool                             `json:"evidenceOnly,omitempty"`
 	RemoteAccounting    *contract.RemoteAccountingUpdate `json:"remoteAccounting,omitempty"`
 	OutputErrors        map[string]string                `json:"outputErrors,omitempty"`
@@ -355,21 +356,52 @@ func (h *WorkerProtocolHandler) serveHTTP(w http.ResponseWriter, r *http.Request
 				writeError(w, http.StatusMethodNotAllowed, CodeMethodNotAllowed, "use POST")
 				return
 			}
-			var req WorkerCompletion
-			if !decodeWorkerJSON(w, r, &req) {
+			var payload json.RawMessage
+			if !decodeWorkerJSON(w, r, &payload) {
 				return
 			}
+			var req WorkerCompletion
+			if err := contract.DecodeJSON(payload, &req); err != nil {
+				writeError(w, http.StatusBadRequest, CodeInvalidJSON, "invalid completion receipt")
+				return
+			}
+			req.receiptDigest = state.CompletionDigest(payload)
 			if req.AssignmentID == "" || req.Generation < 1 || req.CoordinatorEpoch < 1 || req.RunID == "" || req.ActivationID == "" || req.AttemptID == "" || (req.State != "succeeded" && req.State != "failed" && req.State != "cancelled") {
 				writeError(w, http.StatusBadRequest, CodeInvalidCompletion, "assignment identity, positive coordinator epoch and generation, and terminal state are required")
 				return
 			}
 			caller := CallerFromRequest(r)
 			req.scopedWorker = caller.WorkerID != "" && !caller.IsAdmin && !caller.TrustedWorker
-			if err := h.backend.Complete(workerID, req); err != nil {
-				writeWorkerBackendError(w, err)
-				return
+			ack := state.CompletionAcknowledgement{Accepted: true, ReceiptDigest: req.receiptDigest}
+			if backend, ok := h.backend.(interface {
+				CompleteWithDisposition(string, WorkerCompletion) (string, error)
+			}); ok {
+				var err error
+				ack.Disposition, err = backend.CompleteWithDisposition(workerID, req)
+				if ack.Disposition == state.CompletionRejected {
+					message := err.Error()
+					d := diagnostic.New(CodeStaleAssignment, "request", message, codeFix[CodeStaleAssignment])
+					writeJSON(w, http.StatusConflict, struct {
+						APIError
+						Disposition   string `json:"disposition"`
+						ReceiptDigest string `json:"receiptDigest"`
+					}{
+						APIError{ID: d.ID, Severity: "error", Phase: "request", Code: CodeStaleAssignment, Message: message, Fix: codeFix[CodeStaleAssignment]},
+						ack.Disposition, ack.ReceiptDigest,
+					})
+					return
+				}
+				if err != nil {
+					writeWorkerBackendError(w, err)
+					return
+				}
+			} else {
+				if err := h.backend.Complete(workerID, req); err != nil {
+					writeWorkerBackendError(w, err)
+					return
+				}
 			}
-			writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true})
+			writeJSON(w, http.StatusAccepted, ack)
 			return
 		}
 	}
@@ -387,7 +419,7 @@ func validLeaseTime(value string) bool {
 }
 
 func decodeWorkerJSON(w http.ResponseWriter, r *http.Request, target any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+	r.Body = http.MaxBytesReader(w, r.Body, state.MaxWorkerJSONBytes)
 	d := json.NewDecoder(r.Body)
 	d.UseNumber()
 	if err := d.Decode(target); err != nil {

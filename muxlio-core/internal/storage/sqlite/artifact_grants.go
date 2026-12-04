@@ -569,8 +569,8 @@ func (s *Store) VerifyAssignmentCommittedArtifacts(workerID, assignmentID string
 	var attemptID string
 	var requestJSON []byte
 	if err := tx.QueryRow(
-		`SELECT a.attempt_id, d.request_json FROM assignments a JOIN dispatches d ON d.attempt_id=a.attempt_id WHERE a.assignment_id=? AND a.worker_id=? AND a.generation=?`,
-		assignmentID, workerID, generation,
+		`SELECT a.attempt_id, d.request_json FROM assignments a JOIN dispatches d ON d.attempt_id=a.attempt_id WHERE a.assignment_id=? AND a.worker_id=? AND (a.generation=? OR (a.generation=?+1 AND a.state IN ('uncertain','cancelled','failed')))`,
+		assignmentID, workerID, generation, generation,
 	).Scan(&attemptID, &requestJSON); err != nil {
 		if err == sql.ErrNoRows {
 			return state.ErrArtifactStaleAssignment
