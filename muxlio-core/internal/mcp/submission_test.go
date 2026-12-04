@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -42,6 +43,39 @@ func TestStartRunForwardsStableIdempotencyKey(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("requests=%d", calls)
+	}
+}
+
+func TestRunSubmissionNormalizesNullInput(t *testing.T) {
+	plan := `{"irVersion":"1.0","name":"submit","root":"root","subgraphs":{"root":{"nodes":[]}}}`
+	var bodies []string
+	coordinator := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(body))
+		switch r.URL.Path {
+		case "/v1/runs/preflight":
+			_, _ = w.Write([]byte(`{"feasible":true}`))
+		case "/v1/runs":
+			_, _ = w.Write([]byte(`{"runId":"r","state":"running"}`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer coordinator.Close()
+	s := &server{api: newAPIClient(coordinator.URL, "token")}
+	args := json.RawMessage(`{"plan":` + plan + `,"input":null}`)
+	for _, tool := range []string{"preflight_run", "start_run"} {
+		if got := s.dispatchTool(tool, args); got.IsError {
+			t.Fatalf("%s: %+v", tool, got)
+		}
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("calls=%d", len(bodies))
+	}
+	for i, body := range bodies {
+		if strings.Contains(body, `"input":null`) || !strings.Contains(body, `"input":{}`) {
+			t.Fatalf("call %d body=%s", i, body)
+		}
 	}
 }
 

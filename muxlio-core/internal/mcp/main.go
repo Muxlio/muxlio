@@ -1010,9 +1010,7 @@ func (s *server) toolTest(args json.RawMessage) toolCallResult {
 	if params.Path == "" {
 		return errResult("path is required")
 	}
-	if len(params.Input) == 0 {
-		params.Input = json.RawMessage(`{}`)
-	}
+	params.Input = defaultJSONObjectInput(params.Input)
 
 	absPath, err := filepath.Abs(params.Path)
 	if err != nil {
@@ -1207,9 +1205,7 @@ func (s *server) toolStartRun(args json.RawMessage) toolCallResult {
 	if selectors != 1 {
 		return errResult("select exactly one of plan, planDigest, or workflowId")
 	}
-	if len(params.Input) == 0 {
-		params.Input = json.RawMessage(`{}`)
-	}
+	params.Input = defaultJSONObjectInput(params.Input)
 
 	// Referenced definitions are resolved and validated by the coordinator.
 	if hasPlan {
@@ -1498,7 +1494,7 @@ func (s *server) toolPreflightRun(args json.RawMessage) toolCallResult {
 		body["workflowId"], _ = json.Marshal(params.WorkflowID)
 	}
 	if len(params.Input) > 0 {
-		body["input"] = params.Input
+		body["input"] = defaultJSONObjectInput(params.Input)
 	}
 	if params.WorkspaceID != "" {
 		body["workspaceId"], _ = json.Marshal(params.WorkspaceID)
@@ -1552,6 +1548,15 @@ func (s *server) toolServerHealth() toolCallResult {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+// defaultJSONObjectInput treats omitted or JSON-null input as {} so coordinator
+// validation matches start_run and preflight defaults.
+func defaultJSONObjectInput(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || string(raw) == "null" {
+		return json.RawMessage(`{}`)
+	}
+	return raw
+}
 
 func extractRunID(args json.RawMessage) (string, error) {
 	var params struct {
