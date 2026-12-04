@@ -469,15 +469,15 @@ class IRBuilder implements BuildContext {
       remoteTask: opts.remoteTask,
       workspaceMode: opts.workspaceMode,
       concurrencyKeys: opts.concurrencyKeys,
-      fallbackExecutors: opts.fallbackExecutors,
       task: opts.task,
       params: opts.params,
-      inputs: opts.inputs,
-      outputs: opts.outputs,
       timeoutSeconds: opts.timeoutSeconds,
       queueTimeoutSeconds: opts.queueTimeoutSeconds,
       retry: opts.retry,
     };
+    if (opts.fallbackExecutors?.length) node.fallbackExecutors = opts.fallbackExecutors;
+    if (opts.inputs && Object.keys(opts.inputs).length > 0) node.inputs = opts.inputs;
+    if (opts.outputs && Object.keys(opts.outputs).length > 0) node.outputs = opts.outputs;
     this.nodes.push(node);
 
     const outputs: Record<string, Binding> = {};

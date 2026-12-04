@@ -32,6 +32,26 @@ test('equivalent symbolic and builder workflows share digest when executor lists
   assert.equal(symbolic.digest, builder.digest);
 });
 
+test('defineWorkflow omits empty execute collections for workflow digest parity', () => {
+  const taskDef = task({ executor: 'alpha', fallbackExecutors: [] });
+  const symbolic = workflow('parity-empty-collections', {
+    build: ({ step }) => {
+      step('work', taskDef, {});
+    },
+  }).plan;
+  const builder = defineWorkflow({
+    name: 'parity-empty-collections',
+    build: (g) => {
+      g.execute('work', { executor: 'alpha', fallbackExecutors: [], inputs: {}, outputs: {} });
+    },
+  }).plan;
+  assert.equal(symbolic.digest, builder.digest);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(builder.subgraphs.root.nodes[0])),
+    JSON.parse(JSON.stringify(symbolic.subgraphs.root.nodes[0])),
+  );
+});
+
 test('defineWorkflow matches workflow requiredExecutors ordering', () => {
   const opts = { executor: 'beta' };
   const symbolic = workflow('parity', {
