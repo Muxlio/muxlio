@@ -1,7 +1,6 @@
 package workers
 
 import (
-	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
@@ -199,18 +198,7 @@ func (s *ScriptExecutor) executeSession(req ExecuteRequest) (ExecuteResult, erro
 	invocationEnvironment := fmt.Sprintf("%x", sha256.Sum256(invocation))
 	owner := s.sessionOwner()
 	environment := s.SessionEnvironment()
-	ctx := req.Context
-	if ctx == nil {
-		ctx = s.Context
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	timeout := s.Timeout
-	if timeout <= 0 {
-		timeout = 10 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := s.attemptContext(req)
 	defer cancel()
 	req.Context = ctx
 	var path string

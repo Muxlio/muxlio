@@ -34,6 +34,9 @@ func TestSessionAdapterProcess(t *testing.T) {
 	}
 	statePath := filepath.Join(os.Getenv("SESSION_FIXTURE_STATE"), "provider-state")
 	if req.Session.Mode == "create" {
+		if req.Task == "slow" {
+			time.Sleep(200 * time.Millisecond)
+		}
 		if req.Task == "unsupported" {
 			result.SessionUnavailable = true
 			return
@@ -135,6 +138,14 @@ func createSession(t *testing.T, s *ScriptExecutor, task string) *contract.Sessi
 		t.Fatalf("create: %+v %v", result, err)
 	}
 	return result.Session
+}
+
+func TestPersistentSessionExecutorTimeoutOverridesWorkerDefault(t *testing.T) {
+	s := sessionExecutor(t)
+	s.Timeout = 50 * time.Millisecond
+	s.Executors = map[string]ExecutorConfig{"test": {TimeoutSeconds: 2}}
+
+	createSession(t, s, "slow")
 }
 
 func TestPersistentSessionResumeAndAffinity(t *testing.T) {

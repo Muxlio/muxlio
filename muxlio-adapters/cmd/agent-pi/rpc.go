@@ -557,7 +557,9 @@ func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string, sessionCtx *piS
 		case err := <-write:
 			write = nil
 			if err != nil {
-				if runErr == nil && !interrupted && run.statsRequest != finalStatsID {
+				// Pi may exit while the final state command is being written.
+				// Drain stdout and check for the required reply at completion.
+				if runErr == nil && !interrupted && !run.finalStateSent && run.statsRequest != finalStatsID {
 					runErr = errors.New("could not write an RPC command to Pi")
 				}
 				closeInput()
@@ -629,7 +631,7 @@ func runPiRPC(ctx context.Context, cmd *exec.Cmd, prompt string, sessionCtx *piS
 	}
 	var text string
 	completed := false
-	if runErr == nil && sessionCtx != nil && run.finalStateSent && !run.finalState {
+	if runErr == nil && sessionCtx != nil && run.accepted && run.settled && !run.finalState {
 		runErr = errors.New("Pi exited without a final session state")
 	}
 	if runErr == nil {

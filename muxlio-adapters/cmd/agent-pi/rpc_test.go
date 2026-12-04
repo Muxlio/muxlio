@@ -273,7 +273,7 @@ func TestPiFixtureProcess(t *testing.T) {
 	case "persistent-no-final":
 		write(promptReply, start, complete, settled)
 		os.Exit(0)
-	case "persistent-busy-final":
+	case "persistent-dropped-final", "persistent-busy-final":
 		write(promptReply, start, complete, settled)
 	case "missing-baseline", "fractional-context":
 		write(promptReply, start, complete, settled)
@@ -410,6 +410,9 @@ func TestPiFixtureProcess(t *testing.T) {
 			}
 		case "get_state":
 			if command.ID == finalStateID {
+				if mode == "persistent-dropped-final" {
+					os.Exit(0)
+				}
 				if mode == "persistent-busy-final" {
 					write(`{"type":"response","id":"muxlio-final-state","command":"get_state","success":true,"data":{"sessionId":"fixture-session","pendingMessageCount":1}}`)
 					continue
@@ -442,6 +445,7 @@ func checkAdapterFixture(prompt string) {
 func TestRPCPersistentFinalState(t *testing.T) {
 	for _, tc := range []struct{ mode, want string }{
 		{"persistent-no-final", "without a final session state"},
+		{"persistent-dropped-final", "without a final session state"},
 		{"persistent-busy-final", "Pi reported a busy session"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
@@ -449,8 +453,9 @@ func TestRPCPersistentFinalState(t *testing.T) {
 			defer cancel()
 			session := &piSessionContext{allocSessionID: "fixture-session", sessionsDir: t.TempDir()}
 			result := runPiRPC(ctx, fixtureCommand(t, tc.mode), "fixture prompt", session, nil)
-			if result.err == nil || !strings.Contains(result.err.Error(), tc.want) || result.completed {
-				t.Fatalf("unexpected result: %+v", result)
+			if result.err == nil || !strings.Contains(result.err.Error(), tc.want) || result.completed || result.text != "" {
+				t.Fatalf("expected error containing %q and no completion, got error %v, text %q, completed=%t\n%s",
+					tc.want, result.err, result.text, result.completed, result.diagnostics)
 			}
 		})
 	}

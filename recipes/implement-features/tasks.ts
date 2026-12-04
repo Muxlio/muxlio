@@ -92,4 +92,3 @@ export const requireCleanWorkspace = task({
   task: 'Require a clean workspace before beginning a feature.',
   params: { program: 'git', args: ['status', '--porcelain'], cwd: '.', onNonZero: 'fail', failOnOutput: true },
 });
-

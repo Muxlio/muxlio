@@ -89,6 +89,24 @@ func (s *ScriptExecutor) NewAttempt() Executor {
 	return &clone
 }
 
+func (s *ScriptExecutor) attemptContext(req ExecuteRequest) (context.Context, context.CancelFunc) {
+	timeout := s.Timeout
+	if timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+	if seconds := s.Executors[req.Executor].TimeoutSeconds; seconds > 0 {
+		timeout = time.Duration(seconds) * time.Second
+	}
+	parent := req.Context
+	if parent == nil {
+		parent = s.Context
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	return context.WithTimeout(parent, timeout)
+}
+
 // scriptPath converts an executor name to an absolute script path.
 func (s *ScriptExecutor) scriptPath(executor string) string {
 	if cfg, ok := s.Executors[executor]; ok && strings.TrimSpace(cfg.ExecutablePath) != "" {
@@ -266,21 +284,7 @@ func (s *ScriptExecutor) execute(req ExecuteRequest) (ExecuteResult, error) {
 		defer launch.Cleanup()
 	}
 	cmd := launch.Command
-	timeout := s.Timeout
-	if timeout <= 0 {
-		timeout = 10 * time.Minute
-	}
-	if seconds := s.Executors[req.Executor].TimeoutSeconds; seconds > 0 {
-		timeout = time.Duration(seconds) * time.Second
-	}
-	parent := req.Context
-	if parent == nil {
-		parent = s.Context
-	}
-	if parent == nil {
-		parent = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(parent, timeout)
+	ctx, cancel := s.attemptContext(req)
 	defer cancel()
 	configureProcess(cmd)
 	cmd.Stdin = bytes.NewReader(stdin)
