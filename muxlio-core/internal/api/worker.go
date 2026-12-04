@@ -12,6 +12,7 @@ import (
 
 	"github.com/muxlio/muxlio-adapters/contract"
 	"github.com/muxlio/muxlio-core/internal/state"
+	"github.com/muxlio/muxlio-core/internal/subsystemhealth"
 )
 
 // WorkerProtocolVersion is the current outbound worker wire contract.
@@ -51,6 +52,7 @@ type WorkerRegistrationResult struct {
 }
 
 type WorkerHeartbeat struct {
+	ReceiptOutbox   *subsystemhealth.SubsystemReading `json:"receiptOutbox,omitempty"`
 	authority       *state.WorkerAuthority
 	InputReceipts   []liveInputReceipt      `json:"inputReceipts,omitempty"`
 	Leases          []state.AssignmentLease `json:"leases,omitempty"`

@@ -139,3 +139,11 @@ func LeaseAge(ctx context.Context, workerID string, age time.Duration) {
 		h.Record(ctx, age.Seconds(), metric.WithAttributes(attribute.String(AttrWorkerID, workerID)))
 	}
 }
+
+// SubsystemCycle records consecutive failures using only fixed subsystem names.
+func SubsystemCycle(ctx context.Context, subsystem string, failures int) {
+	gauge, err := otel.Meter(scope).Int64Gauge("muxlio.subsystem.consecutive_failures")
+	if err == nil {
+		gauge.Record(ctx, int64(failures), metric.WithAttributes(attribute.String("muxlio.subsystem", subsystem)))
+	}
+}

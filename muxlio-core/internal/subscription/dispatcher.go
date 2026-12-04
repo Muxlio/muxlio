@@ -14,6 +14,13 @@ import (
 // executing commands supplied through the management API.
 type Hook func(context.Context, []byte, string) error
 
+// SubsystemHealthReporter is implemented by the coordinator's health tracker.
+// The dispatcher only needs RecordSuccess and RecordFailure.
+type SubsystemHealthReporter interface {
+	RecordSuccess(name string, pending *int)
+	RecordFailure(name string, err error, pending *int)
+}
+
 // Dispatcher is owned by one coordinator process. Only one Run or Tick may
 // execute at a time. Hooks must be configured before starting the dispatcher.
 type Dispatcher struct {
@@ -39,13 +46,40 @@ var errHookSlotBusy = errors.New("muxlio: local hook slot busy")
 // Run delivers independently of workflow execution. Persistence failures are
 // retried on the next poll; cursors advance only after durable enqueue.
 func (d *Dispatcher) Run(ctx context.Context) {
+	d.RunWithHealth(ctx, nil)
+}
+
+// RunWithHealth is like Run but reports tick outcomes to the given health
+// reporter. When reporter is nil, RunWithHealth behaves identically to Run.
+func (d *Dispatcher) RunWithHealth(ctx context.Context, health SubsystemHealthReporter) {
+	const subsystem = "subscription_dispatch"
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		_ = d.Tick(ctx, time.Now().UTC())
+		if progress, ok := health.(interface{ StartCycle(string, time.Duration) }); ok {
+			// A batch can include up to 32 individual five-second delivery timeouts.
+			progress.StartCycle(subsystem, 3*time.Minute)
+		}
+		var delivery deliveryCycle
+		err := d.tick(ctx, time.Now().UTC(), &delivery)
+		if ctx.Err() != nil {
+			return
+		}
+		if health != nil {
+			if err != nil {
+				health.RecordFailure(subsystem, err, nil)
+			} else {
+				health.RecordSuccess(subsystem, nil)
+			}
+			if delivery.err != nil {
+				health.RecordFailure("subscription_delivery", delivery.err, nil)
+			} else if delivery.attempted {
+				health.RecordSuccess("subscription_delivery", nil)
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -54,7 +88,16 @@ func (d *Dispatcher) Run(ctx context.Context) {
 	}
 }
 
+type deliveryCycle struct {
+	attempted bool
+	err       error
+}
+
 func (d *Dispatcher) Tick(ctx context.Context, now time.Time) error {
+	return d.tick(ctx, now, &deliveryCycle{})
+}
+
+func (d *Dispatcher) tick(ctx context.Context, now time.Time, delivery *deliveryCycle) error {
 	started := time.Now()
 	subs, err := d.Store.ListSubscriptions()
 	if err != nil {
@@ -188,6 +231,15 @@ func (d *Dispatcher) Tick(ctx context.Context, now time.Time) error {
 			continue
 		}
 		attempted++
+		delivery.attempted = true
+		if err != nil {
+			// Targets and hook errors can contain credentials or payload data.
+			reason := "webhook delivery failed; check the target and delivery attempts"
+			if deliverSub.IsLocalHook() {
+				reason = "local hook delivery failed; check the hook configuration"
+			}
+			delivery.err = errors.New(reason)
+		}
 		// Include fanout and earlier attempts in this batch, while preserving
 		// the caller's clock (which can be synthetic in tests).
 		finished := now.Add(time.Since(started))

@@ -17,6 +17,7 @@ import (
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 	"github.com/muxlio/muxlio-core/internal/subscription"
+	"github.com/muxlio/muxlio-core/internal/subsystemhealth"
 )
 
 func must(t *testing.T, err error) {
@@ -557,6 +558,139 @@ func TestDeliveryPreservesJSONNumbersAcrossPersistenceAndRetry(t *testing.T) {
 	for _, number := range []string{"9007199254740993", "0.1234567890123456789012345"} {
 		if !bytes.Contains(bodies[0], []byte(number)) {
 			t.Fatalf("delivery changed number %s: %s", number, bodies[0])
+		}
+	}
+}
+
+// stubDispatchHealth collects health recordings for assertions.
+type stubDispatchHealth struct {
+	mu       sync.Mutex
+	success  int
+	failures int
+}
+
+func (h *stubDispatchHealth) RecordSuccess(_ string, _ *int) {
+	h.mu.Lock()
+	h.success++
+	h.mu.Unlock()
+}
+
+func (h *stubDispatchHealth) RecordFailure(_ string, _ error, _ *int) {
+	h.mu.Lock()
+	h.failures++
+	h.mu.Unlock()
+}
+
+func (h *stubDispatchHealth) counts() (int, int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.success, h.failures
+}
+
+func TestRunWithHealthReportsTickOutcomes(t *testing.T) {
+	s, err := sqlite.Open(filepath.Join(t.TempDir(), "health.db"))
+	must(t, err)
+	defer s.Close()
+
+	d := subscription.Dispatcher{Store: s, Events: s}
+	health := &stubDispatchHealth{}
+	ctx, cancel := context.WithCancel(context.Background())
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.RunWithHealth(ctx, health)
+	}()
+
+	// Wait for at least one successful tick.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		successes, _ := health.counts()
+		if successes > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no successful tick recorded")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunWithHealth did not stop after context cancellation")
+	}
+	successes, failures := health.counts()
+	if successes == 0 {
+		t.Fatal("expected at least one success recording")
+	}
+	// No failures on an empty store with no broken subscriptions.
+	if failures != 0 {
+		t.Fatalf("unexpected failures=%d on healthy store", failures)
+	}
+}
+
+func TestRunWithNilHealthDoesNotPanic(t *testing.T) {
+	s, err := sqlite.Open(filepath.Join(t.TempDir(), "nilhealth.db"))
+	must(t, err)
+	defer s.Close()
+
+	d := subscription.Dispatcher{Store: s, Events: s}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	// Must not panic when health is nil.
+	d.RunWithHealth(ctx, nil)
+}
+
+func TestUnreachableSubscriptionDoesNotBlockOtherDeliveries(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "deliveries.db"))
+	must(t, err)
+	defer store.Close()
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closed.Close()
+	received := make(chan struct{}, 1)
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		received <- struct{}{}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer healthy.Close()
+	for i, url := range []string{closed.URL, healthy.URL} {
+		sub := definition(url)
+		sub.ID = fmt.Sprintf("sub-%d", i)
+		must(t, store.CreateSubscription(sub))
+		must(t, store.EnqueueDelivery(subscription.Delivery{
+			ID: sub.ID, SubscriptionID: sub.ID, State: subscription.StatePending, EventID: "run:1",
+		}))
+	}
+	health := subsystemhealth.NewTracker()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	d := subscription.Dispatcher{Store: store, Events: store}
+	done := make(chan struct{})
+	go func() { defer close(done); d.RunWithHealth(ctx, health) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-received:
+	case <-ctx.Done():
+		t.Fatal("healthy target was blocked")
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		delivery, ok := health.Get("subscription_delivery")
+		if ok {
+			if delivery.LatestFailure == "" || bytes.Contains([]byte(delivery.LatestFailure), []byte(closed.URL)) {
+				t.Fatalf("unexpected delivery failure %+v", delivery)
+			}
+			if dispatch, _ := health.Get("subscription_dispatch"); dispatch.Status != subsystemhealth.StatusOK {
+				t.Fatalf("dispatch failed %+v", dispatch)
+			}
+			break
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatal("missing delivery failure")
 		}
 	}
 }

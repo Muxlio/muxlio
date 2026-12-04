@@ -50,6 +50,10 @@ func cmdRemote(command string, args []string, dataDir string) int {
 	workflowID := fs.String("workflow-id", "", "registered named workflow ID")
 	tokenFlag := fs.String("token", "", "bearer authentication token")
 	tokenFile := fs.String("token-file", "", "file containing bearer authentication token")
+	var subsystems *bool
+	if command == "status" {
+		subsystems = fs.Bool("subsystems", false, "show coordinator admission and background subsystem diagnostics")
+	}
 	if err := fs.Parse(reorderArgs(args)); err != nil {
 		return 2
 	}
@@ -141,6 +145,12 @@ func cmdRemote(command string, args []string, dataDir string) int {
 		path += "/" + url.PathEscape(fs.Arg(0)) + "/" + command
 		method = http.MethodPost
 		body = bytes.NewReader([]byte("{}"))
+	} else if subsystems != nil && *subsystems {
+		if fs.NArg() != 0 {
+			fmt.Fprintln(os.Stderr, "usage: muxlio status --subsystems [--server URL]")
+			return 2
+		}
+		path = "/v1/operations?kind=subsystems"
 	} else if fs.NArg() > 0 {
 		path += "/" + url.PathEscape(fs.Arg(0))
 	}

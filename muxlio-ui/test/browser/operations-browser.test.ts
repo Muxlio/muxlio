@@ -103,7 +103,26 @@ const coordinator = createServer(async (req, res) => {
         total: runs.size,
         states: { succeeded: 2 },
       });
-    if (path === "/v1/operations")
+    if (path === "/v1/operations") {
+      const kind = url.searchParams.get("kind");
+      if (kind === "subsystems")
+        return send({
+          subsystems: [
+            {
+              name: "subscription_dispatch",
+              status: "ok",
+              consecutiveFailures: 0,
+              updatedAt: base.createdAt,
+            },
+            {
+              name: "env_reconcile",
+              status: "degraded",
+              consecutiveFailures: 2,
+              latestFailure: "artifact transfer: network timeout",
+              updatedAt: base.createdAt,
+            },
+          ],
+        });
       return send({
         items: held
           ? [
@@ -120,10 +139,20 @@ const coordinator = createServer(async (req, res) => {
         counts: { attention: Number(held), queue: 0, detached: 1, recovery: 2 },
         hasMore: false,
       });
+    }
     if (path === "/v1/workers")
       return send({
         serverTime: "2026-01-01T00:00:00Z",
         heartbeatWindowSeconds: 90,
+        receiptOutboxes: {
+          "generic-worker": {
+            status: "degraded",
+            latestFailure: "Receipt filesystem unavailable",
+            consecutiveFailures: 2,
+            pendingCount: 0,
+            lastSuccessAt: "2025-12-31T23:59:00Z",
+          },
+        },
         workers: [],
         registeredWorkers: [
           {
@@ -394,6 +423,7 @@ try {
     path: `${process.env.MUXLIO_BROWSER_ARTIFACT_DIR || "/private/tmp/muxlio-ui-browser-check"}/operations-desktop.png`,
     fullPage: true,
   });
+  await waitText("#operationsSummary", "artifact transfer: network timeout");
   await waitText("#operationsList", "Verify remote outcome");
   await page.locator('#operationsList [data-ops-action="resolve"]').click();
   await page
@@ -401,7 +431,9 @@ try {
     .fill("Confirmed old operation cannot commit");
   await page.locator('dialog input[name="verified"]').check();
   await page.locator('dialog button[type="submit"]').click();
-  await page.waitForFunction(() => !document.querySelector("dialog"));
+  await page
+    .locator("dialog.ops-dialog[aria-label]")
+    .waitFor({ state: "detached" });
   assert.ok(
     requests.some(
       (r) => r.path.endsWith("/resolve") && r.body.outcome === "not-applied",
@@ -409,10 +441,12 @@ try {
   );
   await goto("/workers");
   await waitText("#workerRoster", "stale-worker");
+  await waitText("#workerRoster", "Receipt filesystem unavailable");
+  await waitText("#workerRoster", "0 pending");
   await page.locator("#workerRoster .worker-capability-chip").first().click();
   await waitText("#workerCapabilityContent", "Executable unavailable");
   assert.match(page.url(), /\/worker-capabilities\//);
-  assert.equal(await page.locator("dialog").count(), 0);
+  assert.equal(await page.locator("dialog[open]").count(), 0);
   await page.reload();
   await waitText("#workerCapabilityContent", "Executable unavailable");
   await page.locator('#workerCapabilityView a[href="/workers"]').click();
@@ -509,7 +543,9 @@ try {
   await page.locator('dialog [name="id"]').fill("run-a");
   await page.locator('dialog [name="until"]').fill("2030-01-02T12:00");
   await page.locator('dialog button[type="submit"]').click();
-  await page.waitForFunction(() => !document.querySelector("dialog"));
+  await page
+    .locator("dialog.ops-dialog[aria-label]")
+    .waitFor({ state: "detached" });
   assert.ok(
     requests.some((r) => r.path === "/v1/retention" && r.body?.retainedUntil),
   );

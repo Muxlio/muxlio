@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/muxlio/muxlio-adapters/contract"
 	"github.com/muxlio/muxlio-core/internal/state"
@@ -33,6 +33,20 @@ func (o completionOutbox) persist(c remoteCompletion, raw json.RawMessage) (stri
 		return "", fmt.Errorf("persist pending completion: %w", err)
 	}
 	return path, nil
+}
+
+// checkWriteAccess exercises the receipt directory without leaving an outbox record.
+func (o completionOutbox) checkWriteAccess() error {
+	dir := filepath.Join(o.workBase, "pending-completions")
+	if err := makeWorkerDirectory(dir); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(dir, ".write-check-")
+	if err != nil {
+		return err
+	}
+	_, writeErr := file.WriteString("{}")
+	return errors.Join(writeErr, file.Sync(), file.Close(), removeWorkerReceipt(file.Name()))
 }
 
 func completionFilename(c remoteCompletion, raw []byte) string {
@@ -135,15 +149,27 @@ func readWorkerReceipt(path string) ([]byte, error) {
 	return raw, err
 }
 
-func (o completionOutbox) replay() error {
-	fullReceipts := map[string]bool{}
-	if err := o.replayDirectory("pending-completions", false, fullReceipts); err != nil {
-		return err
-	}
-	return o.replayDirectory("session-receipts", true, fullReceipts)
+type outboxReplay struct {
+	storageErr  error
+	deliveryErr error
+	pending     int
 }
 
-func (o completionOutbox) replayDirectory(name string, sessionOnly bool, fullReceipts map[string]bool) error {
+func (o completionOutbox) replay() error {
+	return o.replayStatus(time.Time{}).storageErr
+}
+
+func (o completionOutbox) replayStatus(before time.Time) outboxReplay {
+	fullReceipts := map[string]bool{}
+	var result outboxReplay
+	result.storageErr = o.replayDirectory("pending-completions", false, fullReceipts, &result, before)
+	if result.storageErr == nil {
+		result.storageErr = o.replayDirectory("session-receipts", true, fullReceipts, &result, before)
+	}
+	return result
+}
+
+func (o completionOutbox) replayDirectory(name string, sessionOnly bool, fullReceipts map[string]bool, result *outboxReplay, before time.Time) error {
 	dir := filepath.Join(o.workBase, name)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -158,6 +184,20 @@ func (o completionOutbox) replayDirectory(name string, sessionOnly bool, fullRec
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
+		if !before.IsZero() {
+			info, err := entry.Info()
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			// Normal assignment polling can continue during replay. Its newly
+			// created receipts belong to the supervisor's regular path.
+			if !info.ModTime().Before(before) {
+				continue
+			}
+		}
 		raw, err := readWorkerReceipt(path)
 		var c remoteCompletion
 		if err == nil && sessionOnly {
@@ -177,7 +217,7 @@ func (o completionOutbox) replayDirectory(name string, sessionOnly bool, fullRec
 			}
 		}
 		if err != nil || !c.validIdentity() {
-			slog.Warn("quarantining malformed worker completion receipt")
+			result.deliveryErr = errors.New("malformed completion receipt; inspect quarantine")
 			recoveryErr = errors.Join(recoveryErr, quarantinePendingRecord(path))
 			continue
 		}
@@ -193,8 +233,11 @@ func (o completionOutbox) replayDirectory(name string, sessionOnly bool, fullRec
 				continue
 			}
 		}
-		if _, _, err := o.deliver(path, c, raw, sessionOnly); err != nil {
-			slog.Warn("worker completion receipt replay unresolved", "error", err)
+		if _, quarantined, err := o.deliver(path, c, raw, sessionOnly); err != nil {
+			result.deliveryErr = err
+			if !quarantined {
+				result.pending++
+			}
 		}
 	}
 	return recoveryErr

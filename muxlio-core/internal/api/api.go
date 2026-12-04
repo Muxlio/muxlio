@@ -64,12 +64,19 @@ type runController interface {
 
 // NewRouter builds and returns the HTTP mux for the coordinator API.
 func NewRouter(store state.Store, runner Runner, workerProtocol ...http.Handler) http.Handler {
-	return newRouter(store, runner, nil, workerProtocol...)
+	return newRouter(store, runner, nil, nil, workerProtocol...)
 }
 
 // NewRouterWithArtifacts builds the coordinator API with an artifact driver.
 func NewRouterWithArtifacts(store state.Store, runner Runner, driver artifacts.Driver, workerProtocol ...http.Handler) http.Handler {
-	return newRouter(store, runner, driver, workerProtocol...)
+	return newRouter(store, runner, driver, nil, workerProtocol...)
+}
+
+// NewRouterWithArtifactsAndHealth builds the coordinator API with an artifact
+// driver and a subsystem health provider. When health is non-nil,
+// GET /v1/operations?kind=subsystems returns live subsystem readiness.
+func NewRouterWithArtifactsAndHealth(store state.Store, runner Runner, driver artifacts.Driver, health SubsystemHealthProvider, workerProtocol ...http.Handler) http.Handler {
+	return newRouter(store, runner, driver, health, workerProtocol...)
 }
 
 func readArtifactHead(stream io.Reader) ([]byte, error) {
@@ -99,18 +106,18 @@ func setArtifactHeaders(w http.ResponseWriter, ref artifacts.Ref, head []byte) {
 	w.Header().Set("X-Artifact-SHA256", ref.Digest)
 }
 
-func newRouter(store state.Store, runner Runner, artifactDriver artifacts.Driver, workerProtocol ...http.Handler) http.Handler {
-	return newRouterWithQuota(store, runner, artifactDriver, state.AssignmentArtifactQuota{}, workerProtocol...)
+func newRouter(store state.Store, runner Runner, artifactDriver artifacts.Driver, health SubsystemHealthProvider, workerProtocol ...http.Handler) http.Handler {
+	return newRouterWithQuota(store, runner, artifactDriver, health, state.AssignmentArtifactQuota{}, workerProtocol...)
 }
 
-func newRouterWithQuota(store state.Store, runner Runner, artifactDriver artifacts.Driver, quota state.AssignmentArtifactQuota, workerProtocol ...http.Handler) http.Handler {
+func newRouterWithQuota(store state.Store, runner Runner, artifactDriver artifacts.Driver, health SubsystemHealthProvider, quota state.AssignmentArtifactQuota, workerProtocol ...http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	registerSchedules(mux, store, runner)
 	registerSubscriptions(mux, store)
 	registerTriggers(mux, store, runner)
 	registerCorrelations(mux, store)
 	registerDeployments(mux, store, runner)
-	registerOperations(mux, store, artifactDriver)
+	registerOperations(mux, store, artifactDriver, health)
 	registerAnalytics(mux, store)
 	registerAvailability(mux, store)
 	mux.HandleFunc(workspaceCatalogPath, func(w http.ResponseWriter, r *http.Request) {
@@ -571,7 +578,11 @@ func newRouterWithQuota(store state.Store, runner Runner, artifactDriver artifac
 				registered = []state.Worker{}
 			}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"workers": assignments, "registeredWorkers": registered, "heartbeatWindowSeconds": WorkerHeartbeatWindow.Seconds(), "serverTime": time.Now().UTC()})
+		response := map[string]any{"workers": assignments, "registeredWorkers": registered, "heartbeatWindowSeconds": WorkerHeartbeatWindow.Seconds(), "serverTime": time.Now().UTC()}
+		if provider, ok := runner.(interface{ Coordinator() *Coordinator }); ok && provider.Coordinator() != nil {
+			response["receiptOutboxes"] = provider.Coordinator().receiptOutboxSnapshot()
+		}
+		writeJSON(w, http.StatusOK, response)
 	})
 
 	return storeBoundRouter{Handler: mux, store: store}

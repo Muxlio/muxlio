@@ -16,6 +16,7 @@ import (
 	"github.com/muxlio/muxlio-core/internal/artifacts"
 	"github.com/muxlio/muxlio-core/internal/diagnostic"
 	"github.com/muxlio/muxlio-core/internal/state"
+	"github.com/muxlio/muxlio-core/internal/subsystemhealth"
 )
 
 func decodeOperationalRequest(w http.ResponseWriter, r *http.Request, value any) error {
@@ -31,7 +32,7 @@ func decodeOperationalRequest(w http.ResponseWriter, r *http.Request, value any)
 	return nil
 }
 
-func registerOperations(mux *http.ServeMux, store state.Store, driver artifacts.Driver) {
+func registerOperations(mux *http.ServeMux, store state.Store, driver artifacts.Driver, health SubsystemHealthProvider) {
 	getStore := func(w http.ResponseWriter) (state.OperationsStore, bool) {
 		s, ok := store.(state.OperationsStore)
 		if !ok {
@@ -142,15 +143,33 @@ func registerOperations(mux *http.ServeMux, store state.Store, driver artifacts.
 			writeError(w, 405, CodeMethodNotAllowed, "use GET")
 			return
 		}
-		s, ok := getStore(w)
-		if !ok {
-			return
-		}
+
 		kind := r.URL.Query().Get("kind")
 		switch kind {
 		case "", "queue", "attention", "detached", "recovery", "runs":
+		case "subsystems":
+			if health == nil {
+				writeJSON(w, 200, map[string]any{"subsystems": []any{}})
+				return
+			}
+			readings := health.All()
+			if readings == nil {
+				readings = []subsystemhealth.SubsystemReading{}
+			}
+			response := map[string]any{"subsystems": readings}
+			if provider, ok := health.(interface {
+				AdmissionReadiness() subsystemhealth.AdmissionReadiness
+			}); ok {
+				response["admission"] = provider.AdmissionReadiness()
+			}
+			writeJSON(w, 200, response)
+			return
 		default:
 			writeError(w, 400, CodeBadRequest, "unknown operational category")
+			return
+		}
+		s, ok := getStore(w)
+		if !ok {
 			return
 		}
 		offset, limit := pageOptions(r)

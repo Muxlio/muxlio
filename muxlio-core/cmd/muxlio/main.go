@@ -65,6 +65,7 @@ Usage:
   muxlio executors availability [--server URL]       Show executor blocks and retry evidence
   muxlio executors recheck <worker-id> <executor>    Recheck authentication or allow a quota trial
   muxlio status [--server URL] [run-id]                Query remote run status
+  muxlio status --subsystems [--server URL]           Query coordinator admission and background health
   muxlio pause|resume|cancel [--server URL] run-id      Control a remote run
   muxlio test-event --server URL --secret-file FILE [--idempotency-key KEY] trigger-id payload.json
                                                    Send a signed webhook (creates a real run)

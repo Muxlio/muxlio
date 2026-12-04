@@ -18,11 +18,37 @@ function hubField(label,name,type='text',value='',extra=''){return renderInputFi
 function hubText(label,name,value='',extra=''){return renderTextField(label,name,value,componentBody(extra))}
 function hubDialog(title,fields,save,submit='Save'){return openFormDialog({title,fields:componentBody(fields),onSubmit:save,submit}) as HTMLFormElement & {elements: HTMLFormControlsCollection & Record<string, HTMLInputElement>}}
 
+function subsystemDetail(reading){
+ return [
+  reading.latestFailure,
+  reading.cycleStartedAt?`Cycle started ${date(reading.cycleStartedAt)}`:'',
+  reading.consecutiveFailures?`${reading.consecutiveFailures} consecutive failures`:'',
+  reading.lastSuccessAt?`Last success ${date(reading.lastSuccessAt)}`:'No recorded success',
+  reading.pendingCount!=null?`${reading.pendingCount} pending`:'',
+ ].filter(Boolean).join(' · ');
+}
+
 async function loadOpsDashboard(){
  const kind=(document.getElementById('operationKind') as UIElement)?.value||'attention',offset=hubState.operationOffset;
- return hubRead('operationsList',async()=>{
-  const page=await api(`/v1/operations?kind=${hubID(kind)}&offset=${offset}&limit=50`),c=page.counts||{};
-  hubSet('operationsSummary',[['Needs reconciliation',c.attention??0],['Queued work',c.queue??0],['Detached',c.detached??0],['Recovery records',c.recovery??0]].map(([label,n])=>hubMetric(label,n)).join(''));
+ return hubRead('operationsList',async isCurrent=>{
+  const [queue,diagnostics]=await Promise.allSettled([
+   api(`/v1/operations?kind=${hubID(kind)}&offset=${offset}&limit=50`),
+   api('/v1/operations?kind=subsystems'),
+  ]);
+  const health=diagnostics.status==='fulfilled'?diagnostics.value:null;
+  const subsystems=health?.subsystems||[];
+  const issueCount=subsystems.filter(s=>s.status!=='ok').length;
+  const label=!health?'Unavailable':issueCount?`${issueCount} degraded`:subsystems.length?`${subsystems.length} healthy`:'No readings';
+  const page=queue.status==='fulfilled'?queue.value:null;
+  const counts=page?.counts||{};
+  const admission=health?.admission;
+  if(isCurrent()) hubSet('operationsSummary',[
+   ['Needs reconciliation',counts.attention],['Queued work',counts.queue],['Detached',counts.detached],['Recovery records',counts.recovery],
+  ].map(([label,n])=>hubMetric(label,n??(page?0:'Unavailable'))).join('')+
+   hubMetric('Admission',admission?(admission.ready?'Ready':'Paused'):'Unavailable',admission?.reason||'')+
+   hubMetric('Background subsystems',label)+
+   subsystems.map(s=>hubMetric(s.name,s.status,subsystemDetail(s))).join(''));
+  if (queue.status==='rejected') throw queue.reason;
   return hubTable(['Run / activation','State','Recorded reason','Recorded at',''],(page.items||[]).map(item=>renderViewTemplate("operations-hub/load-ops-dashboard-tr", [viewValue(hubRun(item.runId)), viewValue(item.activationId?renderViewTemplate("operations-hub/load-ops-dashboard-ops-id", [viewValue(esc(item.activationId))]):''), viewValue(hubStatus(item.state)), viewValue(esc(item.reason||'No additional reason recorded')), viewValue(esc(date(item.at))), viewValue(item.kind==='attention'?hubButton('resolve','Resolve',renderViewTemplate("operations-hub/load-ops-dashboard-fragment", [viewValue(esc(item.runId)), viewValue(esc(item.attemptId))])):''), viewValue(hubButton('view-run','View run',renderViewTemplate("operations-hub/load-ops-dashboard-fragment-2", [viewValue(esc(item.runId))])))])),'No records in this category')+hubPager('operations',offset,page.hasMore);
  });
 }
@@ -50,7 +76,9 @@ loadWorkers=async function(){
   hubSet('workerList',hubTable(['Worker','Run','Activation','Lease','Generation','State'],assignments.map(a=>renderViewTemplate("operations-hub/load-workers-ops-id", [viewValue(esc(a.workerId)), viewValue(esc(a.workerId)), viewValue(hubRun(a.runId)), viewValue(esc(a.activationId)), viewValue(esc(date(a.leaseUntil))), viewValue(Date.parse(a.leaseUntil)>now?`${esc(fmtDuration(Date.parse(a.leaseUntil)-now))} remaining`:'Expired'), viewValue(esc(a.generation)), viewValue(hubStatus(a.state))])),'No active assignments'));
   return hubTable(['Worker','Health','Occupied / configured slots','Readiness and compatibility','Last heartbeat'],workers.map(w=>{
    const count=active.filter(a=>a.workerId===w.workerId).length,status=!live(w)?'stale':w.draining||w.capacity===0?'draining':count?'busy':'idle';
-   return renderViewTemplate("operations-hub/load-workers-worker-capabilities-cell", [viewValue(hubID(w.workerId)), viewValue(esc(w.workerId)), viewValue(hubStatus(status)), viewValue(esc(count)), viewValue(esc(w.capacity)), viewValue(live(w)?renderViewTemplate("operations-hub/load-workers-meter", [viewValue(esc(Math.max(1,w.capacity))), viewValue(esc(count))]):renderViewTemplate("operations-hub/load-workers-small")), viewValue((w.capabilities||[]).map(cap=>workerCapabilityMarkup(cap,w.workerId)).join('')||'Capabilities unavailable'), viewValue(esc(date(w.lastSeen))), viewValue(esc(fmtDuration(Math.max(0,now-Date.parse(w.lastSeen)))))]);
+   const outbox=live(w)?data.receiptOutboxes?.[w.workerId]:null;
+   const capabilities=(w.capabilities||[]).map(cap=>workerCapabilityMarkup(cap,w.workerId)).join('')||'Capabilities unavailable';
+   return renderViewTemplate("operations-hub/load-workers-worker-capabilities-cell", [viewValue(hubID(w.workerId)), viewValue(esc(w.workerId)), viewValue(hubStatus(status)), viewValue(esc(count)), viewValue(esc(w.capacity)), viewValue(live(w)?renderViewTemplate("operations-hub/load-workers-meter", [viewValue(esc(Math.max(1,w.capacity))), viewValue(esc(count))]):renderViewTemplate("operations-hub/load-workers-small")), viewValue(capabilities+(outbox?hubMetric('Receipt outbox',outbox.status,subsystemDetail(outbox)):'')), viewValue(esc(date(w.lastSeen))), viewValue(esc(fmtDuration(Math.max(0,now-Date.parse(w.lastSeen)))))]);
   }),'No registered workers');
  });
 };

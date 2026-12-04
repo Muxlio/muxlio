@@ -28,6 +28,7 @@ import (
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 	"github.com/muxlio/muxlio-core/internal/subscription"
+	"github.com/muxlio/muxlio-core/internal/subsystemhealth"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
 
@@ -36,6 +37,7 @@ type serverRunner struct {
 	exec             workers.Executor
 	artifacts        artifacts.Driver
 	authorityChecker func(callerID string, pinned *state.ExecutionAuthority) (*state.ExecutionAuthority, string, error)
+	health           *subsystemhealth.Tracker
 	mu               sync.Mutex
 	draining         bool
 	engines          map[string]*plan.Engine
@@ -55,6 +57,9 @@ func (drainingError) ProtocolError() (int, string, string) {
 func (r *serverRunner) startDrain() {
 	r.mu.Lock()
 	r.draining = true
+	if r.health != nil {
+		r.health.StartDrain()
+	}
 	r.mu.Unlock()
 }
 
@@ -211,8 +216,8 @@ func (r *serverRunner) CreatePlanRun(p *plan.Plan, input json.RawMessage) (strin
 	r.attachEnginePolicies(engine, state.SubmissionMetadata{})
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.draining {
-		return "", drainingError{}
+	if err := r.admissionError(); err != nil {
+		return "", err
 	}
 	runID, err := engine.CreateRun(input)
 	if err != nil {
@@ -299,8 +304,8 @@ func (r *serverRunner) createIdempotentRun(p *plan.Plan, input json.RawMessage, 
 	r.attachEnginePolicies(engine, metadata)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.draining {
-		return "", false, drainingError{}
+	if err := r.admissionError(); err != nil {
+		return "", false, err
 	}
 	runID, isDuplicate, err := engine.CreateRunIdempotent(rawInput, idempotencyKey, inputDigest)
 	if err != nil {
@@ -369,8 +374,8 @@ func (r *serverRunner) createRegisteredRun(raw []byte, input json.RawMessage, wo
 	r.attachEnginePolicies(engine, metadata)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.draining {
-		return "", false, drainingError{}
+	if err := r.admissionError(); err != nil {
+		return "", false, err
 	}
 	id, duplicate, err := engine.CreateRegisteredRun(raw, input, selected.WorkspaceID, key, hex.EncodeToString(h[:]))
 	if err != nil || duplicate {
@@ -436,17 +441,18 @@ func (r *serverRunner) runSchedules() {
 		if ctx.Err() != nil {
 			return
 		}
-		ids, err := r.store.TickSchedulesWithAuthority(time.Now().UTC(), r.scheduleLaunchAuthority)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "schedule tick:", err)
-		}
+		ids, tickErr := r.store.TickSchedulesWithAuthority(time.Now().UTC(), r.scheduleLaunchAuthority)
+
 		for _, id := range ids {
 			if ctx.Err() != nil {
 				return
 			}
 			if err := r.StartPersistedRun(id); err != nil {
-				fmt.Fprintln(os.Stderr, "schedule launch:", err)
+				tickErr = err
 			}
+		}
+		if r.health != nil {
+			r.health.RecordCycle(ctx, "schedules", tickErr)
 		}
 		select {
 		case <-ctx.Done():
@@ -797,7 +803,7 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		coordinator.ProtectedProfiles = config.ProtectedProfiles
 	}
 	coordinator.Artifacts = artifactDriver
-	runner := &serverRunner{store: store, exec: coordinator, artifacts: artifactDriver, engines: make(map[string]*plan.Engine), workers: make(map[string]chan struct{}), admissionCtx: admissionCtx, ctx: execCtx}
+	runner := &serverRunner{store: store, exec: coordinator, artifacts: artifactDriver, health: subsystemhealth.NewTracker(), engines: make(map[string]*plan.Engine), workers: make(map[string]chan struct{}), admissionCtx: admissionCtx, ctx: execCtx}
 	coordinator.EnvironmentManager = &environments.Manager{
 		Store:             store,
 		Provider:          &environments.SBXProvider{},
@@ -807,7 +813,12 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		UnbindWorkspace:   coordinator.UnbindDynamicWorkspace,
 		CancelEngine:      runner.interruptEngine,
 	}
-	_ = coordinator.EnvironmentManager.ReconcileAll(admissionCtx)
+	runner.health.OnTransition = func(reading subsystemhealth.SubsystemReading) {
+		coordinatorlog.SubsystemTransition(reading.Name, string(reading.Status), reading.LatestFailure, reading.ConsecutiveFailures)
+	}
+	coordinator.StorageAvailable = runner.health.StorageAvailable
+	runner.health.RecordCycle(admissionCtx, "storage", probeStorage(admissionCtx, store))
+	runner.health.RecordCycle(admissionCtx, "environment_reconcile", coordinator.EnvironmentManager.ReconcileAll(admissionCtx))
 	recovered, err := plan.RecoverRuns(store, coordinator)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error: recover:", err)
@@ -815,7 +826,7 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 	}
 	runner.engines = recovered
 	workerProtocol := api.NewWorkerProtocolHandler(coordinator)
-	mux := api.NewRouterWithArtifacts(store, runner, artifactDriver, workerProtocol)
+	mux := api.NewRouterWithArtifactsAndHealth(store, runner, artifactDriver, runner.health, workerProtocol)
 	handler := http.Handler(withRequestBodyLimit(mux))
 
 	credentialConfigPath := filepath.Join(dataDir, "config.json")
@@ -943,31 +954,25 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 	subscriptionsDone := make(chan struct{})
 	go func() {
 		defer close(subscriptionsDone)
-		(&subscription.Dispatcher{Store: store, Events: store}).Run(admissionCtx)
+		d := &subscription.Dispatcher{Store: store, Events: store}
+		d.RunWithHealth(admissionCtx, runner.health)
 	}()
 	schedulesDone := make(chan struct{})
 	go func() { defer close(schedulesDone); runner.runSchedules() }()
 	retentionDone := make(chan struct{})
 	go func() {
 		defer close(retentionDone)
-		runRetentionMaintenance(admissionCtx, store, artifactDriver, dataDir, &maintenanceGate)
+		runRetentionMaintenance(admissionCtx, store, artifactDriver, dataDir, &maintenanceGate, runner.health)
 	}()
-	envReconcileDone := make(chan struct{})
-	go func() {
-		defer close(envReconcileDone)
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-admissionCtx.Done():
-				return
-			case <-ticker.C:
-				_ = coordinator.EnvironmentManager.ReconcileAll(admissionCtx)
-				_ = api.ReconcileArtifactTransfers(admissionCtx, store, artifactDriver)
-			}
-		}
-	}()
+	backgroundDone := []<-chan struct{}{
+		runSubsystem(admissionCtx, runner.health, "storage", 5*time.Second, func(ctx context.Context) error { return probeStorage(ctx, store) }),
+		runSubsystem(admissionCtx, runner.health, "environment_reconcile", 5*time.Second, coordinator.EnvironmentManager.ReconcileAll),
+		runSubsystem(admissionCtx, runner.health, "artifact_reconcile", 5*time.Second, func(ctx context.Context) error {
+			return api.ReconcileArtifactTransfers(ctx, store, artifactDriver)
+		}),
+	}
 	workerDone := make(chan struct{})
+	workerUnsafe := false
 	forceWorker := make(chan struct{})
 	if config != nil {
 		executor := workers.NewScriptExecutor(config.Adapters, filepath.Join(dataDir, "work"))
@@ -1008,11 +1013,13 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 				if workerCtx.Err() != nil || admissionCtx.Err() != nil {
 					return
 				}
-				err := workers.RunRemoteWorker(workerCtx, workers.RemoteWorkerConfig{CoordinatorURL: workerURL, WorkerID: "local", Labels: isolationLabels, Capacity: config.WorkerCapacity, CapacityLimit: func() int { return config.WorkerCapacity }, Capabilities: caps, Token: workerToken, RequireDurableReceipts: true, WorkBase: filepath.Join(dataDir, "work"), Workspace: config.Workspace, Workspaces: config.Workspaces, ShutdownGracePeriod: drainDeadline, ForceStop: forceWorker}, executor)
+				err := workers.RunRemoteWorker(workerCtx, workers.RemoteWorkerConfig{CoordinatorURL: workerURL, WorkerID: "local", Labels: isolationLabels, Capacity: config.WorkerCapacity, CapacityLimit: func() int { return config.WorkerCapacity }, Capabilities: caps, Token: workerToken, RequireDurableReceipts: true, ReceiptHealth: runner.health, OnRegistered: func() { runner.health.RecordSuccess("local_worker", nil) }, WorkBase: filepath.Join(dataDir, "work"), Workspace: config.Workspace, Workspaces: config.Workspaces, ShutdownGracePeriod: drainDeadline, ForceStop: forceWorker}, executor)
 				if err == nil || workerCtx.Err() != nil || admissionCtx.Err() != nil {
+					workerUnsafe = workerUnsafe || errors.Is(err, workers.ErrUndurableCompletion)
 					return
 				}
-				fmt.Fprintf(os.Stderr, "local worker stopped: %v; restarting in %s\n", err, backoff)
+				workerUnsafe = workerUnsafe || errors.Is(err, workers.ErrUndurableCompletion)
+				runner.health.RecordFailure("local_worker", errors.New("local worker stopped; check its connection and registration"), nil)
 				select {
 				case <-workerCtx.Done():
 					return
@@ -1082,6 +1089,7 @@ drain:
 		select {
 		case <-workerStopped:
 			workerStopped = nil
+			graceful = graceful && !workerUnsafe
 		default:
 		}
 		active, err := store.HasActiveAssignments()
@@ -1096,6 +1104,7 @@ drain:
 		select {
 		case <-workerStopped:
 			workerStopped = nil
+			graceful = graceful && !workerUnsafe
 		case <-ticker.C:
 		case <-timer.C:
 			graceful = false
@@ -1130,12 +1139,17 @@ drain:
 	}()
 	enginesDone := make(chan struct{})
 	go func() { runner.wg.Wait(); close(enginesDone) }()
-	for _, done := range []<-chan struct{}{listenersDone, workerDone, enginesDone, envReconcileDone, retentionDone, schedulesDone, subscriptionsDone} {
+	for _, done := range append(backgroundDone, listenersDone, workerDone, enginesDone, retentionDone, schedulesDone, subscriptionsDone) {
 		select {
 		case <-done:
 		case <-teardownCtx.Done():
 			graceful = false
 		}
+	}
+	select {
+	case <-workerDone:
+		graceful = graceful && !workerUnsafe
+	default:
 	}
 	if teardownCtx.Err() != nil {
 		graceful = false
@@ -1247,4 +1261,40 @@ func (r *serverRunner) ListWorkspaces(offset, limit int) (api.WorkspaceCatalogPa
 		return c.ListWorkspaces(offset, limit)
 	}
 	return api.WorkspaceCatalogPage{}, errors.New("workspace catalog requires a coordinator")
+}
+
+// admissionError is called with the runner lock held.
+func (r *serverRunner) admissionError() error {
+	if r.draining {
+		return drainingError{}
+	}
+	if r.health != nil && !r.health.StorageAvailable() {
+		return api.StorageUnavailableError{}
+	}
+	return nil
+}
+
+func runSubsystem(ctx context.Context, health *subsystemhealth.Tracker, name string, interval time.Duration, run func(context.Context) error) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for ctx.Err() == nil {
+			health.StartCycle(name, 5*time.Minute)
+			health.RecordCycle(ctx, name, run(ctx))
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return done
+}
+
+func probeStorage(ctx context.Context, store *sqlite.Store) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return store.CheckWriteAccess(ctx)
 }

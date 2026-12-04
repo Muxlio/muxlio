@@ -16,6 +16,7 @@ import (
 	"github.com/muxlio/muxlio-core/internal/diagnostic"
 	"github.com/muxlio/muxlio-core/internal/environments"
 	"github.com/muxlio/muxlio-core/internal/state"
+	"github.com/muxlio/muxlio-core/internal/subsystemhealth"
 	"github.com/muxlio/muxlio-core/internal/telemetry"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -58,6 +59,8 @@ type Coordinator struct {
 	// restore a replaced process identity or overwrite its capacity.
 	workerMu             sync.Mutex
 	draining             bool
+	StorageAvailable     func() bool
+	receiptOutboxes      map[string]subsystemhealth.SubsystemReading
 	dynamicWsMu          sync.RWMutex
 	dynamicWorkspaces    workers.WorkspaceRegistry
 	Workspaces           workers.WorkspaceRegistry
@@ -133,6 +136,7 @@ func (c *Coordinator) Register(req WorkerRegistration) (WorkerRegistrationResult
 		}
 		return WorkerRegistrationResult{}, err
 	}
+	delete(c.receiptOutboxes, req.WorkerID)
 	return WorkerRegistrationResult{CoordinatorEpoch: c.epoch, HeartbeatSeconds: 10}, nil
 }
 
@@ -183,6 +187,7 @@ func (c *Coordinator) Heartbeat(workerID string, req WorkerHeartbeat) (WorkerHea
 			if err != nil {
 				return WorkerHeartbeatResult{}, err
 			}
+			c.recordReceiptOutbox(workerID, req.ReceiptOutbox, w.LastSeen)
 			return WorkerHeartbeatResult{CoordinatorEpoch: c.epoch, LeaseSeconds: int(c.lease.Seconds()), Commands: commands}, nil
 		}
 	}
@@ -249,6 +254,9 @@ func (c *Coordinator) NextAssignmentForInstance(workerID, instanceID string) (*W
 	c.workerMu.Lock()
 	defer c.workerMu.Unlock()
 	if c.draining {
+		return nil, nil
+	}
+	if c.StorageAvailable != nil && !c.StorageAvailable() {
 		return nil, nil
 	}
 	if c.store == nil {
@@ -1067,4 +1075,40 @@ func (c *Coordinator) Execute(req workers.ExecuteRequest) (workers.ExecuteResult
 			}
 		}
 	}
+}
+
+// recordReceiptOutbox is called under workerMu after validating the worker instance.
+func (c *Coordinator) recordReceiptOutbox(id string, reading *subsystemhealth.SubsystemReading, now time.Time) {
+	for workerID, latest := range c.receiptOutboxes {
+		if now.Sub(latest.UpdatedAt) > c.heartbeat {
+			delete(c.receiptOutboxes, workerID)
+		}
+	}
+	if reading == nil {
+		delete(c.receiptOutboxes, id)
+		return
+	}
+	if reading.Status != subsystemhealth.StatusOK && reading.Status != subsystemhealth.StatusDegraded && reading.Status != subsystemhealth.StatusStuck {
+		return
+	}
+	if c.receiptOutboxes == nil {
+		c.receiptOutboxes = make(map[string]subsystemhealth.SubsystemReading)
+	}
+	copy := *reading
+	copy.Name = "worker_receipt_outbox"
+	copy.LatestFailure = subsystemhealth.BoundedFailure(reading.LatestFailure)
+	copy.UpdatedAt = now.UTC()
+	c.receiptOutboxes[id] = copy
+}
+
+func (c *Coordinator) receiptOutboxSnapshot() map[string]subsystemhealth.SubsystemReading {
+	c.workerMu.Lock()
+	defer c.workerMu.Unlock()
+	out := make(map[string]subsystemhealth.SubsystemReading)
+	for id, reading := range c.receiptOutboxes {
+		if time.Since(reading.UpdatedAt) <= c.heartbeat {
+			out[id] = reading
+		}
+	}
+	return out
 }

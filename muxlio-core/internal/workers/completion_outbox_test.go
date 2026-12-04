@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/muxlio/muxlio-core/internal/state"
 )
@@ -172,5 +174,87 @@ func TestRemoteWorkerDurableModeRequiresReceiptStorage(t *testing.T) {
 	err := RunRemoteWorker(context.Background(), RemoteWorkerConfig{CoordinatorURL: "http://coordinator", WorkerID: "worker", RequireDurableReceipts: true}, NewFake())
 	if err == nil || !strings.Contains(err.Error(), "receipt directory") {
 		t.Fatalf("missing receipt directory error: %v", err)
+	}
+}
+
+func TestWorkerReceiptDiskFailureFencesAndRecoversAdmission(t *testing.T) {
+	base := t.TempDir()
+	blocked := filepath.Join(base, "pending-completions")
+	if err := os.WriteFile(blocked, []byte("blocked"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	heartbeats := make(chan remoteHeartbeat, 32)
+	polled := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/register"):
+			_ = json.NewEncoder(w).Encode(remoteRegistrationResult{CoordinatorEpoch: 1})
+		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			var hb remoteHeartbeat
+			_ = json.NewDecoder(r.Body).Decode(&hb)
+			select {
+			case heartbeats <- hb:
+			default:
+			}
+			_ = json.NewEncoder(w).Encode(remoteHeartbeatResult{CoordinatorEpoch: 1})
+		case strings.HasSuffix(r.URL.Path, "/assignments"):
+			select {
+			case polled <- struct{}{}:
+			default:
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunRemoteWorker(ctx, RemoteWorkerConfig{
+			CoordinatorURL: server.URL, WorkerID: "worker", WorkBase: base, RequireDurableReceipts: true,
+			HeartbeatInterval: 10 * time.Millisecond, PollInterval: 10 * time.Millisecond,
+		}, NewFake())
+	}()
+	next := func(ready bool) remoteHeartbeat {
+		t.Helper()
+		for {
+			select {
+			case hb := <-heartbeats:
+				if hb.ReceiptOutbox != nil && hb.Draining != ready {
+					return hb
+				}
+			case err := <-done:
+				t.Fatalf("worker stopped: %v", err)
+			case <-ctx.Done():
+				t.Fatal("missing receipt heartbeat")
+			}
+		}
+	}
+	failed := next(false).ReceiptOutbox
+	if !strings.Contains(failed.LatestFailure, "receipt directory") || failed.ConsecutiveFailures == 0 {
+		t.Fatalf("unexpected failure %+v", failed)
+	}
+	select {
+	case <-polled:
+		t.Fatal("worker polled with unsafe receipt disk")
+	default:
+	}
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+	recovered := next(true).ReceiptOutbox
+	if recovered.Status != "ok" || recovered.PendingCount == nil || *recovered.PendingCount != 0 || recovered.LastSuccessAt == nil {
+		t.Fatalf("unexpected recovery %+v", recovered)
+	}
+	select {
+	case <-polled:
+	case <-ctx.Done():
+		t.Fatal("worker did not resume admission")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

@@ -206,3 +206,122 @@ test("large imported result collections render bounded pages", () => {
   assert.match(html, /data-offset="50"/);
   assert.doesNotMatch(html, /,124/);
 });
+
+test("operations dashboard includes subsystem health in summary", async () => {
+  const elements = Object.fromEntries(
+    ["operationsSummary", "operationsList", "operationKind"].map((id) => [
+      id,
+      { innerHTML: "", value: "attention" },
+    ]),
+  );
+  const context = vm.createContext({
+    document: {
+      addEventListener() {},
+      getElementById: (id) => elements[id] ?? null,
+      querySelectorAll: () => [],
+    },
+    loadWorkers() {},
+    attemptRowMarkup() {},
+    renderRunOperations() {},
+    showWbTab() {},
+    api: async (path: string) => {
+      const url = new URL(path, "http://localhost");
+      if (url.searchParams.get("kind") === "subsystems") {
+        return {
+          admission: {
+            ready: false,
+            reason: "Coordinator storage is unavailable",
+          },
+          subsystems: [
+            {
+              name: "subscription_dispatch",
+              status: "ok",
+              consecutiveFailures: 0,
+            },
+            {
+              name: "env_reconcile",
+              status: "degraded",
+              consecutiveFailures: 3,
+              latestFailure: "artifact transfer: timeout",
+              lastSuccessAt: "2026-01-02T03:04:05Z",
+              pendingCount: 0,
+            },
+          ],
+        };
+      }
+      return {
+        items: [],
+        counts: { attention: 0, queue: 2, detached: 0, recovery: 0 },
+        hasMore: false,
+      };
+    },
+    replaceHTMLPreservingDetails: (el, html) => (el.innerHTML = html),
+    stateClass: String,
+    esc: (s) => String(s ?? ""),
+    date: String,
+    fmtDuration: String,
+    currentRoute: () => "/operations",
+  });
+  vm.runInContext(`${format}\n${usage}\n${operations}\n${hub}`, context);
+  await vm.runInContext("loadOpsDashboard()", context);
+  const summary = elements.operationsSummary.innerHTML;
+  assert.match(summary, /Background subsystems/i);
+  // A degraded subsystem must appear as not-healthy.
+  assert.doesNotMatch(summary, /\d+ healthy/);
+  // The degraded subsystem count must be mentioned.
+  assert.match(summary, /1 degraded/);
+  assert.match(summary, /Coordinator storage is unavailable/);
+  assert.match(summary, /artifact transfer: timeout/);
+  assert.match(summary, /0 pending/);
+  assert.match(summary, /Last success/);
+});
+
+test("operations dashboard shows all healthy when all subsystems ok", async () => {
+  const elements = Object.fromEntries(
+    ["operationsSummary", "operationsList", "operationKind"].map((id) => [
+      id,
+      { innerHTML: "", value: "attention" },
+    ]),
+  );
+  const context = vm.createContext({
+    document: {
+      addEventListener() {},
+      getElementById: (id) => elements[id] ?? null,
+      querySelectorAll: () => [],
+    },
+    loadWorkers() {},
+    attemptRowMarkup() {},
+    renderRunOperations() {},
+    showWbTab() {},
+    api: async (path: string) => {
+      const url = new URL(path, "http://localhost");
+      if (url.searchParams.get("kind") === "subsystems") {
+        return {
+          subsystems: [
+            {
+              name: "subscription_dispatch",
+              status: "ok",
+              consecutiveFailures: 0,
+            },
+            { name: "env_reconcile", status: "ok", consecutiveFailures: 0 },
+          ],
+        };
+      }
+      return {
+        items: [],
+        counts: { attention: 0, queue: 0, detached: 0, recovery: 0 },
+        hasMore: false,
+      };
+    },
+    replaceHTMLPreservingDetails: (el, html) => (el.innerHTML = html),
+    stateClass: String,
+    esc: (s) => String(s ?? ""),
+    date: String,
+    fmtDuration: String,
+    currentRoute: () => "/operations",
+  });
+  vm.runInContext(`${format}\n${usage}\n${operations}\n${hub}`, context);
+  await vm.runInContext("loadOpsDashboard()", context);
+  const summary = elements.operationsSummary.innerHTML;
+  assert.match(summary, /2 healthy/);
+});

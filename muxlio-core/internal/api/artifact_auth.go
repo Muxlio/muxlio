@@ -21,7 +21,7 @@ import (
 // NewRouterWithArtifactsAndQuota builds the coordinator API with an artifact
 // driver and explicit per-assignment upload quota bounds.
 func NewRouterWithArtifactsAndQuota(store state.Store, runner Runner, driver artifacts.Driver, quota state.AssignmentArtifactQuota, workerProtocol ...http.Handler) http.Handler {
-	return newRouterWithQuota(store, runner, driver, quota, workerProtocol...)
+	return newRouterWithQuota(store, runner, driver, nil, quota, workerProtocol...)
 }
 
 // ReconcileArtifactTransfers aborts orphaned/expired upload reservations and

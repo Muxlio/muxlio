@@ -24,6 +24,7 @@ import (
 	"github.com/muxlio/muxlio-core/internal/artifacts"
 	"github.com/muxlio/muxlio-core/internal/diagnostic"
 	"github.com/muxlio/muxlio-core/internal/state"
+	"github.com/muxlio/muxlio-core/internal/subsystemhealth"
 	"github.com/muxlio/muxlio-core/internal/telemetry"
 )
 
@@ -54,14 +55,15 @@ type remoteInputReceipt struct {
 }
 
 type remoteHeartbeat struct {
-	InputReceipts   []remoteInputReceipt    `json:"inputReceipts,omitempty"`
-	Leases          []state.AssignmentLease `json:"leases,omitempty"`
-	Draining        bool                    `json:"draining,omitempty"`
-	InstanceID      string                  `json:"instanceId,omitempty"`
-	ProtocolVersion string                  `json:"protocolVersion"`
-	Active          []string                `json:"activeAssignments,omitempty"`
-	Capacity        *int                    `json:"capacity,omitempty"`
-	AvailableSlots  int                     `json:"availableSlots"`
+	ReceiptOutbox   *subsystemhealth.SubsystemReading `json:"receiptOutbox,omitempty"`
+	InputReceipts   []remoteInputReceipt              `json:"inputReceipts,omitempty"`
+	Leases          []state.AssignmentLease           `json:"leases,omitempty"`
+	Draining        bool                              `json:"draining,omitempty"`
+	InstanceID      string                            `json:"instanceId,omitempty"`
+	ProtocolVersion string                            `json:"protocolVersion"`
+	Active          []string                          `json:"activeAssignments,omitempty"`
+	Capacity        *int                              `json:"capacity,omitempty"`
+	AvailableSlots  int                               `json:"availableSlots"`
 }
 type remoteHeartbeatResult struct {
 	CoordinatorEpoch int64             `json:"coordinatorEpoch"`
@@ -127,6 +129,8 @@ type RemoteWorkerConfig struct {
 	WorkBase            string
 	// RequireDurableReceipts rejects configuration without a receipt directory.
 	RequireDurableReceipts bool
+	ReceiptHealth          *subsystemhealth.Tracker
+	OnRegistered           func()
 	Workspaces             WorkspaceRegistry
 	Workspace              string
 	// CapacityLimit optionally supplies a live admission limit (zero drains).
@@ -168,6 +172,9 @@ func loadPersistedWorkerCredential(path, workerID, coordinatorURL string) persis
 	return st
 }
 
+// ErrUndurableCompletion indicates that shutdown interrupted receipt persistence.
+var ErrUndurableCompletion = errors.New("worker stopped with completion evidence lacking durable confirmation")
+
 // RunRemoteWorker registers and polls until cancellation or drain. With a
 // shutdown grace period, cancellation drains admitted assignments first.
 func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Executor) (runErr error) {
@@ -190,7 +197,7 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		}
 		children.Wait()
 		undurable.Range(func(_, _ any) bool {
-			runErr = errors.Join(runErr, errors.New("worker stopped with completion evidence lacking durable confirmation"))
+			runErr = errors.Join(runErr, ErrUndurableCompletion)
 			return false
 		})
 	}()
@@ -475,13 +482,48 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 	if registered.ProtocolVersion != "" && registered.ProtocolVersion != remoteProtocolVersion {
 		return fmt.Errorf("coordinator selected unsupported worker protocol %q", registered.ProtocolVersion)
 	}
+	if cfg.OnRegistered != nil {
+		cfg.OnRegistered()
+	}
 	outbox := completionOutbox{workBase: cfg.WorkBase, path: "/v1/workers/" + url.PathEscape(cfg.WorkerID) + "/assignments/complete", call: retryableCall}
-	var persistenceDegraded bool
-	if cfg.WorkBase != "" {
-		if err := outbox.replay(); err != nil {
-			slog.Error("worker completion receipt recovery degraded", "error", err)
-			persistenceDegraded = true
+	const receiptSubsystem = "worker_receipt_outbox"
+	health := cfg.ReceiptHealth
+	if health == nil {
+		health = subsystemhealth.NewTracker()
+		health.OnTransition = func(r subsystemhealth.SubsystemReading) {
+			slog.Info("worker receipt outbox health changed", "status", r.Status, "reason", r.LatestFailure, "consecutiveFailures", r.ConsecutiveFailures)
 		}
+	}
+	var persistenceDegraded, replayRequired bool
+	reportReceipt := func(err error, pending *int) {
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			health.RecordFailure(receiptSubsystem, err, pending)
+		} else {
+			health.RecordSuccess(receiptSubsystem, pending)
+		}
+	}
+	replayStatus := func(outbox completionOutbox, before time.Time) outboxReplay {
+		if cfg.RequireDurableReceipts {
+			if err := outbox.checkWriteAccess(); err != nil {
+				return outboxReplay{storageErr: err}
+			}
+		}
+		return outbox.replayStatus(before)
+	}
+	applyReplay := func(result outboxReplay) {
+		persistenceDegraded = result.storageErr != nil
+		replayRequired = persistenceDegraded || result.pending > 0
+		if persistenceDegraded {
+			reportReceipt(receiptDiskFailure(result.storageErr), nil)
+		} else {
+			reportReceipt(result.deliveryErr, &result.pending)
+		}
+	}
+	if cfg.WorkBase != "" {
+		applyReplay(replayStatus(outbox, time.Time{}))
 	}
 
 	// Registration remains cancellable. Once registered, signal cancellation
@@ -561,13 +603,12 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		secrets map[string]string
 	}
 	type receipt struct {
-		id               string
-		completion       remoteCompletion
-		raw              json.RawMessage
-		retained         bool
-		quarantine       bool
-		err              error
-		recoveryAttempts int
+		id         string
+		completion remoteCompletion
+		raw        json.RawMessage
+		retained   bool
+		quarantine bool
+		err        error
 	}
 
 	type pollResult struct {
@@ -598,6 +639,13 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 	receipts := make(chan receipt, resultBuffer)
 	polled := make(chan pollResult, 1)
 	polling := false
+	type replayOutcome struct {
+		status          outboxReplay
+		receiptRevision uint64
+	}
+	replayResult := make(chan replayOutcome, 1)
+	var receiptRevision uint64
+	replaying := false
 	limit := cfg.Capacity
 	draining := false
 	held := make(map[string]receipt)
@@ -615,6 +663,7 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 			limit = 0
 			return
 		}
+		limit = cfg.Capacity
 		if cfg.CapacityLimit != nil {
 			limit = cfg.CapacityLimit()
 			if limit < 0 {
@@ -797,7 +846,11 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		// Capture the snapshot before starting I/O; only the supervisor owns active.
 		capacity := limit
 		receiptSnapshot := append([]remoteInputReceipt(nil), pendingInputReceipts...)
-		body := remoteHeartbeat{InputReceipts: receiptSnapshot, InstanceID: registration.InstanceID, ProtocolVersion: remoteProtocolVersion, Active: ids, Leases: leases, Capacity: &capacity, AvailableSlots: slots, Draining: draining || persistenceDegraded}
+		var receiptOutbox *subsystemhealth.SubsystemReading
+		if reading, ok := health.Get(receiptSubsystem); ok {
+			receiptOutbox = &reading
+		}
+		body := remoteHeartbeat{ReceiptOutbox: receiptOutbox, InputReceipts: receiptSnapshot, InstanceID: registration.InstanceID, ProtocolVersion: remoteProtocolVersion, Active: ids, Leases: leases, Capacity: &capacity, AvailableSlots: slots, Draining: draining || persistenceDegraded}
 		sentAt := time.Now()
 		children.Add(1)
 		go func() {
@@ -834,7 +887,7 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 			heartbeat()
 		}
 		updateLimit()
-		if draining && drainReported && len(held) == 0 && len(active) == 0 && len(inputBusy) == 0 && len(pendingInputReceipts) == 0 && !polling && !heartbeating {
+		if draining && drainReported && len(held) == 0 && len(active) == 0 && len(inputBusy) == 0 && len(pendingInputReceipts) == 0 && !polling && !heartbeating && !replaying {
 			return nil
 		}
 		if !draining && !persistenceDegraded && pollReady && !polling && len(active) < limit {
@@ -956,21 +1009,37 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 			if draining && !drainReported {
 				heartbeat()
 			}
+		case result := <-replayResult:
+			replaying = false
+			if result.receiptRevision == receiptRevision && len(held) == 0 {
+				applyReplay(result.status)
+			}
+			heartbeat()
 		case <-ticker.C:
 			for id, pending := range held {
-				if pending.recoveryAttempts >= 3 {
-					continue
-				}
-				pending.recoveryAttempts++
-				held[id] = pending
 				path, err := outbox.persist(pending.completion, pending.raw)
 				if err == nil && pending.quarantine {
 					err = quarantinePendingRecord(path)
 				}
-				if err == nil {
-					delete(held, id)
-					undurable.Delete(id)
+				if err != nil {
+					count := len(held)
+					reportReceipt(receiptDiskFailure(err), &count)
+					break
 				}
+				delete(held, id)
+				undurable.Delete(id)
+				replayRequired = true
+			}
+			if !draining && replayRequired && len(held) == 0 && len(active) == 0 && !polling && !replaying {
+				replaying = true
+				revision, before := receiptRevision, time.Now()
+				children.Add(1)
+				go func() {
+					defer children.Done()
+					replay := outbox
+					replay.call = call
+					replayResult <- replayOutcome{replayStatus(replay, before), revision}
+				}()
 			}
 			for _, child := range active {
 				if !child.leaseUntil.IsZero() && !child.leaseUntil.After(time.Now()) {
@@ -1050,9 +1119,10 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 				}
 			}
 			if persistErr != nil {
+				receiptRevision++
 				undurable.Store(completion.AssignmentID, true)
 				persistenceDegraded = true
-				slog.Error("worker completion persistence failed; crash durability unavailable", "error", persistErr)
+				reportReceipt(receiptDiskFailure(persistErr), nil)
 				heartbeat()
 			}
 			children.Add(1)
@@ -1080,6 +1150,9 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 			}()
 		case r := <-receipts:
 			delete(active, r.id)
+			if r.err != nil {
+				receiptRevision++
+			}
 			if cfg.WorkBase == "" && r.err != nil && ctx.Err() == nil {
 				return r.err
 			}
@@ -1087,10 +1160,25 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 				held[r.id] = r
 				persistenceDegraded = true
 			}
-			if r.err != nil && ctx.Err() == nil {
-				slog.Warn("worker completion receipt remains unresolved", "error", r.err)
+			if cfg.WorkBase != "" {
+				if r.err != nil && r.retained {
+					reportReceipt(r.err, nil)
+					replayRequired = replayRequired || !r.quarantine
+				} else if persistenceDegraded && len(held) == 0 {
+					replayRequired = true
+				} else if !replayRequired && !persistenceDegraded && r.err == nil {
+					reportReceipt(nil, nil)
+				}
 			}
 			pollReady = true
 		}
 	}
+}
+
+func receiptDiskFailure(err error) error {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		err = pathErr.Err
+	}
+	return fmt.Errorf("completion receipt disk access failed; check the worker receipt directory: %w", err)
 }

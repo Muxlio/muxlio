@@ -63,6 +63,8 @@ func redactString(s string) string {
 }
 
 func emit(event string, fields map[string]any) {
+	mu.Lock()
+	defer mu.Unlock()
 	line := map[string]any{
 		"ts":    time.Now().UTC().Format(time.RFC3339Nano),
 		"event": event,
@@ -81,8 +83,6 @@ func emit(event string, fields map[string]any) {
 	if err != nil {
 		return
 	}
-	mu.Lock()
-	defer mu.Unlock()
 	_, _ = io.WriteString(out, string(raw)+"\n")
 }
 
@@ -181,4 +181,9 @@ func ParseAttemptNumber(attemptID string) int {
 		n = n*10 + int(c-'0')
 	}
 	return n
+}
+
+// SubsystemTransition logs a change in a background subsystem's health.
+func SubsystemTransition(name, status, reason string, failures int) {
+	emit("subsystem.transition", map[string]any{"subsystem": name, "status": status, "reason": reason, "consecutiveFailures": failures})
 }

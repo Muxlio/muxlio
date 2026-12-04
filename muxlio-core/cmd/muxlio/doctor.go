@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/muxlio/muxlio-core/internal/subsystemhealth"
 	_ "modernc.org/sqlite"
 )
 
@@ -215,8 +217,16 @@ func cmdDoctor(args []string, globalDataDir string, globalJSON bool) int {
 		checks = append(checks, doctorCheck{
 			Name:    "Coordinator Service",
 			Passed:  true,
-			Message: fmt.Sprintf("Coordinator is healthy and responding at %s", targetURL),
+			Message: fmt.Sprintf("Coordinator liveness endpoint responded at %s", targetURL),
 		})
+		// 7. Subsystem readiness from live coordinator (operator-authenticated).
+		subsystemChecks := doctorSubsystemChecks(targetURL, root)
+		checks = append(checks, subsystemChecks...)
+		for _, c := range subsystemChecks {
+			if !c.Passed {
+				allPassed = false
+			}
+		}
 	} else {
 		checks = append(checks, doctorCheck{
 			Name:    "Coordinator Service",
@@ -272,4 +282,97 @@ func serviceWorkerCapacityCheck(path string) doctorCheck {
 		message = "workerCapacity=0: draining; no new work admitted; restart to apply changes"
 	}
 	return doctorCheck{Name: "Service worker capacity", Passed: true, Message: message}
+}
+
+// doctorSubsystemChecks queries GET /v1/operations?kind=subsystems from the
+// live coordinator. It uses the operator token from the runtime config so it
+// can reach the authenticated endpoint. The result is at most a few entries.
+func doctorSubsystemChecks(coordinatorURL, root string) []doctorCheck {
+	// Prefer MUXLIO_TOKEN; fall back to the persisted runtime token.
+	token := loadToken("", "")
+	if token == "" {
+		token = readConfiguredAuthToken(authConfigPath(root))
+	}
+	if token == "" {
+		return []doctorCheck{{
+			Name:    "Subsystem health",
+			Passed:  true,
+			Message: "Skipped: no operator token available to query subsystem health",
+		}}
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(coordinatorURL, "/")+"/v1/operations?kind=subsystems", nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := client.Do(req)
+	if err != nil {
+		return []doctorCheck{{
+			Name:    "Subsystem health",
+			Passed:  true,
+			Message: fmt.Sprintf("Could not reach subsystem health endpoint: %v", err),
+		}}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return []doctorCheck{{
+			Name:    "Subsystem health",
+			Passed:  true,
+			Message: "Skipped: operator credential required for subsystem health details",
+		}}
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var result struct {
+		Admission  *subsystemhealth.AdmissionReadiness `json:"admission"`
+		Subsystems []subsystemhealth.SubsystemReading  `json:"subsystems"`
+	}
+	if json.Unmarshal(body, &result) != nil {
+		return nil
+	}
+	var checks []doctorCheck
+	if result.Admission != nil {
+		message := "Coordinator can admit work"
+		if !result.Admission.Ready {
+			message = result.Admission.Reason
+		}
+		checks = append(checks, doctorCheck{Name: "Coordinator admission", Passed: result.Admission.Ready, Message: message})
+	}
+	for _, s := range result.Subsystems {
+		passed := s.Status == "ok" || s.Status == "degraded"
+		msg := fmt.Sprintf("%s: %s", s.Name, s.Status)
+		if s.ConsecutiveFailures > 0 {
+			msg += fmt.Sprintf(" (%d consecutive failures)", s.ConsecutiveFailures)
+		}
+		if s.LatestFailure != "" {
+			msg += " · " + s.LatestFailure
+		}
+		if s.LastSuccessAt != nil {
+			msg += " · last success " + s.LastSuccessAt.Format(time.RFC3339)
+		}
+		if s.PendingCount != nil {
+			msg += fmt.Sprintf(" · %d pending", *s.PendingCount)
+		}
+		fix := ""
+		if !passed {
+			fix = fmt.Sprintf("Inspect coordinator logs for subsystem %q; check connectivity and storage", s.Name)
+		}
+		checks = append(checks, doctorCheck{
+			Name:    fmt.Sprintf("Subsystem: %s", s.Name),
+			Passed:  passed,
+			Message: msg,
+			Fix:     fix,
+		})
+	}
+	if len(checks) == 0 {
+		checks = append(checks, doctorCheck{
+			Name:    "Subsystem health",
+			Passed:  true,
+			Message: "No background subsystem readings available",
+		})
+	}
+	return checks
 }

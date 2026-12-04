@@ -123,7 +123,7 @@ func reorderArgs(args []string) []string {
 func isBoolFlag(flagName string) bool {
 	name := strings.TrimLeft(flagName, "-")
 	switch name {
-	case "json", "fake", "open", "starter", "allow-command", "current", "dry-run", "list-requests", "config-only", "force", "cancel-pending", "bypass-overlap", "rotate-secrets":
+	case "json", "fake", "open", "starter", "allow-command", "current", "dry-run", "list-requests", "config-only", "force", "cancel-pending", "bypass-overlap", "rotate-secrets", "subsystems":
 		return true
 	default:
 		return false

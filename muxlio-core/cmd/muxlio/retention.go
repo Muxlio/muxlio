@@ -12,6 +12,7 @@ import (
 	"github.com/muxlio/muxlio-core/internal/artifacts"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
+	"github.com/muxlio/muxlio-core/internal/subsystemhealth"
 )
 
 func withMaintenanceGate(next http.Handler, gate *sync.RWMutex) http.Handler {
@@ -40,11 +41,13 @@ func cleanupIdleRuntimeAt(store *sqlite.Store, driver artifacts.Driver, dataDir 
 	}
 	return store.CollectIdleGarbage(local, policy, now, report.Token, root)
 }
-func runRetentionMaintenance(ctx context.Context, store *sqlite.Store, driver artifacts.Driver, dataDir string, gate *sync.RWMutex) {
+func runRetentionMaintenance(ctx context.Context, store *sqlite.Store, driver artifacts.Driver, dataDir string, gate *sync.RWMutex, health *subsystemhealth.Tracker) {
 	cleanup := func() {
 		report, err := cleanupIdleRuntime(store, driver, dataDir, gate)
+		if err != nil || report != nil {
+			health.RecordCycle(ctx, "retention", err)
+		}
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "retention cleanup deferred:", err)
 			return
 		}
 		if report != nil && report.Applied {

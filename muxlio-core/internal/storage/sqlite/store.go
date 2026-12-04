@@ -3578,3 +3578,20 @@ func registerWorkerTiming(tx *sql.Tx, a state.Assignment, generation int64) erro
 	_, err := tx.Exec(`INSERT INTO worker_execution_timings(attempt_id,assignment_id,generation,run_id,activation_id,worker_id) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING`, a.AttemptID, a.AssignmentID, generation, a.RunID, a.ActivationID, a.WorkerID)
 	return err
 }
+
+// CheckWriteAccess tests the coordinator's write path without committing data.
+func (s *Store) CheckWriteAccess(ctx context.Context) error {
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	if db == nil {
+		return errors.New("coordinator database is closed")
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `UPDATE coordinator_meta SET value=value WHERE key='epoch'`)
+	return err
+}
