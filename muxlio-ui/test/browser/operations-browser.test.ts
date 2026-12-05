@@ -454,8 +454,10 @@ try {
   );
   await goto("/workers");
   await waitText("#workerRoster", "stale-worker");
-  await waitText("#workerRoster", "Receipt filesystem unavailable");
-  await waitText("#workerRoster", "0 pending");
+  assert.doesNotMatch(
+    await page.locator("#workerRoster").innerText(),
+    /Receipt outbox|Receipt filesystem unavailable|Last success|0 pending/,
+  );
   await page.locator("#workerRoster .worker-capability-chip").first().click();
   await waitText("#workerCapabilityContent", "Executable unavailable");
   assert.match(page.url(), /\/worker-capabilities\//);
