@@ -61,6 +61,45 @@
   const rule=line=>/^ {0,3}(\*{3,}|-{3,}|_{3,})\s*$/.test(line);
   const special=line=>fence(line)||heading(line)||list(line)||rule(line)||/^ {0,3}>/.test(line);
 
+  function splitTableRow(line){
+    const text=line.trim(),cells=[];
+    let cell='',hasDelimiter=false;
+    for(let i=0;i<text.length;i++){
+      const char=text[i];
+      if(char==='\\'&&(text[i+1]==='|'||text[i+1]==='\\')){
+        const escaped=text[++i];
+        cell+=escaped==='|'?'|':'\\\\';
+      }else if(char==='|'){
+        hasDelimiter=true;
+        if(i>0)cells.push(cell.trim());
+        cell='';
+      }else{
+        cell+=char;
+      }
+    }
+    if(cell||!hasDelimiter)cells.push(cell.trim());
+    return {cells,hasDelimiter};
+  }
+
+  function tableHeader(line,delimiter){
+    if(!line.includes('|')||!delimiter||/^(?: {4}|\t)/.test(line)||!/^[\s|:-]+$/.test(delimiter))return null;
+    const header=splitTableRow(line),markers=splitTableRow(delimiter).cells;
+    if(!header.hasDelimiter||!markers.length||header.cells.length!==markers.length||
+       !markers.every(marker=>/^:?-+:?$/.test(marker)))return null;
+    const alignments=markers.map(marker=>{
+      if(marker.endsWith(':'))return marker.startsWith(':')?'center':'right';
+      return 'left';
+    });
+    return {cells:header.cells,alignments};
+  }
+
+  function renderTableRow(cells,alignments,tag){
+    const markup=alignments.map((alignment,index)=>renderViewTemplate("markdown/table-cell", [
+      viewValue(tag), viewValue(alignment), viewValue(inline(cells[index]??'')), viewValue(tag),
+    ])).join('');
+    return renderViewTemplate("markdown/table-row", [viewValue(markup)]);
+  }
+
   function blocks(text,depth=0){
     if(depth>20)return renderViewTemplate("shared/paragraph", [viewValue(escape(text))]);
     const lines=text.replace(/\r\n?/g,'\n').split('\n'),out=[];
@@ -101,6 +140,17 @@
           items.push(renderViewTemplate("markdown/blocks-li", [viewValue(blocks(content.join('\n'),depth+1))]));
         }
         out.push(renderViewTemplate("markdown/blocks-fragment", [viewValue(tag), viewValue(ordered&&start!==1?` start="${start}"`:''), viewValue(items.join('')), viewValue(tag)]));continue;
+      }
+      const table=tableHeader(line,lines[i+1]);
+      if(table){
+        const rows=[];
+        i+=2;
+        while(i<lines.length&&lines[i].trim()&&!special(lines[i])){
+          rows.push(renderTableRow(splitTableRow(lines[i++]).cells,table.alignments,'td'));
+        }
+        out.push(renderViewTemplate("markdown/table", [
+          viewValue(renderTableRow(table.cells,table.alignments,'th')), viewValue(rows.join('')),
+        ]));continue;
       }
       // Always consume the current line, including incomplete streamed markup.
       const paragraph=[lines[i++]];

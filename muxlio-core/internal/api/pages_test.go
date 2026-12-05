@@ -200,3 +200,46 @@ func TestEventLimitIsBounded(t *testing.T) {
 		t.Fatalf("events: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestEventsPageFiltersBySubject(t *testing.T) {
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			var s state.Store = state.New()
+			if backend == "sqlite" {
+				var err error
+				s, err = sqlite.Open(filepath.Join(t.TempDir(), "events.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			defer s.Close()
+			if err := s.CreateRun(&state.Run{ID: "run"}); err != nil {
+				t.Fatal(err)
+			}
+			for _, subject := range []string{"first", "second", "first", "second"} {
+				if err := s.AppendEvent("run", "observed", subject, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			router := NewRouter(s, nil)
+			var after int
+			for _, wantMore := range []bool{true, false} {
+				w := httptest.NewRecorder()
+				path := fmt.Sprintf("/v1/runs/run/events?subjectId=second&limit=1&after=%d", after)
+				router.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+				var page struct {
+					Events    []state.Event `json:"events"`
+					NextAfter int           `json:"nextAfter"`
+					HasMore   bool          `json:"hasMore"`
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != 200 {
+					t.Fatalf("events: %d %s", w.Code, w.Body.String())
+				}
+				if len(page.Events) != 1 || page.Events[0].SubjectID != "second" || page.NextAfter <= after || page.HasMore != wantMore {
+					t.Fatalf("unexpected page after %d: %+v", after, page)
+				}
+				after = page.NextAfter
+			}
+		})
+	}
+}

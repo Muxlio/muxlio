@@ -2984,10 +2984,19 @@ func (s *Store) SetActivationError(id string, actErr error) error {
 }
 
 func (s *Store) GetEvents(runID string, after int, limit int) ([]state.Event, error) {
+	return s.GetSubjectEvents(runID, "", after, limit)
+}
+
+func (s *Store) GetSubjectEvents(runID, subjectID string, after, limit int) ([]state.Event, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	q := `SELECT run_id, seq, timestamp, type, subject_id, payload_json FROM events WHERE run_id = ? AND seq > ? ORDER BY seq`
+	q := `SELECT run_id, seq, timestamp, type, subject_id, payload_json FROM events WHERE run_id = ? AND seq > ?`
 	args := []any{runID, after}
+	if subjectID != "" {
+		q += ` AND subject_id = ?`
+		args = append(args, subjectID)
+	}
+	q += ` ORDER BY seq`
 	if limit > 0 {
 		q += ` LIMIT ?`
 		args = append(args, limit)

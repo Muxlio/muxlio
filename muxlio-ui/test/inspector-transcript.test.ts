@@ -197,10 +197,80 @@ function resolveInspectorAgent(act) {
     `${markdown}\n${json}\n${inspector}\n${live}\n${transcript}`,
     context,
   );
+  const attemptEvent = (seq, attemptId, stream, text, activationId = "step") => ({
+    seq,
+    type: "execution.progress",
+    subjectId: attemptId,
+    payload: { activationId, attemptId, stream, text },
+  });
+  const eventCursors = [];
+  Object.assign(context, {
+    URLSearchParams,
+    api: async (path) => {
+      const query = new URL(path, "http://example.test").searchParams;
+      assert.equal(query.get("subjectId"), "attempt-2");
+      const after = query.get("after");
+      eventCursors.push(after);
+      if (after === "0") return { events: [
+        attemptEvent(1, "attempt-1", "agent", "other retry"),
+        attemptEvent(2, "attempt-2", "stderr", "diagnostic"),
+      ], nextAfter: 2, hasMore: true };
+      if (after === "2") return { events: [
+        attemptEvent(3, "attempt-2", "agent", "selected retry"),
+        attemptEvent(4, "attempt-2", "agent", "other step", "other-step"),
+      ], nextAfter: 4, hasMore: false };
+      return { events: [attemptEvent(5, "attempt-2", "agent", " more")], nextAfter: 5, hasMore: false };
+    },
+  });
+  const attemptSignal = new AbortController().signal;
+  const firstChunks = await context.loadAttemptTranscript("run", "step", "attempt-2", attemptSignal);
+  assert.equal(firstChunks.map(chunk => chunk.text).join(""), "selected retry");
+  const updatedChunks = await context.loadAttemptTranscript("run", "step", "attempt-2", attemptSignal);
+  assert.equal(updatedChunks.map(chunk => chunk.text).join(""), "selected retry more");
+  assert.deepEqual(eventCursors, ["0", "2", "4"]);
+  delete context.api;
+
   assert.equal(typeof listeners.get("closeOutputModal:click"), "function");
   assert.equal(typeof listeners.get("outputModal:click"), "function");
   assert.equal(typeof listeners.get("document:keydown"), "function");
   const render = context.renderMarkdown;
+  const commandsTable = render(
+    [
+      "## Commands and exit codes",
+      "",
+      "| Command | Exit code | Result |",
+      "| --- | ---: | :---: |",
+      "| `go test -run 'One\\|Two'` | 0 | **Passed** |",
+      "| `printf '<img>'` | 1 | literal \\| pipe |",
+      "| missing cells |",
+      "",
+      "A paragraph after the table.",
+    ].join("\n"),
+  );
+  assert.match(
+    commandsTable,
+    /<thead><tr><th data-align="left">Command<\/th><th data-align="right">Exit code<\/th><th data-align="center">Result<\/th><\/tr><\/thead>/,
+  );
+  assert.match(
+    commandsTable,
+    /<code>go test -run &#39;One\|Two&#39;<\/code><\/td><td data-align="right">0<\/td><td data-align="center"><strong>Passed<\/strong>/,
+  );
+  assert.match(commandsTable, /<code>printf &#39;&lt;img&gt;&#39;<\/code>/);
+  assert.match(commandsTable, /literal \| pipe<\/td>/);
+  assert.match(
+    commandsTable,
+    /missing cells<\/td><td data-align="right"><\/td><td data-align="center"><\/td>/,
+  );
+  assert.match(
+    commandsTable,
+    /<\/table><\/div>\n<p>A paragraph after the table\.<\/p>/,
+  );
+  assert.doesNotMatch(render("| Header | Other |\n| --- |"), /<table>/);
+  assert.doesNotMatch(render("```\nA | B\n-- | --\n```"), /<table>/);
+  assert.match(
+    render("A | B\n-- | --\nx | y | extra"),
+    /<td data-align="left">x<\/td><td data-align="left">y<\/td><\/tr>/,
+  );
   const formatted =
     '# Report\n\nFirst **bold** and *emphasis*.\n\nSecond paragraph with `a < b` and [docs](https://example.test/?a=1&b=2).\n\n- one\n- two\n  - nested\n\n3. third\n4. fourth\n\n```js\nconst x = "<script>";\n```';
   const rendered = render(formatted);
@@ -602,6 +672,13 @@ function resolveInspectorAgent(act) {
   await context.loadTranscriptHistory("run", "node", "new");
   assert.match(urls[0], /attemptId=old&offset=0&limit=200$/);
   assert.match(urls[1], /attemptId=new&offset=0&limit=200$/);
+  context.api = async () => ({
+    logs: [{ seq: 1, stream: "agent", attemptId: "scoped", data: "c2NvcGVk" }],
+    hasMore: false,
+  });
+  const scopedLogs = await context.loadTranscriptHistory("run", "node", "scoped");
+  assert.equal(scopedLogs[0].attemptId, "scoped");
+  assert.equal(await context.loadTranscriptHistory("run", "node", "different"), null);
   assert.match(
     transcriptPoll,
     /wasRunning && tpageActState !== 'running'[\s\S]*?scheduleTranscriptPagePoll\(runId, actId\)/,

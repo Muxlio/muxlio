@@ -201,13 +201,14 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}
 .insp-pagination{display:flex;align-items:center;gap:6px;margin-top:12px;padding-top:12px;border-top:1px solid var(--border);font-size:11px;color:var(--muted)}
 .insp-pagination>span{margin-right:auto}
 .insp-pagination .btn{padding:5px 8px;font-size:11px}
-.insp-attempt-card>summary.artifact-head{display:flex;cursor:pointer;list-style:none;align-items:flex-start}
+.insp-attempt-card>summary.artifact-head{display:flex;cursor:pointer;list-style:none;align-items:center}
 .insp-attempt-card>summary::-webkit-details-marker{display:none}
 .insp-attempt-card>summary::after{content:'›';color:var(--muted);font-size:18px;line-height:1;flex:none;transition:transform .15s}
 .insp-attempt-card[open]>summary::after{transform:rotate(90deg)}
 .insp-attempt-card .artifact-title{flex:1}
 .insp-attempt-card .state{font-size:10px;max-width:45%;overflow-wrap:anywhere;white-space:normal}
-.insp-attempt-body>.btn{display:block;margin-left:auto;font-size:11px}
+.insp-attempt-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:4px}
+.insp-attempt-actions .btn{font-size:11px}
 .insp-attempt-body>p{font-size:12px;overflow-wrap:anywhere;color:var(--muted)}
 .insp-record-details{font-size:11px;margin-top:12px}
 .insp-record-details>summary{cursor:pointer;color:var(--muted)}

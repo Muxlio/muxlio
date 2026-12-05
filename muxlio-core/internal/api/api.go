@@ -8,7 +8,7 @@
 //	POST /v1/runs/:id/fork          fork original inputs and selected pure outputs
 //	GET  /v1/runs/:id/compare       compare with ?other=<runId>
 //	POST /v1/runs/:id/start         explicitly start a created run
-//	GET  /v1/runs/:id/events        paginated event log (after=, limit=)
+//	GET  /v1/runs/:id/events        paginated event log (after=, limit=, subjectId=)
 //	GET  /v1/runs/:id/activations   materialized activations
 //	GET  /v1/runs/:id/graph         materialized scopes and activations
 //	GET  /v1/runs/:id/logs          worker logs
@@ -836,7 +836,8 @@ func handleGetEvents(w http.ResponseWriter, r *http.Request, store state.Store, 
 	}
 	var events []state.Event
 	var err error
-	if r.URL.Query().Get("order") == "desc" {
+	subjectID := r.URL.Query().Get("subjectId")
+	if subjectID == "" && r.URL.Query().Get("order") == "desc" {
 		views, ok := store.(state.RunViewStore)
 		if !ok {
 			writeError(w, 503, CodeStoreError, "paged reads unavailable")
@@ -867,7 +868,16 @@ func handleGetEvents(w http.ResponseWriter, r *http.Request, store state.Store, 
 		writeJSON(w, 200, map[string]any{"events": events, "nextBefore": next, "hasMore": more, "limit": limit})
 		return
 	}
-	if views, ok := store.(state.RunViewStore); ok && r.URL.Query().Get("tail") == "true" {
+	if subjectID != "" {
+		views, ok := store.(interface {
+			GetSubjectEvents(string, string, int, int) ([]state.Event, error)
+		})
+		if !ok {
+			writeError(w, 503, CodeStoreError, "subject event reads unavailable")
+			return
+		}
+		events, err = views.GetSubjectEvents(runID, subjectID, after, limit+1)
+	} else if views, ok := store.(state.RunViewStore); ok && r.URL.Query().Get("tail") == "true" {
 		events, err = views.RecentEvents(runID, limit)
 	} else {
 		events, err = store.GetEvents(runID, after, limit+1)

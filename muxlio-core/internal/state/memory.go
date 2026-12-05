@@ -476,12 +476,16 @@ func (s *Memory) SetActivationError(id string, err error) error {
 }
 
 func (s *Memory) GetEvents(runID string, after int, limit int) ([]Event, error) {
+	return s.GetSubjectEvents(runID, "", after, limit)
+}
+
+func (s *Memory) GetSubjectEvents(runID, subjectID string, after, limit int) ([]Event, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	events := s.events[runID]
 	result := make([]Event, 0, len(events))
 	for _, e := range events {
-		if e.Seq <= after {
+		if e.Seq <= after || (subjectID != "" && e.SubjectID != subjectID) {
 			continue
 		}
 		result = append(result, e)

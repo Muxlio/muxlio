@@ -132,8 +132,8 @@ test("navigate strips query string before extracting transcript and worker-capab
       },
       message() {},
       setView() {},
-      loadTranscriptPage(runId, actId) {
-        loadedTranscript = { runId, actId };
+      loadTranscriptPage(runId, actId, attemptId) {
+        loadedTranscript = { runId, actId, attemptId };
       },
       openRun() {},
       loadOpsDashboard() {},
@@ -155,7 +155,7 @@ test("navigate strips query string before extracting transcript and worker-capab
   }
   // Test transcript URL with query string
   {
-    const ctx = makeCtx("http://localhost/transcripts/runA/act%2FB?debug=1");
+    const ctx = makeCtx("http://localhost/transcripts/runA/act%2FB?debug=1&attempt=act%2FB%3A2");
     vm.runInContext(crSrc + navSrc, ctx);
     ctx.navigate();
     assert.ok(
@@ -172,6 +172,7 @@ test("navigate strips query string before extracting transcript and worker-capab
       "act/B",
       "actId must be decoded path segment, not contain query string",
     );
+    assert.equal(loadedTranscript.attemptId, "act/B:2");
   }
   // Test worker-capabilities URL with query string
   {

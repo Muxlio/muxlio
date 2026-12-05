@@ -41,3 +41,15 @@
 <template data-view="blocks-br">
 <br>
 </template>
+
+<template data-view="table">
+<div class="markdown-table"><table><thead>{{value0}}</thead><tbody>{{value1}}</tbody></table></div>
+</template>
+
+<template data-view="table-row">
+<tr>{{value0}}</tr>
+</template>
+
+<template data-view="table-cell">
+<{{value0}} data-align="{{value1}}">{{value2}}</{{value3}}>
+</template>
