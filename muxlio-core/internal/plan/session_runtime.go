@@ -12,6 +12,7 @@ import (
 
 	"github.com/muxlio/muxlio-adapters/contract"
 	"github.com/muxlio/muxlio-core/internal/diagnostic"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -244,7 +245,7 @@ func (e *Engine) prepareManagedSession(runID, subgraph string, node *Node, scope
 		})
 		return nil
 	}
-	activation := activationID(runID, scope, node.ID)
+	activation := identity.Activation(runID, scope, node.ID)
 	if _, queued := e.executor.(workers.QueuedExecutor); queued && binding != nil && binding.CompatibilityFingerprint == compatFP {
 		attemptID := binding.InFlightAttemptID
 		committedID := ""
@@ -581,7 +582,7 @@ func latestLogicalAttempt(attempts []state.ExecutionAttempt, activation string) 
 	var latest *state.ExecutionAttempt
 	for i := range attempts {
 		a := &attempts[i]
-		if a.ID == logicalAttemptID(activation, a.RetryNumber) && (latest == nil || a.RetryNumber > latest.RetryNumber) {
+		if a.ID == identity.Attempt(activation, a.RetryNumber) && (latest == nil || a.RetryNumber > latest.RetryNumber) {
 			latest = a
 		}
 	}

@@ -154,7 +154,7 @@ test("response delivery targets its request and reuses the key after a network f
     esc,
     current: "r",
     $: (selector) => (selector === "#inputRequestsPanel" ? panel : container),
-    crypto: { randomUUID: () => "delivery" },
+    newID: () => "delivery",
     api: async (path, options) => {
       if (options) {
         deliveries.push({ path, options });
@@ -210,7 +210,7 @@ test("updating another request preserves an outstanding form and its delivery ke
     esc,
     current: "r",
     $: (selector) => (selector === "#inputRequestsPanel" ? {} : container),
-    crypto: { randomUUID: () => String(++keys) },
+    newID: () => String(++keys),
     api: async () => ({ requests }),
   };
   const refresh = vm.runInNewContext(`${source};refreshInputRequests`, context);

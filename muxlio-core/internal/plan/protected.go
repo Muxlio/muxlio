@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/muxlio/muxlio-core/internal/diagnostic"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -25,11 +26,17 @@ type protectedInvocationContext struct {
 }
 
 func protectedEffectKey(runID, actID, profileName string) string {
+	if identity.IsCompact(runID) {
+		return identity.Derive("protected-effect", runID, actID, profileName)
+	}
 	sum := sha256.Sum256([]byte("muxlio-protected-effect-v1:" + runID + "\x00" + actID + "\x00" + profileName))
 	return "peff_" + hex.EncodeToString(sum[:12])
 }
 
 func protectedApprovalRequestID(actID, profileName, profRev, authRev, payloadDigest, effectKey string) string {
+	if identity.IsCompact(actID) {
+		return identity.Derive("protected-approval", actID, profileName, profRev, authRev, payloadDigest, effectKey)
+	}
 	sum := sha256.Sum256([]byte("muxlio-protected-approval-v1:" + actID + "\x00" + profileName + "\x00" + profRev + "\x00" + authRev + "\x00" + payloadDigest + "\x00" + effectKey))
 	return "req_prot_" + hex.EncodeToString(sum[:10])
 }

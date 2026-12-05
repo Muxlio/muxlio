@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 )
 
@@ -200,12 +201,6 @@ func handleWorkerEnrollIssue(w http.ResponseWriter, r *http.Request, store state
 		writeError(w, http.StatusBadRequest, CodeBadRequest, fmt.Sprintf("bootstrapTtlSeconds must not exceed %d", maxBootstrapTTLSeconds))
 		return
 	}
-	enrollmentID, err := generateOpaqueSecret("enr_")
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, CodeCoordinatorError, "failed to generate enrollment identifier")
-		return
-	}
-	enrollmentID = enrollmentID[:20]
 	bootstrapToken, err := generateOpaqueSecret("muxlio_wboot_")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, CodeCoordinatorError, "failed to generate bootstrap token")
@@ -216,16 +211,13 @@ func handleWorkerEnrollIssue(w http.ResponseWriter, r *http.Request, store state
 	if actor == "" {
 		actor = "operator"
 	}
-	rec, err := es.IssueWorkerEnrollment(
-		enrollmentID,
-		req.WorkerID,
-		hashWorkerBootstrapToken(bootstrapToken),
-		actor,
-		req.Authority,
-		now.Add(time.Duration(ttl)*time.Second),
-		now,
-		req.ReplaceExisting,
-	)
+	var rec *state.WorkerEnrollment
+	_, err = identity.Allocate(func(id string) error {
+		var issueErr error
+		rec, issueErr = es.IssueWorkerEnrollment(id, req.WorkerID, hashWorkerBootstrapToken(bootstrapToken), actor,
+			req.Authority, now.Add(time.Duration(ttl)*time.Second), now, req.ReplaceExisting)
+		return issueErr
+	})
 	if err != nil {
 		if errors.Is(err, state.ErrEnrollmentAlreadyRedeemed) {
 			writeError(w, http.StatusConflict, CodeEnrollmentConflict, err.Error())

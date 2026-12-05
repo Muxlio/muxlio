@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 )
 
@@ -27,7 +28,7 @@ func (e *Engine) selectionDependencies(runID string, node *Node, scope []string,
 			continue
 		}
 		r.activations[a.ID] = a
-		r.scopes[activationID(runID, a.ScopePath, "")] = a.ScopePath
+		r.scopes[identity.Activation(runID, a.ScopePath, "")] = a.ScopePath
 	}
 	for _, a := range history {
 		if a.State == "succeeded" {
@@ -96,7 +97,7 @@ func selectionPathKey(path selectionValuePath) string {
 
 func (r *selectionDependencyResolver) resolve(nodeID, port string, scope []string, path selectionValuePath) {
 	for depth := len(scope); depth >= 0; depth-- {
-		id := activationID(r.runID, scope[:depth], nodeID)
+		id := identity.Activation(r.runID, scope[:depth], nodeID)
 		if r.successes[id] {
 			r.producers[id] = true
 			return
@@ -144,7 +145,7 @@ func (r *selectionDependencyResolver) structural(node Node, scope []string, port
 			r.binding(binding, scope, nil)
 		}
 	case KindMap:
-		prefix := "map:" + identityComponent(node.ID) + ":"
+		prefix := "map:" + identity.EscapeComponent(node.ID) + ":"
 		nested := r.nestedScopes(scope, prefix)
 		if len(path) > 0 {
 			if !strings.HasPrefix(path[0], "i:") {
@@ -167,7 +168,7 @@ func (r *selectionDependencyResolver) structural(node Node, scope []string, port
 		prefix := "branch:" + node.ID + ":"
 		scopes := r.nestedScopes(scope, prefix)
 		if len(scopes) == 0 {
-			if event, known := r.controlEvent(activationID(r.runID, scope, node.ID), state.EventBranchSelected); known {
+			if event, known := r.controlEvent(identity.Activation(r.runID, scope, node.ID), state.EventBranchSelected); known {
 				if branch, ok := event.Payload["branch"].(bool); ok {
 					scopes = append(scopes, append(append([]string{}, scope...), prefix+strconv.FormatBool(branch)))
 				}
@@ -196,7 +197,7 @@ func (r *selectionDependencyResolver) structural(node Node, scope []string, port
 		// Its durable iteration event still distinguishes a completed iteration
 		// from a loop that returned its initial value without running the body.
 		if finalScope == nil {
-			if event, known := r.controlEvent(activationID(r.runID, scope, node.ID), state.EventLoopIterated); known {
+			if event, known := r.controlEvent(identity.Activation(r.runID, scope, node.ID), state.EventLoopIterated); known {
 				iterations, err := loopCheckpointIteration(event.Payload["iteration"])
 				if err != nil {
 					r.err = err
@@ -254,7 +255,7 @@ func (r *selectionDependencyResolver) output(graphName string, scope []string, p
 	}
 	// Persisted output ports are authoritative, including dynamic executors.
 	ports := map[string]bool{}
-	if a, ok := r.activations[activationID(r.runID, scope, last.ID)]; ok {
+	if a, ok := r.activations[identity.Activation(r.runID, scope, last.ID)]; ok {
 		for name := range a.Outputs {
 			ports[name] = true
 		}
@@ -358,7 +359,7 @@ func (r *selectionDependencyResolver) loopState(scope []string, path selectionVa
 		}
 		frame := scope[depth]
 		for _, node := range graph.Nodes {
-			if node.Kind == KindMap && strings.HasPrefix(frame, "map:"+identityComponent(node.ID)+":") {
+			if node.Kind == KindMap && strings.HasPrefix(frame, "map:"+identity.EscapeComponent(node.ID)+":") {
 				return
 			}
 			if node.Kind != KindLoop {
@@ -394,7 +395,7 @@ func (r *selectionDependencyResolver) mapItem(scope []string, path selectionValu
 		}
 		frame := scope[depth]
 		for _, node := range graph.Nodes {
-			prefix := "map:" + identityComponent(node.ID) + ":"
+			prefix := "map:" + identity.EscapeComponent(node.ID) + ":"
 			if node.Kind != KindMap || !strings.HasPrefix(frame, prefix) {
 				continue
 			}
@@ -428,7 +429,7 @@ func (r *selectionDependencyResolver) nestedScopes(parent []string, prefix strin
 			continue
 		}
 		nested := scope[:len(parent)+1]
-		key := activationID(r.runID, nested, "")
+		key := identity.Activation(r.runID, nested, "")
 		if !seen[key] {
 			seen[key] = true
 			scopes = append(scopes, nested)
@@ -463,7 +464,7 @@ func graphAtActivationScope(p *Plan, scope []string) (Subgraph, bool) {
 					i++
 				}
 			case KindMap:
-				if strings.HasPrefix(scope[i], "map:"+identityComponent(node.ID)+":") {
+				if strings.HasPrefix(scope[i], "map:"+identity.EscapeComponent(node.ID)+":") {
 					ref = node.BodyRef
 				}
 			case KindBranch:

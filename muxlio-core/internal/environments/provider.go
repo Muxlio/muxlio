@@ -16,6 +16,7 @@ type ProviderResource struct {
 // enrolled exclusively with a single-use F07 bootstrap credential.
 type CreateSpec struct {
 	EnvironmentID        string
+	BoundWorkspaceID     string
 	SandboxName          string
 	OwnershipMarker      string
 	ProfileName          string

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -97,14 +98,14 @@ func (e *Engine) forkOutput(runID string, n *Node, scope []string, ctx *EvalCont
 	if err != nil {
 		return nil, false, err
 	}
-	actID := activationID(runID, scope, n.ID)
+	actID := identity.Activation(runID, scope, n.ID)
 	if err := e.store.AppendEvent(runID, "activation.fingerprint", actID, map[string]any{"fingerprint": fingerprint}); err != nil {
 		return nil, false, err
 	}
 	if run.Fork == nil {
 		return nil, false, nil
 	}
-	sourceID := activationID(run.Fork.SourceRunID, scope, n.ID)
+	sourceID := identity.Activation(run.Fork.SourceRunID, scope, n.ID)
 	selected := false
 	for _, id := range run.Fork.ReuseActivations {
 		if id == sourceID {

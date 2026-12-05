@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/muxlio/muxlio-core/internal/state"
 )
 
 func TestSchemaCompatibilityRejectsNewerDatabase(t *testing.T) {
@@ -54,5 +56,41 @@ func TestFailedSchemaMigrationLeavesLegacyVersion(t *testing.T) {
 	}
 	if err := db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table'").Scan(&tables); err != nil || tables != 1 {
 		t.Fatalf("failed migration persisted changes: %d tables, %v", tables, err)
+	}
+}
+
+func TestSchemaV2PreservesLegacyAttemptArchives(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateRun(&state.Run{ID: "legacy"}); err != nil {
+		t.Fatal(err)
+	}
+	const activation = "legacy:work"
+	const logical = "legacy:work-attempt-1"
+	const archive = "worker-execution-legacy"
+	for _, id := range []string{logical, archive} {
+		if err := store.RecordExecutionAttempt(state.ExecutionAttempt{ID: id, RunID: "legacy", ActivationID: activation, RetryNumber: 1, State: "failed"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, statement := range []string{`ALTER TABLE execution_attempts DROP COLUMN archived_execution`, `PRAGMA user_version=1`} {
+		if _, err := store.db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	attempts, err := store.ListExecutionAttempts("legacy", activation)
+	if err != nil || len(attempts) != 2 || attempts[0].ID != archive || attempts[1].ID != logical {
+		t.Fatalf("legacy archives lost their identity or order: %+v, %v", attempts, err)
 	}
 }

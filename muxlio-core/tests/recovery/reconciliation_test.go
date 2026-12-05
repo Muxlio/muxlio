@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
@@ -171,7 +172,7 @@ func TestExhaustedLoopCheckpointRestart(t *testing.T) {
 					engine, id := createReconciliationRun(t, exhaustedReconciliationPlan(onExhausted), &reconciliationStore{Store: s, stage: stage}, executor)
 					runUntilReconciliationCrash(t, engine, id)
 					if stage == "checkpoint" {
-						act, err := s.GetActivation(id + ":loop")
+						act, err := s.GetActivation(identity.Activation(id, nil, "loop"))
 						if err != nil || act.State != plan.ActWaiting {
 							t.Fatalf("checkpoint exposed completion: activation=%+v err=%v", act, err)
 						}
@@ -182,7 +183,7 @@ func TestExhaustedLoopCheckpointRestart(t *testing.T) {
 					if err != nil || len(executor.Calls()) != 0 {
 						t.Fatalf("run=%+v err=%v downstream calls=%d", run, err, len(executor.Calls()))
 					}
-					act, err := s.GetActivation(id + ":loop")
+					act, err := s.GetActivation(identity.Activation(id, nil, "loop"))
 					if err != nil || act.Outputs["__muxlioLoopProgress"] == nil {
 						t.Fatalf("lost loop progress: activation=%+v err=%v", act, err)
 					}
@@ -225,7 +226,7 @@ func TestNullLoopCheckpointRestart(t *testing.T) {
 					executor := workers.NewFake()
 					engine, id := createReconciliationRun(t, p, &reconciliationStore{Store: s, stage: "checkpoint"}, executor)
 					runUntilReconciliationCrash(t, engine, id)
-					before, err := s.GetActivation(id + ":loop")
+					before, err := s.GetActivation(identity.Activation(id, nil, "loop"))
 					if err != nil || before.State != plan.ActWaiting {
 						t.Fatalf("checkpoint exposed completion: activation=%+v err=%v", before, err)
 					}
@@ -235,7 +236,7 @@ func TestNullLoopCheckpointRestart(t *testing.T) {
 					if checkpointState == plan.ActSucceeded {
 						// Older coordinators committed these outputs as succeeded
 						// before they could mark the exhausted loop waiting.
-						if err := s.SetActivationState(id+":loop", plan.ActSucceeded); err != nil {
+						if err := s.SetActivationState(identity.Activation(id, nil, "loop"), plan.ActSucceeded); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -248,7 +249,7 @@ func TestNullLoopCheckpointRestart(t *testing.T) {
 					if err != nil || run.State != plan.RunFailed || len(executor.Calls()) != 0 {
 						t.Fatalf("run=%+v err=%v downstream calls=%d", run, err, len(executor.Calls()))
 					}
-					after, err := s.GetActivation(id + ":loop")
+					after, err := s.GetActivation(identity.Activation(id, nil, "loop"))
 					if err != nil || !reflect.DeepEqual(before.Outputs, after.Outputs) {
 						t.Fatalf("checkpoint changed: before=%+v after=%+v err=%v", before, after, err)
 					}
@@ -265,10 +266,10 @@ func TestLegacySucceededLoopCheckpointRestart(t *testing.T) {
 	if err := s.SetRunState(id, plan.RunRunning); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.CreateActivation(&state.Activation{ID: id + ":loop", RunID: id, NodeID: "loop", State: plan.ActRunning}); err != nil {
+	if err := s.CreateActivation(&state.Activation{ID: identity.Activation(id, nil, "loop"), RunID: id, NodeID: "loop", State: plan.ActRunning}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetActivationOutputs(id+":loop", map[string]any{"result": 1, "__muxlioLoopProgress": map[string]any{"iteration": 1, "exhausted": true}}); err != nil {
+	if err := s.SetActivationOutputs(identity.Activation(id, nil, "loop"), map[string]any{"result": 1, "__muxlioLoopProgress": map[string]any{"iteration": 1, "exhausted": true}}); err != nil {
 		t.Fatal(err)
 	}
 	s = reopen()
@@ -431,7 +432,7 @@ func TestRecoveryLocalIDCollisionDoesNotStrand(t *testing.T) {
 	if err := s.SetRunState(id, plan.RunRunning); err != nil {
 		t.Fatal(err)
 	}
-	actID := id + ":branch%3Achoose%3Atrue:same"
+	actID := identity.Activation(id, []string{"branch:choose:true"}, "same")
 	if err := s.CreateActivation(&state.Activation{ID: actID, RunID: id, NodeID: "same", ScopePath: []string{"branch:choose:true"}, State: plan.ActRunning}); err != nil {
 		t.Fatal(err)
 	}
@@ -476,7 +477,7 @@ func TestLegacyChildHistoryRequiresReconciliation(t *testing.T) {
 						childID, childScope = id+":child:body:invoke:parent:work", []string{"child:body", "invoke:parent"}
 					}
 					for _, act := range []*state.Activation{
-						{ID: id + ":parent", RunID: id, NodeID: "parent", State: parentState},
+						{ID: identity.Activation(id, nil, "parent"), RunID: id, NodeID: "parent", State: parentState},
 						{ID: childID, RunID: id, NodeID: "work", ScopePath: childScope, State: plan.ActSucceeded, Outputs: map[string]any{"value": "completed"}},
 					} {
 						if err := s.CreateActivation(act); err != nil {
@@ -532,7 +533,7 @@ func TestLegacyChildHistoryRequiresReconciliation(t *testing.T) {
 					if len(executor.Calls()) != 0 || !reflect.DeepEqual(beforeRun, afterRun) || !reflect.DeepEqual(beforeActs, afterActs) {
 						t.Fatalf("rejected history changed: calls=%d run=%+v activations=%+v", len(executor.Calls()), afterRun, afterActs)
 					}
-					if _, err := s.GetActivation(id + ":child%3Abody:invoke%3Aparent:work"); err == nil {
+					if _, err := s.GetActivation(identity.Activation(id, []string{"child:body", "invoke:parent"}, "work")); err == nil {
 						t.Fatal("created replacement work identity for unresolved history")
 					}
 				})

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
@@ -45,7 +46,7 @@ func TestLoopPersistsProgressAfterEachIteration(t *testing.T) {
 	if err := engine.Run(runID); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	act, err := store.GetActivation(runID + ":loop")
+	act, err := store.GetActivation(identity.Activation(runID, nil, "loop"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +122,7 @@ func TestLoopCompletesWhenWhileFalseOnLastIteration(t *testing.T) {
 		Subgraphs: map[string]plan.Subgraph{
 			"root": {Nodes: []plan.Node{{
 				ID: "loop", Kind: plan.KindLoop,
-				While: &plan.Expr{Op: "lt", Left: &plan.Expr{Op: "state"}, Right: &plan.Expr{Op: "literal", Value: json.RawMessage(`2`)}},
+				While:         &plan.Expr{Op: "lt", Left: &plan.Expr{Op: "state"}, Right: &plan.Expr{Op: "literal", Value: json.RawMessage(`2`)}},
 				InitState:     &plan.Expr{Op: "literal", Value: json.RawMessage(`0`)},
 				MaxIterations: &max,
 				OnExhausted:   "fail",

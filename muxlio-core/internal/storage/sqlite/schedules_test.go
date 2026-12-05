@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/schedule"
 )
@@ -148,7 +149,8 @@ func TestScheduleRestartPolicies(t *testing.T) {
 }
 
 func TestScheduleTickRollbackAndOnce(t *testing.T) {
-	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,8 +182,32 @@ func TestScheduleTickRollbackAndOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	ids, err := s.TickSchedules(d.StartAt)
-	if err != nil || len(ids) != 1 {
+	if err != nil || len(ids) != 1 || !identity.IsCompact(ids[0]) {
 		t.Fatalf("retry=%v %v", ids, err)
+	}
+
+	// The tick committed, but the coordinator restarted before starting the run.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for range 2 {
+		ready, err := s.TickSchedules(d.StartAt)
+		if err != nil || len(ready) != 1 || ready[0] != ids[0] {
+			t.Fatalf("replayed tick must return the original unstarted run %q, got %v: %v", ids[0], ready, err)
+		}
+	}
+	runs, err := s.ListRuns()
+	if err != nil || len(runs) != 1 || runs[0].ID != ids[0] {
+		t.Fatalf("replayed tick created an extra run: %v %v", runs, err)
+	}
+	fires, err = s.ListScheduleFires(d.ID)
+	if err != nil || len(fires) != 1 || fires[0].RunID != ids[0] || !fires[0].DueAt.Equal(d.StartAt) {
+		t.Fatalf("replayed tick changed the schedule fire: %v %v", fires, err)
 	}
 	if err := s.SetRunState(ids[0], "succeeded"); err != nil {
 		t.Fatal(err)

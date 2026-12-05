@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -59,7 +60,7 @@ func TestNumericValidationDiagnosticHistory(t *testing.T) {
 				if err != nil || run.State != plan.RunFailed {
 					t.Fatalf("run=%+v err=%v", run, err)
 				}
-				activation, err := s.GetActivation(id + ":echo")
+				activation, err := s.GetActivation(identity.Activation(id, nil, "echo"))
 				if err != nil || activation.State != "failed" {
 					t.Fatalf("activation=%+v err=%v", activation, err)
 				}

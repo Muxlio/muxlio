@@ -1,7 +1,6 @@
 package workers
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -53,14 +52,6 @@ func (s *ScriptExecutor) sessionOwner() string {
 
 // AvailabilityWorkerID is the worker side of the durable unavailability binding.
 func (s *ScriptExecutor) AvailabilityWorkerID() string { return s.sessionOwner() }
-
-func newSessionInstance() string {
-	var id [16]byte
-	if _, err := rand.Read(id[:]); err != nil {
-		panic(err)
-	}
-	return fmt.Sprintf("%x", id)
-}
 
 type sessionRecord struct {
 	Environment     string                 `json:"environment"`

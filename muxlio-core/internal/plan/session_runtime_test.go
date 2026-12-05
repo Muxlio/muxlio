@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/muxlio/muxlio-adapters/contract"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 	"github.com/muxlio/muxlio-core/internal/testaccounting"
@@ -558,8 +559,8 @@ func TestManagedSessionReattachesPrelaunchFailureAfterBindingCommit(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	actID := activationID(runID, nil, node.ID)
-	attemptID := logicalAttemptID(actID, 1)
+	actID := identity.Activation(runID, nil, node.ID)
+	attemptID := identity.Attempt(actID, 1)
 	ms.binding.State = state.SessionBindingActive
 	ms.binding.LastCommittedTurn = 1
 	ms.binding.LastAttemptID = "previous-turn"
@@ -633,10 +634,10 @@ func TestReattachPreservesManagedSessionAttemptBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	actID := activationID(runID, nil, node.ID)
+	actID := identity.Activation(runID, nil, node.ID)
 	for i, status := range []string{"failed", "queued"} {
 		if err := store.RecordExecutionAttempt(state.ExecutionAttempt{
-			ID: logicalAttemptID(actID, i+1), RunID: runID, ActivationID: actID, RetryNumber: i + 1,
+			ID: identity.Attempt(actID, i+1), RunID: runID, ActivationID: actID, RetryNumber: i + 1,
 			Executor: node.Executor, Effect: "pure", State: status,
 		}); err != nil {
 			t.Fatal(err)
@@ -647,11 +648,11 @@ func TestReattachPreservesManagedSessionAttemptBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.markManagedSessionInFlight(ms, logicalAttemptID(actID, 2)); err != nil {
+	if err := e.markManagedSessionInFlight(ms, identity.Attempt(actID, 2)); err != nil {
 		t.Fatal(err)
 	}
 	_, err = e.executeExecute(runID, &node, nil, &EvalContext{subgraph: "main"})
-	if err == nil || len(q.ids) != 1 || q.ids[0] != logicalAttemptID(actID, 2) {
+	if err == nil || len(q.ids) != 1 || q.ids[0] != identity.Attempt(actID, 2) {
 		t.Fatalf("recovered second attempt should exhaust the original budget: attempts=%v, err=%v", q.ids, err)
 	}
 }
@@ -665,7 +666,7 @@ type lateSessionAccountingExecutor struct {
 func (q *lateSessionAccountingExecutor) SupportsSession(string) bool { return true }
 
 func (q *lateSessionAccountingExecutor) Execute(req workers.ExecuteRequest) (workers.ExecuteResult, error) {
-	if strings.HasSuffix(req.AttemptID, "-attempt-1") {
+	if req.AttemptID == identity.Attempt(req.ActivationID, 1) {
 		select {
 		case <-q.retryStarted:
 		case <-q.done:
@@ -701,7 +702,7 @@ func TestLateAccountingStaysWithTimedOutAttempt(t *testing.T) {
 	if err := e.Run(runID); err != nil {
 		t.Fatal(err)
 	}
-	attempts, err := store.ListExecutionAttempts(runID, activationID(runID, nil, node.ID))
+	attempts, err := store.ListExecutionAttempts(runID, identity.Activation(runID, nil, node.ID))
 	if err != nil || len(attempts) != 2 || attempts[0].Accounting == nil || attempts[1].Accounting != nil {
 		t.Fatalf("late usage must stay with first attempt: %+v, %v", attempts, err)
 	}

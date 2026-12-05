@@ -351,7 +351,7 @@ muxlio run plan.ts input.json --server http://127.0.0.1:7600 --workspace-id defa
 
 # Check on it later
 muxlio status --server http://127.0.0.1:7600
-muxlio status --server http://127.0.0.1:7600 run_RETURNED_ID
+muxlio status --server http://127.0.0.1:7600 RETURNED_RUN_ID
 
 # Graceful shutdown or reload config/process
 muxlio service stop

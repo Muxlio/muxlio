@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 	"github.com/muxlio/muxlio-core/internal/workers"
@@ -31,7 +32,7 @@ func TestExplicitRetryAfterCancelledAttempt(t *testing.T) {
 				defer db.Close()
 				s = db
 			}
-			id := activationID("run", nil, "node")
+			id := identity.Activation("run", nil, "node")
 			if err := s.CreateRun(&state.Run{ID: "run"}); err != nil {
 				t.Fatal(err)
 			}
@@ -77,8 +78,8 @@ func TestExplicitRetryAfterReconciliation(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			id := activationID("run", nil, "node")
-			first := logicalAttemptID(id, 1)
+			id := identity.Activation("run", nil, "node")
+			first := identity.Attempt(id, 1)
 			must(s.CreateRun(&state.Run{ID: "run"}))
 			must(s.CreateActivation(&state.Activation{ID: id, RunID: "run", NodeID: "node", State: ActCancelled}))
 			must(s.RecordExecutionAttempt(state.ExecutionAttempt{ID: first, RunID: "run", ActivationID: id, RetryNumber: 1,
@@ -100,7 +101,7 @@ func TestExplicitRetryAfterReconciliation(t *testing.T) {
 				if len(x.ids) != 0 || out["value"] != "resolved" {
 					t.Fatalf("completed resolution was not reused: outputs=%v dispatched=%v", out, x.ids)
 				}
-			} else if len(x.ids) != 1 || x.ids[0] != logicalAttemptID(id, 2) {
+			} else if len(x.ids) != 1 || x.ids[0] != identity.Attempt(id, 2) {
 				t.Fatalf("retry was not dispatched with a fresh identity: %v", x.ids)
 			}
 			logs, err := s.GetAttemptLogPage("run", id, first, false, 0, 1)
@@ -119,7 +120,7 @@ func (c *countingExecutor) Execute(r workers.ExecuteRequest) (workers.ExecuteRes
 
 func TestRecordedFailureIsNotReexecuted(t *testing.T) {
 	s := state.New()
-	id := activationID("run", nil, "node")
+	id := identity.Activation("run", nil, "node")
 	if err := s.RecordExecutionAttempt(state.ExecutionAttempt{
 		ID: id + "-attempt-1", RunID: "run", ActivationID: id, RetryNumber: 1,
 		State: "failed", Failure: "build failed", Executor: "test", Effect: "retryable",
@@ -143,7 +144,7 @@ func TestRecordedFailureIsNotReexecuted(t *testing.T) {
 
 func TestRetryableRecoveryUsesTheNextAttemptID(t *testing.T) {
 	s := state.New()
-	id := activationID("run", nil, "node")
+	id := identity.Activation("run", nil, "node")
 	if err := s.RecordExecutionAttempt(state.ExecutionAttempt{
 		ID: id + "-attempt-1", RunID: "run", ActivationID: id, RetryNumber: 1,
 		State: "failed", Failure: "again", Executor: "test", Effect: "retryable",
@@ -166,7 +167,7 @@ func TestRetryableRecoveryUsesTheNextAttemptID(t *testing.T) {
 
 func TestCancelledAttemptIsNotRedispatched(t *testing.T) {
 	s := state.New()
-	id := activationID("run", nil, "node")
+	id := identity.Activation("run", nil, "node")
 	if err := s.RecordExecutionAttempt(state.ExecutionAttempt{
 		ID: id + "-attempt-1", RunID: "run", ActivationID: id, RetryNumber: 1,
 		State: "cancelled", Failure: "run deadline exceeded", Executor: "test",
@@ -297,7 +298,7 @@ func retryTestNode(backoff float64) *Node {
 
 func attemptRows(t *testing.T, store state.Store) []state.ExecutionAttempt {
 	t.Helper()
-	rows, err := store.ListExecutionAttempts("run", activationID("run", nil, "node"))
+	rows, err := store.ListExecutionAttempts("run", identity.Activation("run", nil, "node"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +359,7 @@ func TestRetryBackoffNotRestartedAfterCrashDuringBackoff(t *testing.T) {
 				t.Fatalf("restarted backoff waited %v, want the remaining 1.5s", got)
 			}
 			calls := exec2.dispatched()
-			if len(calls) != 1 || calls[0].AttemptID != logicalAttemptID(activationID("run", nil, "node"), 2) {
+			if len(calls) != 1 || calls[0].AttemptID != identity.Attempt(identity.Activation("run", nil, "node"), 2) {
 				t.Fatalf("recovered dispatch = %+v", calls)
 			}
 			rows = attemptRows(t, store)
@@ -472,10 +473,10 @@ func TestThrottledFailureKeepsPacingAcrossRestart(t *testing.T) {
 // not restart the full backoff.
 func TestLegacyFailedAttemptDerivesEligibilityFromCompletionTime(t *testing.T) {
 	store := state.New()
-	id := activationID("run", nil, "node")
+	id := identity.Activation("run", nil, "node")
 	finished := time.Now().UTC().Add(-5 * time.Second)
 	if err := store.RecordExecutionAttempt(state.ExecutionAttempt{
-		ID: logicalAttemptID(id, 1), RunID: "run", ActivationID: id, RetryNumber: 1,
+		ID: identity.Attempt(id, 1), RunID: "run", ActivationID: id, RetryNumber: 1,
 		State: "failed", Failure: "HTTP 429 rate limit exceeded", Executor: "primary", Effect: "retryable",
 		FinishedAt: finished, StartedAt: finished,
 	}); err != nil {
@@ -494,7 +495,7 @@ func TestLegacyFailedAttemptDerivesEligibilityFromCompletionTime(t *testing.T) {
 	if got := sleeper.waited(); got != 24*time.Second {
 		t.Fatalf("legacy derivation waited %v, want 24s remainder", got)
 	}
-	if calls := exec.dispatched(); len(calls) != 1 || calls[0].AttemptID != logicalAttemptID(id, 2) {
+	if calls := exec.dispatched(); len(calls) != 1 || calls[0].AttemptID != identity.Attempt(id, 2) {
 		t.Fatalf("dispatch after legacy eligibility: %+v", calls)
 	}
 }
@@ -581,7 +582,7 @@ func TestFallbackOrderingContinuesAcrossRestart(t *testing.T) {
 	if len(calls) != 1 || calls[0].Executor != "fallback/b" {
 		t.Fatalf("recovered fallback progression dispatched: %+v", calls)
 	}
-	if calls[0].AttemptID != logicalAttemptID(activationID("run", nil, "node"), 3) {
+	if calls[0].AttemptID != identity.Attempt(identity.Activation("run", nil, "node"), 3) {
 		t.Fatalf("recovered retry ordinal = %s", calls[0].AttemptID)
 	}
 	if got := sleeper2.waited(); got != 1800*time.Millisecond {
@@ -605,7 +606,7 @@ func TestManualRetryOverridesPacingButKeepsAttemptBudgetAndKey(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			actID := activationID(runID, nil, node.ID)
+			actID := identity.Activation(runID, nil, node.ID)
 			now := time.Now()
 			if err := store.CreateActivation(&state.Activation{
 				ID: actID, RunID: runID, NodeID: node.ID, State: ActFailed,
@@ -613,7 +614,7 @@ func TestManualRetryOverridesPacingButKeepsAttemptBudgetAndKey(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := store.RecordExecutionAttempt(state.ExecutionAttempt{
-				ID: logicalAttemptID(actID, 1), RunID: runID, ActivationID: actID, RetryNumber: 1,
+				ID: identity.Attempt(actID, 1), RunID: runID, ActivationID: actID, RetryNumber: 1,
 				Executor: node.Executor, Effect: node.Retry.Effect, IdempotencyKey: "persisted-key",
 				State: "failed", Failure: "execution failed", FinishedAt: now, RetryNotBefore: retryNotBeforePtr(now.Add(time.Hour)),
 			}); err != nil {
@@ -635,7 +636,7 @@ func TestManualRetryOverridesPacingButKeepsAttemptBudgetAndKey(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), "maxAttempts") || len(calls) != 0 {
 					t.Fatalf("budget result = %v, calls = %+v", err, calls)
 				}
-			} else if err != nil || len(calls) != 1 || calls[0].IdempotencyKey != "persisted-key" || calls[0].AttemptID != logicalAttemptID(actID, 2) {
+			} else if err != nil || len(calls) != 1 || calls[0].IdempotencyKey != "persisted-key" || calls[0].AttemptID != identity.Attempt(actID, 2) {
 				t.Fatalf("manual retry = %v, calls = %+v", err, calls)
 			}
 		})
@@ -647,9 +648,9 @@ func TestRecoveredTerminalFailureDoesNotRetry(t *testing.T) {
 	if err := store.CreateRun(&state.Run{ID: "run"}); err != nil {
 		t.Fatal(err)
 	}
-	actID := activationID("run", nil, "node")
+	actID := identity.Activation("run", nil, "node")
 	if err := store.RecordExecutionAttempt(state.ExecutionAttempt{
-		ID: logicalAttemptID(actID, 1), RunID: "run", ActivationID: actID, RetryNumber: 1,
+		ID: identity.Attempt(actID, 1), RunID: "run", ActivationID: actID, RetryNumber: 1,
 		State: "failed", Failure: "original failure", Result: &state.AttemptResult{AutomaticRetryStopped: true},
 	}); err != nil {
 		t.Fatal(err)

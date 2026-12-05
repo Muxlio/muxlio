@@ -21,6 +21,7 @@ import (
 	"github.com/muxlio/muxlio-adapters/contract"
 	"github.com/muxlio/muxlio-core/internal/api"
 	"github.com/muxlio/muxlio-core/internal/artifacts"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
@@ -271,7 +272,7 @@ func TestLifecycleCoordinatorKilledBeforeDispatchClaim(t *testing.T) {
 	})
 	store := lifecycleOpen(t, cfg.DB)
 	lifecycleWait(t, "persisted unclaimed dispatch", func() bool {
-		unclaimed, err := store.UnclaimedDispatch(ready.RunID + ":work")
+		unclaimed, err := store.UnclaimedDispatch(identity.Activation(ready.RunID, nil, "work"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -490,7 +491,7 @@ func TestLifecycleRetryPreservesExecutionEvidenceAcrossRestart(t *testing.T) {
 	engine.Context = ctx
 	id, err := engine.CreateRun(json.RawMessage(`{}`))
 	must(err)
-	activation := id + ":work"
+	activation := identity.Activation(id, nil, "work")
 	const worker = "worker"
 
 	claim := func(c *api.Coordinator) *api.WorkerAssignment {
@@ -986,7 +987,7 @@ func TestLifecycleCancelledAssignmentRemainsFencedAfterCoordinatorKill(t *testin
 	})
 	store := lifecycleOpen(t, cfg.DB)
 	lifecycleWait(t, "persisted unclaimed dispatch", func() bool {
-		unclaimed, err := store.UnclaimedDispatch(ready.RunID + ":work")
+		unclaimed, err := store.UnclaimedDispatch(identity.Activation(ready.RunID, nil, "work"))
 		if err != nil {
 			t.Fatal(err)
 		}

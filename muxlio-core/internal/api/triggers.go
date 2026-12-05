@@ -2,7 +2,6 @@ package api
 
 import (
 	"bytes"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/muxlio/muxlio-core/internal/diagnostic"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/trigger"
@@ -554,9 +554,7 @@ func registerTriggers(mux *http.ServeMux, store state.Store, runner Runner) {
 				writeError(w, 400, CodeBadRequest, vErr.Error())
 				return
 			}
-			var nonce [8]byte
-			_, _ = rand.Read(nonce[:])
-			manualKey := "manual_" + hex.EncodeToString(nonce[:])
+			manualKey := identity.New()
 			routedRes, rErr := adminStore.RouteWebhook(trigger.RoutedWebhookRequest{
 				Manual:               true,
 				TriggerID:            tr.ID,

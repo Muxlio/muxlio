@@ -1,6 +1,10 @@
 package plan
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/muxlio/muxlio-core/internal/identity"
+)
 
 func TestActivationIdentitySeparatesComponents(t *testing.T) {
 	type address struct {
@@ -14,8 +18,8 @@ func TestActivationIdentitySeparatesComponents(t *testing.T) {
 		{{nil, "work:step"}, {nil, "work%3Astep"}},
 		{{[]string{"child:a:b"}, "work"}, {[]string{"child:a%3Ab"}, "work"}},
 	} {
-		left := activationID("run", pair[0].scope, pair[0].node)
-		right := activationID("run", pair[1].scope, pair[1].node)
+		left := identity.Activation("run", pair[0].scope, pair[0].node)
+		right := identity.Activation("run", pair[1].scope, pair[1].node)
 		if left == right {
 			t.Errorf("distinct activation addresses share ID %q: %+v", left, pair)
 		}

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/muxlio/muxlio-core/internal/coordinatorlog"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -204,7 +205,7 @@ func workerAdvertises(w state.Worker, executor string) bool {
 func selectionPreferences(runID string, node *Node, scope []string, history []state.ExecutionAttempt, dependencies map[string]bool) (*workers.AgentSelectionPreferences, map[string]int) {
 	p := &workers.AgentSelectionPreferences{LastUsed: map[string]int64{}}
 	load := map[string]int{}
-	act := activationID(runID, scope, node.ID)
+	act := identity.Activation(runID, scope, node.ID)
 	lastFailure := -1
 	for _, a := range history {
 		if !workers.IsAgent(a.Executor) {

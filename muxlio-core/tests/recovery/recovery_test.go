@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/muxlio/muxlio-core/internal/api"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
@@ -37,7 +38,7 @@ func TestQueuedDispatchResumesAfterCoordinatorRestart(t *testing.T) {
 	go func() { finished <- engine.Run(id) }()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		pending, err := st.UnclaimedDispatch(id + ":queued")
+		pending, err := st.UnclaimedDispatch(identity.Activation(id, nil, "queued"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -354,10 +355,10 @@ func TestRecoveryPinsCreatedRunAndStopsUncertainExecution(t *testing.T) {
 	if err := st.SetRunState(failed, "running"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CreateActivation(&state.Activation{ID: failed + ":step", RunID: failed, NodeID: "step", State: "queued"}); err != nil {
+	if err := st.CreateActivation(&state.Activation{ID: identity.Activation(failed, nil, "step"), RunID: failed, NodeID: "step", State: "queued"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetActivationError(failed+":step", errors.New("prior failure")); err != nil {
+	if err := st.SetActivationError(identity.Activation(failed, nil, "step"), errors.New("prior failure")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -753,7 +754,7 @@ func TestSucceededActivationsPreservedOnResume(t *testing.T) {
 	if err := st.SetRunState(runID, "running"); err != nil {
 		t.Fatal(err)
 	}
-	actID1 := runID + ":step1"
+	actID1 := identity.Activation(runID, nil, "step1")
 	if err := st.CreateActivation(&state.Activation{
 		ID:     actID1,
 		RunID:  runID,
@@ -856,14 +857,14 @@ func TestNonExecuteActivationResetOnRecovery(t *testing.T) {
 	if err := st.SetRunState(runID, "running"); err != nil {
 		t.Fatal(err)
 	}
-	execActID := runID + ":exec"
+	execActID := identity.Activation(runID, nil, "exec")
 	if err := st.CreateActivation(&state.Activation{ID: execActID, RunID: runID, NodeID: "exec", State: "queued"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.SetActivationOutputs(execActID, map[string]any{"v": "ok"}); err != nil {
 		t.Fatal(err)
 	}
-	projActID := runID + ":proj"
+	projActID := identity.Activation(runID, nil, "proj")
 	if err := st.CreateActivation(&state.Activation{ID: projActID, RunID: runID, NodeID: "proj", State: "running"}); err != nil {
 		t.Fatal(err)
 	}
@@ -968,7 +969,7 @@ func TestRebootResumesEngineWalkWithoutHumanIntervention(t *testing.T) {
 	if err := st.SetRunState(runID, "running"); err != nil {
 		t.Fatal(err)
 	}
-	aActID := runID + ":a"
+	aActID := identity.Activation(runID, nil, "a")
 	if err := st.CreateActivation(&state.Activation{ID: aActID, RunID: runID, NodeID: "a", State: "queued"}); err != nil {
 		t.Fatal(err)
 	}

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
@@ -120,7 +121,7 @@ func TestElapsedRetryEligibilityAcrossCoordinatorRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	actID := runID + ":step"
+	actID := identity.Activation(runID, nil, "step")
 	if err := first.SetRunState(runID, plan.RunRunning); err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +132,7 @@ func TestElapsedRetryEligibilityAcrossCoordinatorRestart(t *testing.T) {
 	}
 	eligible := time.Now().Add(-time.Second)
 	if err := first.RecordExecutionAttempt(state.ExecutionAttempt{
-		ID: actID + "-attempt-1", RunID: runID, ActivationID: actID, RetryNumber: 1,
+		ID: identity.Attempt(actID, 1), RunID: runID, ActivationID: actID, RetryNumber: 1,
 		Executor: "example", State: "failed", Effect: "pure", Failure: "execution failed",
 		StartedAt: eligible.Add(-2 * time.Second), FinishedAt: eligible.Add(-time.Second), RetryNotBefore: &eligible,
 	}); err != nil {
@@ -162,7 +163,7 @@ func TestElapsedRetryEligibilityAcrossCoordinatorRestart(t *testing.T) {
 	if err := engine.Run(runID); err != nil {
 		t.Fatal(err)
 	}
-	if calls := exec.Calls(); len(calls) != 1 || calls[0].AttemptID != actID+"-attempt-2" {
+	if calls := exec.Calls(); len(calls) != 1 || calls[0].AttemptID != identity.Attempt(actID, 2) {
 		t.Fatalf("recovered calls: %+v", calls)
 	}
 }

@@ -13,6 +13,11 @@ test("late workflow submission does not navigate after navigation invalidates th
     "utf8",
   );
 
+  const identity = readFileSync(
+    new URL("./.generated/identity.js", import.meta.url),
+    "utf8",
+  );
+
   let releasePost: (() => void) | undefined;
   const navigated: string[] = [];
   const postStarted = new Promise<void>((resolve) => {
@@ -73,8 +78,8 @@ test("late workflow submission does not navigate after navigation invalidates th
         return null;
       },
     },
+    btoa,
     crypto: {
-      randomUUID: () => "idempotency-key",
       getRandomValues(bytes: Uint8Array) {
         bytes.fill(7);
         return bytes;
@@ -88,6 +93,10 @@ test("late workflow submission does not navigate after navigation invalidates th
     },
     uiFetch: async (path: string, init?: RequestInit) => {
       if (path === "/v1/runs" && init?.method === "POST") {
+        assert.match(
+          (init.headers as Record<string, string>)["Idempotency-Key"],
+          /^[A-Za-z0-9_][A-Za-z0-9_-]{15}$/,
+        );
         await postStarted;
         return {
           ok: true,
@@ -100,7 +109,7 @@ test("late workflow submission does not navigate after navigation invalidates th
   });
 
   vm.runInContext(
-    `${json};const MuxlioJson=globalThis.MuxlioJson;\n${source}`,
+    `${json};const MuxlioJson=globalThis.MuxlioJson;\n${identity}\n${source}`,
     context,
   );
 

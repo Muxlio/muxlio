@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 )
 
@@ -77,10 +78,17 @@ func (s *Store) IssueWorkerEnrollment(
 	if err != nil && err != sql.ErrNoRows {
 		return nil, err
 	}
-	if err == nil {
-		if !replaceExisting && existingRevoked == 0 {
-			return nil, fmt.Errorf("%w: worker %q is already enrolled; set replaceExisting to re-enroll", state.ErrEnrollmentAlreadyRedeemed, workerID)
-		}
+	if existingID != "" && !replaceExisting && existingRevoked == 0 {
+		return nil, fmt.Errorf("%w: worker %q is already enrolled; set replaceExisting to re-enroll", state.ErrEnrollmentAlreadyRedeemed, workerID)
+	}
+	var enrollmentIDTaken bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM worker_enrollments WHERE enrollment_id=?)`, enrollmentID).Scan(&enrollmentIDTaken); err != nil {
+		return nil, err
+	}
+	if enrollmentIDTaken {
+		return nil, identity.ErrConflict
+	}
+	if existingID != "" {
 		if err := fenceWorkerActiveWorkTx(tx, workerID, now); err != nil {
 			return nil, err
 		}
@@ -128,7 +136,7 @@ func (s *Store) IssueWorkerEnrollment(
 		"allowedCapabilities": norm.AllowedCapabilities,
 		"allowedWorkspaces":   norm.AllowedWorkspaces,
 		"supervisorIsolation": norm.SupervisorIsolation,
-		"replacedExisting":    err == nil && existingID != "",
+		"replacedExisting":    existingID != "",
 	}); err != nil {
 		return nil, err
 	}
@@ -172,12 +180,12 @@ func (s *Store) RedeemWorkerEnrollment(
 	defer tx.Rollback()
 
 	var (
-		rec                                     state.WorkerEnrollment
-		storedBootHash, storedNonceHash, bExpS  string
-		redeemedNull                            sql.NullString
-		authRaw                                 []byte
-		revokedInt                              int
-		cStr                                    string
+		rec                                    state.WorkerEnrollment
+		storedBootHash, storedNonceHash, bExpS string
+		redeemedNull                           sql.NullString
+		authRaw                                []byte
+		revokedInt                             int
+		cStr                                   string
 	)
 	err = tx.QueryRow(
 		`SELECT enrollment_id, worker_id, bootstrap_verifier_hash, bootstrap_expires_at, redeemed_at, redemption_nonce_hash, authority_json, revoked, created_at

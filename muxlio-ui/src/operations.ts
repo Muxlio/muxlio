@@ -108,13 +108,13 @@ async function loadSessionControls(runId,handle){
   panel.dataset.sessionId=handle.id;
   panel.innerHTML=renderViewTemplate("operations/panel-inner-html-insp-kv", [viewValue(esc(handle.id)), viewValue(esc(handle.id)), viewValue(esc(handle.ownerWorker||'Unavailable')), viewValue(esc(handle.ownerWorker||'Unavailable')), viewValue(esc(date(handle.expiresAt))), viewValue(esc(date(handle.expiresAt))), viewValue(policies.length?renderViewTemplate("operations/panel-inner-html-btn", [viewValue(policies.map(([value,label])=>renderViewTemplate("shared/select-option", [viewValue(value), viewValue(label)])).join(''))]):renderViewTemplate("operations/panel-inner-html-p")), viewValue(queue.inputs?.length||0), viewValue((queue.inputs||[]).slice(-20).map(input=>renderViewTemplate("operations/panel-inner-html-p-2", [viewValue(esc(input.requestId)), viewValue(esc(input.status)), viewValue(esc(input.delivery))])).join(''))]);
   const form=panel.querySelector<UIElement>('form');if(!form)return;
-  let requestId=crypto.randomUUID(),submitted=null;
+  let requestId=newID(),submitted=null;
   form.onsubmit=async event=>{
    event.preventDefault();const status=form.querySelector<UIElement>('[role="status"]'),button=form.querySelector<UIElement>('button');
    const payload={version:queue.version,requestId,message:form.elements.message.value,policy:form.elements.policy.value};
-   if(submitted&&(submitted.message!==payload.message||submitted.policy!==payload.policy)){requestId=crypto.randomUUID();payload.requestId=requestId;}
+   if(submitted&&(submitted.message!==payload.message||submitted.policy!==payload.policy)){requestId=newID();payload.requestId=requestId;}
    submitted=payload;button.disabled=true;
-   try{await api(`/v1/runs/${encodeURIComponent(runId)}/sessions/${encodeURIComponent(handle.id)}/inputs`,{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':requestId},body:JSON.stringify(payload)});status.textContent='Input accepted. Awaiting delivery acknowledgement.';form.reset();requestId=crypto.randomUUID();submitted=null;}
+   try{await api(`/v1/runs/${encodeURIComponent(runId)}/sessions/${encodeURIComponent(handle.id)}/inputs`,{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':requestId},body:JSON.stringify(payload)});status.textContent='Input accepted. Awaiting delivery acknowledgement.';form.reset();requestId=newID();submitted=null;}
    catch(err){status.textContent=err.message;}finally{button.disabled=false;}
   };
  }catch(err){if(current===runId&&(document.getElementById('sessionControls') as UIElement)===panel){if(/404|not found/i.test(String(err?.message||'')))panel.remove();else panel.textContent=`Session inputs unavailable: ${err.message}`;}}

@@ -17,6 +17,7 @@ import (
 
 	"github.com/muxlio/muxlio-adapters/contract"
 	"github.com/muxlio/muxlio-core/internal/diagnostic"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/runtimefiles"
 	"github.com/muxlio/muxlio-core/internal/sandbox"
 	"github.com/muxlio/muxlio-core/internal/telemetry"
@@ -79,7 +80,7 @@ func NewScriptExecutor(adapterDir, workBase string) *ScriptExecutor {
 	if abs, err := filepath.Abs(workBase); err == nil {
 		workBase = abs
 	}
-	return &ScriptExecutor{adapterDir: adapterDir, workBase: workBase, sessionInstance: newSessionInstance()}
+	return &ScriptExecutor{adapterDir: adapterDir, workBase: workBase, sessionInstance: identity.New()}
 }
 
 // NewAttempt returns a runner with independent lifecycle settings. Operator

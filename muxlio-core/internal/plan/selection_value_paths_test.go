@@ -5,6 +5,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -14,7 +15,7 @@ func selectionField(expr *Expr, name string) *Expr { return &Expr{Op: "field", E
 
 func seedSelectionValue(t *testing.T, s state.Store, node string, scope []string, executor string) string {
 	t.Helper()
-	id := activationID("run", scope, node)
+	id := identity.Activation("run", scope, node)
 	if err := s.CreateActivation(&state.Activation{ID: id, RunID: "run", NodeID: node, ScopePath: scope, State: ActSucceeded}); err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +106,7 @@ func TestSelectionDependenciesFollowStateAfterAnOverwrite(t *testing.T) {
 	seedSelectionValue(t, s, "choose", []string{"loop:iterate:0"}, "")
 	seedSelectionValue(t, s, "choose", []string{"loop:iterate:1"}, "")
 	b := seedSelectionValue(t, s, "replacement", []string{"loop:iterate:0", "branch:choose:true"}, "agent/b")
-	if err := s.AppendEvent("run", state.EventBranchSelected, activationID("run", []string{"loop:iterate:1"}, "choose"), map[string]any{"branch": false}); err != nil {
+	if err := s.AppendEvent("run", state.EventBranchSelected, identity.Activation("run", []string{"loop:iterate:1"}, "choose"), map[string]any{"branch": false}); err != nil {
 		t.Fatal(err)
 	}
 	e := NewEngineWithStore(p, workers.NewFake(), s)

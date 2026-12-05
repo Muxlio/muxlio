@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/muxlio/muxlio-adapters/contract"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"sort"
 	"strings"
 	"sync"
@@ -84,7 +85,7 @@ func (s *Memory) CreateRun(run *Run) error {
 	defer s.mu.Unlock()
 
 	if _, ok := s.runs[run.ID]; ok {
-		return fmt.Errorf("muxlio: run %q already exists", run.ID)
+		return fmt.Errorf("run %q: %w", run.ID, identity.ErrConflict)
 	}
 	if run.CreatedAt.IsZero() {
 		run.CreatedAt = time.Now()
@@ -142,7 +143,7 @@ func (s *Memory) CreateRunIdempotent(run *Run, idempotencyKey, inputDigest strin
 	}
 	// Create the run while already holding the write lock.
 	if _, ok := s.runs[run.ID]; ok {
-		return "", false, fmt.Errorf("muxlio: run %q already exists", run.ID)
+		return "", false, fmt.Errorf("run %q: %w", run.ID, identity.ErrConflict)
 	}
 	if run.CreatedAt.IsZero() {
 		run.CreatedAt = time.Now()

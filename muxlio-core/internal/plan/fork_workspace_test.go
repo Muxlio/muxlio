@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -37,7 +38,7 @@ func TestForkRecomputesDefaultWorkspaceReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	fork := NewEngineWithStore(nil, executor, store)
-	forkID, err := fork.ForkRun(id, nil, []string{id + ":work"})
+	forkID, err := fork.ForkRun(id, nil, []string{identity.Activation(id, nil, "work")})
 	if err != nil {
 		t.Fatal(err)
 	}

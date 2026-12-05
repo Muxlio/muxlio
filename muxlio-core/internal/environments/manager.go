@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -113,6 +115,9 @@ func DeterministicEnvironmentID(runID string, generation int) string {
 	if generation <= 0 {
 		generation = 1
 	}
+	if identity.IsCompact(runID) {
+		return identity.Derive("environment", runID, strconv.Itoa(generation))
+	}
 	return fmt.Sprintf("env_%s_g%d", runID, generation)
 }
 
@@ -134,11 +139,11 @@ func issueScopedBootstrap(es state.WorkerEnrollmentStore, workerID string, auth 
 	sum := sha256.Sum256([]byte("muxlio-worker-bootstrap-v1:" + rawToken))
 	tokenHash := hex.EncodeToString(sum[:])
 
-	var idBytes [8]byte
-	_, _ = rand.Read(idBytes[:])
-	bootstrapID = "enroll_" + hex.EncodeToString(idBytes[:])
-
-	if _, err := es.IssueWorkerEnrollment(bootstrapID, workerID, tokenHash, "environment-manager", auth, now.Add(15*time.Minute), now, true); err != nil {
+	bootstrapID, err = identity.Allocate(func(id string) error {
+		_, issueErr := es.IssueWorkerEnrollment(id, workerID, tokenHash, "environment-manager", auth, now.Add(15*time.Minute), now, true)
+		return issueErr
+	})
+	if err != nil {
 		return "", "", err
 	}
 	return bootstrapID, rawToken, nil
@@ -203,6 +208,10 @@ func (m *Manager) EnsureRunEnvironment(ctx context.Context, run *state.Run, gene
 	ownerMarker := hex.EncodeToString(ownerProof[:])
 	workerID := "sbx-wkr-" + strings.TrimPrefix(sbxName, "muxlio-")
 	boundWS := "__env_ws__:" + envID
+	if identity.IsCompact(run.ID) {
+		workerID = identity.Derive("environment-worker", envID)
+		boundWS = identity.Derive("environment-workspace", envID)
+	}
 	sbxWSPath := norm.SourceMaterialization.WorkspaceRoot
 
 	initial := state.ManagedEnvironment{
@@ -320,6 +329,7 @@ func (m *Manager) EnsureRunEnvironment(ctx context.Context, run *state.Run, gene
 	if inspected == nil || !workerAlreadyLive {
 		created, cErr := m.Provider.Create(ctx, CreateSpec{
 			EnvironmentID:        env.ID,
+			BoundWorkspaceID:     env.BoundWorkspaceID,
 			SandboxName:          env.SandboxName,
 			OwnershipMarker:      env.OwnershipMarker,
 			ProfileName:          profName,

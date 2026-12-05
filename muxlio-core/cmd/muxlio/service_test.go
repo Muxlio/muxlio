@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"io"
 	"net"
 	"net/http"
@@ -684,7 +685,7 @@ func testServiceRestartCapacity(t *testing.T, capacity int, force, upgrade bool)
 				t.Fatalf("POST %s: got %d, want %d: %s", suffix, resp.StatusCode, status, raw)
 			}
 		}
-		resolve := "/attempts/" + result.RunID + ":work-attempt-1/resolve"
+		resolve := "/attempts/" + identity.Attempt(identity.Activation(result.RunID, nil, "work"), 1) + "/resolve"
 		post(resolve, `{"outcome":"completed","reason":"checked output","result":{"executionSucceeded":true,"outputs":{"result":7}}}`, http.StatusBadRequest)
 		post(resolve, `{"outcome":"completed","reason":"checked output","result":{"executionSucceeded":true,"outputs":{"result":"ok"}}}`, http.StatusOK)
 		post("/retry", "", http.StatusOK)

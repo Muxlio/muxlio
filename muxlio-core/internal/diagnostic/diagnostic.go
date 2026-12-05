@@ -3,13 +3,13 @@ package diagnostic
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/json"
-	"fmt"
 	"os"
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/muxlio/muxlio-core/internal/identity"
 )
 
 const MaxIssues = 100
@@ -54,8 +54,7 @@ func (d *Diagnostic) Identify() {
 			pointer = d.Source.File
 		}
 	}
-	sum := sha256.Sum256([]byte(strings.Join([]string{d.Code, d.Phase, d.Subgraph, d.NodeID, pointer}, "\x00")))
-	d.ID = fmt.Sprintf("diag_%x", sum[:12])
+	d.ID = identity.Derive("diagnostic", d.Code, d.Phase, d.Subgraph, d.NodeID, pointer)
 }
 
 func New(code, phase, message, fix string) Diagnostic {
@@ -118,6 +117,7 @@ func Redact(s string) string {
 	}
 	return s
 }
+
 // envSecretRedactable reports whether a process environment value is safe to
 // replace globally in arbitrary error text. Short or dictionary-like values
 // otherwise corrupt common network and permission diagnostics.

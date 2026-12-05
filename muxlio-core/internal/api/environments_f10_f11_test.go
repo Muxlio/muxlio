@@ -449,7 +449,7 @@ func startEnrolledFakeSandboxWorker(t *testing.T, ctx context.Context, serverURL
 	}
 
 	wsReg := workers.WorkspaceRegistry{
-		"__env_ws__:" + spec.EnvironmentID: {
+		spec.BoundWorkspaceID: {
 			WorkerID: spec.WorkerID,
 			Path:     hostSandboxDir,
 		},

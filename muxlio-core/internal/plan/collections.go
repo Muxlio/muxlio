@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 )
 
@@ -176,7 +177,7 @@ func (e *Engine) executeAppendableMap(runID string, node *Node, scope []string, 
 	}
 	results := make([]any, 0)
 	waiting := false
-	actID := activationID(runID, scope, node.ID)
+	actID := identity.Activation(runID, scope, node.ID)
 	for {
 		if err := e.checkpoint(); err != nil {
 			return nil, err

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/muxlio/muxlio-core/internal/artifacts"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 	"github.com/muxlio/muxlio-core/internal/trigger"
@@ -34,7 +35,7 @@ func TestLoopCheckpointNumericIteration(t *testing.T) {
 			if err := engine.Run(id); err != nil {
 				t.Fatal(err)
 			}
-			before, err := s.GetActivation(id + ":loop")
+			before, err := s.GetActivation(identity.Activation(id, nil, "loop"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -49,7 +50,7 @@ func TestLoopCheckpointNumericIteration(t *testing.T) {
 			if err := engines[id].Run(id); err == nil || !strings.Contains(err.Error(), "exhausted under unchanged bounds") {
 				t.Fatalf("expected exhausted conflict, got %v", err)
 			}
-			after, err := s.GetActivation(id + ":loop")
+			after, err := s.GetActivation(identity.Activation(id, nil, "loop"))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -1,27 +1,26 @@
 package sqlite
 
 import (
-	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/muxlio/muxlio-adapters/accounting"
 	"github.com/muxlio/muxlio-adapters/contract"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 )
 
 type replayBudgetError struct{ error }
 
-const workerReplayArchivePrefix = "worker-execution-"
-
 // workerReplayArchiveOrder breaks retry_number ties. An archived physical
 // execution shares the retry number of the logical attempt it replaced, and
 // readers treat the last row for a retry as current, so archives sort first
 // in archival order and the logical attempt row sorts last.
-const workerReplayArchiveOrder = `CASE WHEN id GLOB '` + workerReplayArchivePrefix + `*' THEN rowid END IS NULL,CASE WHEN id GLOB '` + workerReplayArchivePrefix + `*' THEN rowid END,id`
+const workerReplayArchiveOrder = `archived_execution DESC,CASE WHEN archived_execution=1 THEN rowid END,id`
 
 // prepareWorkerReplay keeps physical executions disjoint even when the durable
 // dispatch retains its logical attempt ID for the waiting coordinator. It runs
@@ -68,11 +67,11 @@ func prepareWorkerReplay(tx *sql.Tx, d state.Dispatch, generation int64) (bool, 
 		}
 		return true, appendEvent(tx, d.RunID, "execution.replay_blocked", d.ActivationID, map[string]any{"attemptId": d.AttemptID, "reason": err.Error()})
 	}
-	archiveID := fmt.Sprintf(workerReplayArchivePrefix+"%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%d", d.AttemptID, generation))))
+	archiveID := identity.Derive("worker-execution", d.AttemptID, strconv.FormatInt(generation, 10))
 	// Retain non-final accounting as non-final: losing a worker does not prove
 	// that its usage report covered all consumption or that it stopped.
-	_, err = tx.Exec(`INSERT INTO execution_attempts(id,run_id,activation_id,retry_number,executor,state,started_at,finished_at,failure,effect,idempotency_key,accounting_json,accounting_revision,accounting_final,accounting_hash,accounting_assignment,accounting_generation)
-	 SELECT ?,run_id,activation_id,retry_number,executor,'failed',started_at,?,'Worker lost; termination and final consumption unconfirmed',effect,idempotency_key,accounting_json,accounting_revision,accounting_final,accounting_hash,accounting_assignment,accounting_generation FROM execution_attempts WHERE id=?`, archiveID, rfc3339(time.Now()), d.AttemptID)
+	_, err = tx.Exec(`INSERT INTO execution_attempts(id,run_id,activation_id,retry_number,executor,state,started_at,finished_at,failure,effect,idempotency_key,accounting_json,accounting_revision,accounting_final,accounting_hash,accounting_assignment,accounting_generation,archived_execution)
+	 SELECT ?,run_id,activation_id,retry_number,executor,'failed',started_at,?,'Worker lost; termination and final consumption unconfirmed',effect,idempotency_key,accounting_json,accounting_revision,accounting_final,accounting_hash,accounting_assignment,accounting_generation,1 FROM execution_attempts WHERE id=?`, archiveID, rfc3339(time.Now()), d.AttemptID)
 	if err != nil {
 		return false, err
 	}

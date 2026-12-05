@@ -494,7 +494,7 @@ async function refreshInputRequests(runId) {
       const existing=existingForms.get(form.dataset.inputRequest);
       if(existing?._requestDefinition===definition){form.replaceWith(existing);return}
       form._requestDefinition=definition;
-      const key=crypto.randomUUID();
+      const key=newID();
       form.onsubmit=async event=>{
         event.preventDefault();
         const status=form.querySelector<UIElement>('[role="status"]'),button=form.querySelector<UIElement>('button');

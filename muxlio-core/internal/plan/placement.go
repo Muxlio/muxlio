@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/muxlio/muxlio-adapters/contract"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -168,7 +169,7 @@ func (e *Engine) awaitPlacementExecutor(runID, actID string, node *Node, candida
 // wait for a logical attempt. The first waiting episode persists it; a
 // recovered run reuses the original deadline so a restart cannot extend it.
 func (e *Engine) placementQueueDeadline(runID, actID string, retryNumber int, node *Node) (time.Time, error) {
-	subject := logicalAttemptID(actID, retryNumber)
+	subject := identity.Attempt(actID, retryNumber)
 	events, err := e.store.GetEvents(runID, 0, 0)
 	if err != nil {
 		return time.Time{}, err

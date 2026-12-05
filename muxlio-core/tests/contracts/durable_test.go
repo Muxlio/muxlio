@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
@@ -194,7 +195,7 @@ func TestTimerDeadlineSurvivesReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	due := time.Now().Add(-time.Second)
-	if err := store.ScheduleTimer(id+":timer:timer", id, id+":timer", due, nil); err != nil {
+	if err := store.ScheduleTimer(identity.Timer(identity.Activation(id, nil, "timer")), id, identity.Activation(id, nil, "timer"), due, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.DueTimers(time.Now()); err != nil {
@@ -216,7 +217,7 @@ func TestTimerDeadlineSurvivesReplay(t *testing.T) {
 	if err := engine.Run(id); err != nil {
 		t.Fatal(err)
 	}
-	timer, err := store.GetTimer(id + ":timer:timer")
+	timer, err := store.GetTimer(identity.Timer(identity.Activation(id, nil, "timer")))
 	if err != nil || !timer.DueAt.Equal(due) || timer.State != "fired" {
 		t.Fatalf("timer=%+v err=%v", timer, err)
 	}

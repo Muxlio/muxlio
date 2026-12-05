@@ -14,6 +14,7 @@ import (
 
 	"github.com/muxlio/muxlio-adapters/accounting"
 	"github.com/muxlio/muxlio-adapters/contract"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 	"github.com/muxlio/muxlio-core/internal/workers"
@@ -402,11 +403,11 @@ func budgetAccounting(kind, value string, estimated bool) *contract.Accounting {
 // and never dispatched.
 func TestRecoveredRetryRespectsExhaustedRunBudget(t *testing.T) {
 	store := state.New()
-	id := activationID("run", nil, "node")
+	id := identity.Activation("run", nil, "node")
 	finished := time.Now().UTC()
 	for i := 1; i <= 2; i++ {
 		if err := store.RecordExecutionAttempt(state.ExecutionAttempt{
-			ID: logicalAttemptID(id, i), RunID: "run", ActivationID: id, RetryNumber: i,
+			ID: identity.Attempt(id, i), RunID: "run", ActivationID: id, RetryNumber: i,
 			State: "failed", Failure: fmt.Sprintf("failure %d", i), Executor: "primary", Effect: "retryable",
 			FinishedAt: finished, StartedAt: finished, RetryNotBefore: retryNotBeforePtr(finished.Add(time.Hour)),
 		}); err != nil {

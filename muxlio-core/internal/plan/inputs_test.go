@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 )
@@ -22,7 +23,7 @@ func TestInputWaitUsesNoWorkerAndRetainsIdentity(t *testing.T) {
 	node := &Node{ID: "ask", Kind: KindWait, WaitFor: "input", SignalName: "review"}
 	done := make(chan error, 2)
 	for _, scope := range []string{"one", "two"} {
-		_ = s.CreateActivation(&state.Activation{ID: activationID("r", []string{scope}, "ask"), RunID: "r", State: ActRunning})
+		_ = s.CreateActivation(&state.Activation{ID: identity.Activation("r", []string{scope}, "ask"), RunID: "r", State: ActRunning})
 		go func(scope string) {
 			out, err := e.executeWait("r", node, []string{scope}, &EvalContext{})
 			if err == nil && out["response"] != scope {
@@ -57,7 +58,7 @@ func TestInputWaitUsesNoWorkerAndRetainsIdentity(t *testing.T) {
 			t.Fatalf("wait holds a worker slot: %+v", assignments)
 		}
 		response := "one"
-		if req.ActivationID == activationID("r", []string{"two"}, "ask") {
+		if req.ActivationID == identity.Activation("r", []string{"two"}, "ask") {
 			response = "two"
 		}
 		if _, _, err := s.SubmitInputResponse("r", req.RequestID, response, "caller", req.RequestID); err != nil {

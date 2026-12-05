@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/muxlio/muxlio-core/internal/api"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
@@ -269,7 +270,7 @@ func TestWebhookNumericActivationCheckpointRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			act, readErr := s.GetActivation(result.RunID + ":project")
+			act, readErr := s.GetActivation(identity.Activation(result.RunID, nil, "project"))
 			engines, recoveryErr := plan.RecoverRuns(s, x)
 			if readErr != nil || recoveryErr != nil {
 				t.Fatalf("after project checkpoint/reopen: GetActivation=%v RecoverRuns=%v", readErr, recoveryErr)
@@ -396,7 +397,7 @@ func TestWebhookNumericAttemptOutputs(t *testing.T) {
 						t.Fatal(err)
 					}
 				case "retry":
-					if err := s.SetActivationError(delivery.RunID+":echo", fmt.Errorf("interrupted")); err != nil {
+					if err := s.SetActivationError(identity.Activation(delivery.RunID, nil, "echo"), fmt.Errorf("interrupted")); err != nil {
 						t.Fatal(err)
 					}
 					if err := s.SetRunError(delivery.RunID, fmt.Errorf("interrupted")); err != nil {

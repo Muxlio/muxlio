@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 )
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 func sqliteDSN(path, mode string) string {
 	file := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}

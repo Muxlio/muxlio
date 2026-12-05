@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/muxlio/muxlio-core/internal/artifacts"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/state"
 )
@@ -82,7 +83,7 @@ func TestCompletedResolutionRequiresStoredArtifact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	actID := runID + ":work"
+	actID := identity.Activation(runID, nil, "work")
 	if err := s.CreateActivation(&state.Activation{ID: actID, RunID: runID, NodeID: "work", State: plan.ActRunning}); err != nil {
 		t.Fatal(err)
 	}

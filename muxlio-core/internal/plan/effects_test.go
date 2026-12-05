@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/muxlio/muxlio-adapters/contract"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 	"github.com/muxlio/muxlio-core/internal/workers"
@@ -15,7 +16,7 @@ import (
 
 func TestRecoveryRetainsRecordedIdempotencyKey(t *testing.T) {
 	s := state.New()
-	id := activationID("run", nil, "node")
+	id := identity.Activation("run", nil, "node")
 	if err := s.RecordExecutionAttempt(state.ExecutionAttempt{
 		ID: id + "-attempt-1", RunID: "run", ActivationID: id, RetryNumber: 1,
 		State: "running", Effect: "idempotent-with-key", IdempotencyKey: "persisted-operation-key",
@@ -92,7 +93,7 @@ func TestCrashAfterEffectRequiresResolutionAcrossRestart(t *testing.T) {
 			if err := store.SetRunState("run", "failed"); err != nil {
 				t.Fatal(err)
 			}
-			id := activationID("run", nil, "node")
+			id := identity.Activation("run", nil, "node")
 			if err := store.CreateActivation(&state.Activation{ID: id, RunID: "run", NodeID: "node", State: "failed"}); err != nil {
 				t.Fatal(err)
 			}
@@ -181,7 +182,7 @@ func TestIdempotencyKeySurvivesAttemptAndRunRetry(t *testing.T) {
 			}
 			want := key
 			if want == "" {
-				want = activationID("run", nil, "node")
+				want = identity.Activation("run", nil, "node")
 			}
 			if len(f.calls) != 2 || f.calls[0].IdempotencyKey != want || f.calls[1].IdempotencyKey != want {
 				t.Fatalf("key changed: %+v", f.calls)
@@ -238,7 +239,7 @@ func TestRecoveryAfterNotAppliedResolutionUsesNewAttempt(t *testing.T) {
 			if _, err := e.executeExecute("run", node, nil, &EvalContext{}); err != nil {
 				t.Fatal(err)
 			}
-			if len(f.calls) != 3 || f.calls[2].AttemptID != activationID("run", nil, "node")+"-attempt-2" {
+			if len(f.calls) != 3 || f.calls[2].AttemptID != identity.Activation("run", nil, "node")+"-attempt-2" {
 				t.Fatalf("reused the resolved operation identity: %+v", f.calls)
 			}
 		})

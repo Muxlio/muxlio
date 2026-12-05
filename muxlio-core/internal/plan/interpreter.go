@@ -3,13 +3,13 @@ package plan
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +18,7 @@ import (
 	"github.com/muxlio/muxlio-adapters/contract"
 	"github.com/muxlio/muxlio-core/internal/coordinatorlog"
 	"github.com/muxlio/muxlio-core/internal/diagnostic"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/telemetry"
 	"github.com/muxlio/muxlio-core/internal/workers"
@@ -30,36 +31,21 @@ type attemptAccountingSink struct {
 func (s attemptAccountingSink) Append(a contract.Accounting) error { return s.record(a) }
 func (s attemptAccountingSink) Close() error                       { return nil }
 
-func generateRunID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("run_%d", time.Now().UnixNano())
-	}
-	return fmt.Sprintf("run_%x", b)
-}
-
 // errRunPaused stops subgraph execution after a loop marks the run paused.
 var errRunPaused = errors.New("muxlio: run paused")
 
-// Escape both the delimiter and its escape character so component boundaries
-// cannot be forged by accepted node IDs or scope values. Keep ScopePath readable
-// and separate from its durable ID encoding (including recursive depth markers).
-func identityComponent(value string) string {
-	return strings.NewReplacer("%", "%25", ":", "%3A").Replace(value)
-}
-
-func activationID(runID string, scope []string, nodeID string) string {
-	parts := make([]string, 0, len(scope)+2)
-	parts = append(parts, identityComponent(runID))
-	for _, part := range scope {
-		parts = append(parts, identityComponent(part))
+func operationActivationID(attemptID, kind string) string {
+	if identity.IsCompact(attemptID) {
+		return identity.Derive("operation", attemptID, kind)
 	}
-	parts = append(parts, identityComponent(nodeID))
-	return strings.Join(parts, ":")
+	return attemptID + "-" + kind
 }
 
-func logicalAttemptID(actID string, retryNumber int) string {
-	return fmt.Sprintf("%s-attempt-%d", actID, retryNumber)
+func operationQueryID(activationID string, number int) string {
+	if identity.IsCompact(activationID) {
+		return identity.Derive("operation-query", activationID, strconv.Itoa(number))
+	}
+	return fmt.Sprintf("%s-%d", activationID, number)
 }
 
 // inputRequestID returns a stable, URL-safe request ID for an input wait. The
@@ -67,6 +53,9 @@ func logicalAttemptID(actID string, retryNumber int) string {
 // (which preserves the activation) reuses the same request and any
 // already-accepted response.
 func inputRequestID(actID, name string) string {
+	if identity.IsCompact(actID) {
+		return identity.Derive("input-request", actID, name)
+	}
 	h := sha256.Sum256([]byte(actID + "\x00" + name))
 	return "req_" + hex.EncodeToString(h[:8])
 }
@@ -184,19 +173,24 @@ func (e *Engine) persistIdempotentRun(input json.RawMessage, idempotencyKey, inp
 	if err := contract.DecodeJSON(input, &inputVal); err != nil {
 		return "", false, fmt.Errorf("muxlio: invalid input JSON: %w", err)
 	}
-	runIDNew := generateRunID()
 	run := &state.Run{
 		SubmissionMetadata: e.SubmissionMetadata,
 		WorkspaceID:        workspaceID,
 		PlanJSON:           pinned,
 		PlanDigest:         snapshot.Digest,
-		ID:                 runIDNew,
 		WorkflowName:       e.plan.Name,
 		Input:              inputVal,
 	}
-	existingID, isDuplicate, storeErr := e.store.CreateRunIdempotent(run, idempotencyKey, inputDigest)
-	if storeErr != nil {
-		return "", false, storeErr
+	var existingID string
+	var isDuplicate bool
+	_, err := identity.Allocate(func(id string) error {
+		run.ID = id
+		var storeErr error
+		existingID, isDuplicate, storeErr = e.store.CreateRunIdempotent(run, idempotencyKey, inputDigest)
+		return storeErr
+	})
+	if err != nil {
+		return "", false, err
 	}
 	return existingID, isDuplicate, nil
 }
@@ -236,21 +230,19 @@ func (e *Engine) createRunInWorkspace(input json.RawMessage, fork *state.ForkPro
 	if err := contract.DecodeJSON(input, &inputVal); err != nil {
 		return "", fmt.Errorf("muxlio: invalid input JSON: %w", err)
 	}
-	runID := generateRunID()
 	run := &state.Run{
 		SubmissionMetadata: e.SubmissionMetadata,
 		WorkspaceID:        workspaceID,
 		Fork:               fork,
 		PlanJSON:           pinned,
 		PlanDigest:         snapshot.Digest,
-		ID:                 runID,
 		WorkflowName:       e.plan.Name,
 		Input:              inputVal,
 	}
-	if err := e.store.CreateRun(run); err != nil {
-		return "", err
-	}
-	return runID, nil
+	return identity.Allocate(func(id string) error {
+		run.ID = id
+		return e.store.CreateRun(run)
+	})
 }
 
 // RepinRunPlan accepts only the existing pin. A different plan requires a new run.
@@ -550,8 +542,11 @@ func (e *Engine) executeSubgraph(runID, sgName string, sg Subgraph, scope []stri
 			return nil, context.Canceled
 		}
 		node := &order[i]
-		actID := activationID(runID, scope, node.ID)
+		actID := identity.Activation(runID, scope, node.ID)
 		if existing, err := e.store.GetActivation(actID); err == nil {
+			if existing.RunID != runID || existing.NodeID != node.ID || !slices.Equal(existing.ScopePath, scope) {
+				return nil, fmt.Errorf("activation %q: %w", actID, identity.ErrConflict)
+			}
 			// Older coordinators saved exhausted-loop progress using the
 			// completion API. Such a checkpoint must still re-enter the loop
 			// and enforce its exhaustion policy after recovery.
@@ -664,7 +659,7 @@ func (e *Engine) executeNode(runID string, node *Node, scope []string, ctx *Eval
 	if parent == nil {
 		parent = e.telemetryContext()
 	}
-	traceCtx, end := telemetry.Start(parent, "muxlio.activation", telemetry.ActivationAttributes(runID, activationID(runID, scope, node.ID), node.ID)...)
+	traceCtx, end := telemetry.Start(parent, "muxlio.activation", telemetry.ActivationAttributes(runID, identity.Activation(runID, scope, node.ID), node.ID)...)
 	defer func() { end(executeErr != nil) }()
 	local := *ctx
 	local.traceContext = traceCtx
@@ -752,7 +747,7 @@ func decodeExecutionInputs(raw []byte, inputs *map[string]any) error {
 // It honours the node's RetryPolicy for retryable failures.
 func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *EvalContext) (map[string]any, error) {
 	var inputs map[string]any
-	if act, getErr := e.store.GetActivation(activationID(runID, scope, node.ID)); getErr == nil && len(act.Inputs) > 0 {
+	if act, getErr := e.store.GetActivation(identity.Activation(runID, scope, node.ID)); getErr == nil && len(act.Inputs) > 0 {
 		if err := decodeExecutionInputs(act.Inputs, &inputs); err != nil {
 			return nil, err
 		}
@@ -841,7 +836,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 	req.Policy = executionConfig.Policy
 	req.SecretRefs = executionConfig.SecretRefs
 
-	protectedInv, protErr := e.prepareProtectedInvocation(runID, ctx.subgraph, activationID(runID, scope, node.ID), node, &req, inputs)
+	protectedInv, protErr := e.prepareProtectedInvocation(runID, ctx.subgraph, identity.Activation(runID, scope, node.ID), node, &req, inputs)
 	if protErr != nil {
 		return nil, protErr
 	}
@@ -865,11 +860,11 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 			idempotencyKey = node.Retry.IdempotencyKey
 		}
 		if idempotencyKey == "" {
-			idempotencyKey = activationID(runID, scope, node.ID)
+			idempotencyKey = identity.Activation(runID, scope, node.ID)
 		}
 	}
 	req.IdempotencyKey = idempotencyKey
-	actID := activationID(runID, scope, node.ID)
+	actID := identity.Activation(runID, scope, node.ID)
 	if req.RequiredCapabilities[contract.CapabilityRemoteTask] != "" {
 		// Reconcile uncertain submissions by the durable attempt/reference.
 		// Provider deduplication remains an independent optional capability.
@@ -909,7 +904,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 	holdsExclusive := len(workers.ExclusiveDispatchKeys(req)) > 0
 	logical := make(map[int]bool, len(prior))
 	for _, a := range prior {
-		if a.ID == logicalAttemptID(actID, a.RetryNumber) {
+		if a.ID == identity.Attempt(actID, a.RetryNumber) {
 			logical[a.RetryNumber] = true
 		}
 	}
@@ -917,7 +912,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		a := prior[i]
 		// Physical executions archived under a logical attempt share its retry
 		// number. The logical record is authoritative for that dispatch.
-		if logical[a.RetryNumber] && a.ID != logicalAttemptID(actID, a.RetryNumber) {
+		if logical[a.RetryNumber] && a.ID != identity.Attempt(actID, a.RetryNumber) {
 			continue
 		}
 		// The durable operation identity takes precedence on recovery, including
@@ -1139,7 +1134,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 		req.Executor = executor
 		req.RunID = runID
 		req.ActivationID = actID
-		req.AttemptID = logicalAttemptID(actID, attemptBase+attempt)
+		req.AttemptID = identity.Attempt(actID, attemptBase+attempt)
 		guarded, started, prepareErr := e.prepareExecutionAttempt(req, node, scope, prior, keyedExecutor, attemptBase+attempt, reattaching)
 		if prepareErr != nil {
 			if placementWait && errors.Is(prepareErr, state.ErrExecutorUnavailable) {
@@ -1508,7 +1503,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 			heldReason = awaitReconciliationReason(req.Effect, node.ID, req.AttemptID)
 			attemptState = "awaiting_reconciliation"
 		}
-		e.finalizeProtectedInvocation(protectedInv, runID, logicalAttemptID(actID, attemptBase+attempt), attemptState, result, admissionExpired || sessionNotStarted, failure)
+		e.finalizeProtectedInvocation(protectedInv, runID, identity.Attempt(actID, attemptBase+attempt), attemptState, result, admissionExpired || sessionNotStarted, failure)
 		// A retry follows when neither the session policy, the attempt budget
 		// nor a reconciliation hold terminates the loop. Persist the absolute
 		// eligibility deadline now: a crash during the backoff window must
@@ -1529,7 +1524,7 @@ func (e *Engine) executeExecute(runID string, node *Node, scope []string, ctx *E
 			sameNext := reusesRetryExecutor(node, req, executor, attempt+1, placementWait, retryManagedSession, keyedExecutor != "" || (pinnedSessionExecutor != "" && !retryManagedSession) || (protectedInv != nil && protectedInv.enabled))
 			failedNotBefore = nextRetryNotBefore(node.Retry, finished, attempt, classifiable, result.Availability, sameNext)
 		}
-		if recordErr := e.store.RecordExecutionAttempt(state.ExecutionAttempt{ID: logicalAttemptID(actID, attemptBase+attempt), RunID: runID, ActivationID: actID, RetryNumber: attemptBase + attempt, Executor: executor, State: attemptState, StartedAt: started, FinishedAt: finished, Failure: failure, Result: attemptResult, Accounting: result.Accounting, ExecutionDurationMS: result.ExecutionDurationMS, WorkerStartedAt: result.WorkerStartedAt, Effect: req.Effect, IdempotencyKey: idempotencyKey, OperationRef: result.RemoteTask, AwaitReconciliationReason: heldReason, RetryNotBefore: retryNotBeforePtr(failedNotBefore)}); recordErr != nil {
+		if recordErr := e.store.RecordExecutionAttempt(state.ExecutionAttempt{ID: identity.Attempt(actID, attemptBase+attempt), RunID: runID, ActivationID: actID, RetryNumber: attemptBase + attempt, Executor: executor, State: attemptState, StartedAt: started, FinishedAt: finished, Failure: failure, Result: attemptResult, Accounting: result.Accounting, ExecutionDurationMS: result.ExecutionDurationMS, WorkerStartedAt: result.WorkerStartedAt, Effect: req.Effect, IdempotencyKey: idempotencyKey, OperationRef: result.RemoteTask, AwaitReconciliationReason: heldReason, RetryNotBefore: retryNotBeforePtr(failedNotBefore)}); recordErr != nil {
 			return nil, recordErr
 		}
 		retryNotBefore = failedNotBefore
@@ -1777,7 +1772,7 @@ func (e *Engine) executeMapItem(runID string, node *Node, scope []string, ctx *E
 	if !ok {
 		return nil, fmt.Errorf("muxlio: map body subgraph %q not found", node.BodyRef)
 	}
-	itemScope := append(append([]string{}, scope...), fmt.Sprintf("map:%s:%s", identityComponent(node.ID), identityComponent(key)))
+	itemScope := append(append([]string{}, scope...), fmt.Sprintf("map:%s:%s", identity.EscapeComponent(node.ID), identity.EscapeComponent(key)))
 	itemCtx := &EvalContext{
 		traceContext: ctx.traceContext,
 		Input:        ctx.Input,
@@ -1792,7 +1787,7 @@ func (e *Engine) executeMapItem(runID string, node *Node, scope []string, ctx *E
 }
 
 func (e *Engine) finishMap(runID string, node *Node, scope []string, results []any, concurrency int) (map[string]any, error) {
-	if err := e.store.AppendEvent(runID, state.EventMapExpanded, activationID(runID, scope, node.ID), map[string]any{
+	if err := e.store.AppendEvent(runID, state.EventMapExpanded, identity.Activation(runID, scope, node.ID), map[string]any{
 		"nodeId":      node.ID,
 		"count":       len(results),
 		"concurrency": concurrency,
@@ -1844,7 +1839,7 @@ func (e *Engine) executeBranch(runID string, node *Node, scope []string, ctx *Ev
 		return nil, err
 	}
 
-	if err := e.store.AppendEvent(runID, state.EventBranchSelected, activationID(runID, scope, node.ID), map[string]any{
+	if err := e.store.AppendEvent(runID, state.EventBranchSelected, identity.Activation(runID, scope, node.ID), map[string]any{
 		"nodeId": node.ID,
 		"branch": cond,
 	}); err != nil {
@@ -1907,7 +1902,7 @@ func (e *Engine) executeLoop(runID string, node *Node, scope []string, ctx *Eval
 		maxIter = *node.MaxIterations
 	}
 
-	actID := activationID(runID, scope, node.ID)
+	actID := identity.Activation(runID, scope, node.ID)
 
 	iteration := 0
 	var currentState any
@@ -2019,7 +2014,7 @@ func (e *Engine) executeLoop(runID string, node *Node, scope []string, ctx *Eval
 		}
 	}
 
-	if err := e.store.AppendEvent(runID, state.EventLoopIterated, activationID(runID, scope, node.ID), map[string]any{
+	if err := e.store.AppendEvent(runID, state.EventLoopIterated, identity.Activation(runID, scope, node.ID), map[string]any{
 		"nodeId":    node.ID,
 		"iteration": iteration,
 		"exhausted": exhausted,
@@ -2126,7 +2121,7 @@ func (e *Engine) executeJoin(runID string, node *Node, scope []string, ctx *Eval
 // directly (timers: sleep until due; signals: check store after delivery).
 // An asynchronous scheduler could replace this with an event-driven loop.
 func (e *Engine) executeWait(runID string, node *Node, scope []string, ctx *EvalContext) (map[string]any, error) {
-	actID := activationID(runID, scope, node.ID)
+	actID := identity.Activation(runID, scope, node.ID)
 
 	switch node.WaitFor {
 	case "timer":
@@ -2135,7 +2130,7 @@ func (e *Engine) executeWait(runID string, node *Node, scope []string, ctx *Eval
 		}
 		dur := time.Duration(*node.TimerSeconds * float64(time.Second))
 		due := time.Now().Add(dur)
-		timerID := actID + ":timer"
+		timerID := identity.Timer(actID)
 		if err := e.store.ScheduleTimer(timerID, runID, actID, due, nil); err != nil {
 			return nil, fmt.Errorf("muxlio: scheduling timer: %w", err)
 		}

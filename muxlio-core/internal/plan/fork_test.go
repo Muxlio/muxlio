@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/muxlio/muxlio-adapters/contract"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 	"github.com/muxlio/muxlio-core/internal/workers"
@@ -54,7 +55,7 @@ func TestForkSafetyAndReuse(t *testing.T) {
 				}
 				forkExec := workers.NewFake().ByNode("work", workers.ExecuteResult{Outputs: map[string]any{"result": "new"}})
 				fork := NewEngineWithStore(nil, forkExec, s)
-				forkID, err := fork.ForkRun(id, nil, []string{id + ":work"})
+				forkID, err := fork.ForkRun(id, nil, []string{identity.Activation(id, nil, "work")})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -77,7 +78,7 @@ func TestForkSafetyAndReuse(t *testing.T) {
 					found := false
 					for _, event := range events {
 						if event.Type == "activation.output_reused" {
-							found = event.Payload["sourceRunId"] == id && event.Payload["sourceActivationId"] == id+":work" && strings.HasPrefix(event.Payload["fingerprint"].(string), "sha256:")
+							found = event.Payload["sourceRunId"] == id && event.Payload["sourceActivationId"] == identity.Activation(id, nil, "work") && strings.HasPrefix(event.Payload["fingerprint"].(string), "sha256:")
 						}
 					}
 					if !found {
@@ -131,7 +132,7 @@ func TestForkFingerprintInvalidation(t *testing.T) {
 			if err := e.Run(id); err != nil {
 				t.Fatal(err)
 			}
-			reuse := []string{id + ":work"}
+			reuse := []string{identity.Activation(id, nil, "work")}
 			var input json.RawMessage
 			var target *Plan
 			switch change {
@@ -149,16 +150,16 @@ func TestForkFingerprintInvalidation(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := s.CreateActivation(&state.Activation{ID: id + ":work", RunID: id, NodeID: "work", State: ActQueued}); err != nil {
+				if err := s.CreateActivation(&state.Activation{ID: identity.Activation(id, nil, "work"), RunID: id, NodeID: "work", State: ActQueued}); err != nil {
 					t.Fatal(err)
 				}
-				if err := s.SetActivationOutputs(id+":work", map[string]any{"result": "old"}); err != nil {
+				if err := s.SetActivationOutputs(identity.Activation(id, nil, "work"), map[string]any{"result": "old"}); err != nil {
 					t.Fatal(err)
 				}
 				if err := s.SetRunState(id, RunSucceeded); err != nil {
 					t.Fatal(err)
 				}
-				reuse = []string{id + ":work"}
+				reuse = []string{identity.Activation(id, nil, "work")}
 			}
 			nextExec := workers.NewFake().ByNode("work", workers.ExecuteResult{Outputs: map[string]any{"result": "new"}})
 			next := NewEngineWithStore(target, nextExec, s)
@@ -234,7 +235,7 @@ func TestForkDependencyOutputInvalidatesReuse(t *testing.T) {
 	}
 	forkExec := workers.NewFake().ByNode("first", workers.ExecuteResult{Outputs: map[string]any{"result": "changed-dependency"}}).ByNode("second", workers.ExecuteResult{Outputs: map[string]any{"result": "new"}})
 	fork := NewEngineWithStore(nil, forkExec, s)
-	forkID, err := fork.ForkRun(id, nil, []string{id + ":second"})
+	forkID, err := fork.ForkRun(id, nil, []string{identity.Activation(id, nil, "second")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +245,7 @@ func TestForkDependencyOutputInvalidatesReuse(t *testing.T) {
 	if len(forkExec.Calls()) != 2 {
 		t.Fatal("output reused despite changed dependency")
 	}
-	second, err := s.GetActivation(forkID + ":second")
+	second, err := s.GetActivation(identity.Activation(forkID, nil, "second"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,14 +270,14 @@ func TestForkReusesContentAddressedFile(t *testing.T) {
 	}
 	forkExec := workers.NewFake()
 	fork := NewEngineWithStore(nil, forkExec, s)
-	forkID, err := fork.ForkRun(id, nil, []string{id + ":work"})
+	forkID, err := fork.ForkRun(id, nil, []string{identity.Activation(id, nil, "work")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := fork.Run(forkID); err != nil {
 		t.Fatal(err)
 	}
-	a, err := s.GetActivation(forkID + ":work")
+	a, err := s.GetActivation(identity.Activation(forkID, nil, "work"))
 	if err != nil {
 		t.Fatal(err)
 	}

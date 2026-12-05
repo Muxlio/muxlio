@@ -232,9 +232,9 @@ func (p *SBXProvider) Create(ctx context.Context, spec CreateSpec) (ProviderReso
 	if workerDoc == nil {
 		workerDoc = map[string]any{}
 	}
-	if spec.EnvironmentID != "" && spec.WorkerID != "" && wsPath != "" {
+	if spec.BoundWorkspaceID != "" && spec.WorkerID != "" && wsPath != "" {
 		workerDoc["workspaces"] = map[string]any{
-			"__env_ws__:" + spec.EnvironmentID: map[string]any{
+			spec.BoundWorkspaceID: map[string]any{
 				"workerId": spec.WorkerID,
 				"path":     wsPath,
 			},

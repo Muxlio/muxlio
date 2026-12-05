@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/muxlio/muxlio-adapters/contract"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 )
 
@@ -239,7 +240,7 @@ func TestSessionMissingStateAndFalseContinuityFailClosed(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "ephemeral":
-				s.sessionInstance = newSessionInstance()
+				s.sessionInstance = identity.New()
 			case "runner":
 				handle.RunnerVersion = "other-runner"
 			case "expired":

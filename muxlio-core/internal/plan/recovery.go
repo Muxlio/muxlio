@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/muxlio/muxlio-adapters/contract"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -35,7 +36,7 @@ func checkActivationHistoryCompatibility(acts []state.Activation) error {
 				return fmt.Errorf("legacy child activation scopes have ambiguous invocation ownership; manual reconciliation required")
 			}
 		}
-		if act.ID != activationID(act.RunID, act.ScopePath, act.NodeID) {
+		if act.ID != identity.Activation(act.RunID, act.ScopePath, act.NodeID) {
 			return fmt.Errorf("legacy activation identity uses ambiguous delimiters; manual reconciliation required")
 		}
 	}
@@ -168,7 +169,7 @@ runsToRecover:
 			}
 			var latest *state.ExecutionAttempt
 			for i := range attempts {
-				if attempts[i].ID == logicalAttemptID(act.ID, attempts[i].RetryNumber) && (latest == nil || attempts[i].RetryNumber > latest.RetryNumber) {
+				if attempts[i].ID == identity.Attempt(act.ID, attempts[i].RetryNumber) && (latest == nil || attempts[i].RetryNumber > latest.RetryNumber) {
 					latest = &attempts[i]
 				}
 			}

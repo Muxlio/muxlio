@@ -1,9 +1,7 @@
 package sqlite
 
 import (
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -393,8 +391,6 @@ func (s *Store) RunScheduleNow(id string, opts schedule.ManualRunOptions) (sched
 		dueTime = dueTime.Add(time.Nanosecond)
 	}
 	dueStr := dueTime.UTC().Format(time.RFC3339Nano)
-	hash := sha256.Sum256([]byte("manual:" + cur.ID + "\x00" + dueStr))
-	runID := "scheduled_" + hex.EncodeToString(hash[:])
 	authority := cur.Authority
 	if opts.Authority != nil {
 		authority = opts.Authority
@@ -417,12 +413,13 @@ func (s *Store) RunScheduleNow(id string, opts schedule.ManualRunOptions) (sched
 	if cur.WorkspaceID != "" {
 		wsArg = cur.WorkspaceID
 	}
-	if _, err := tx.Exec(
+	runID, err := allocateRunRow(tx,
 		`INSERT INTO runs(id,workflow_name,state,input_json,error,created_at,updated_at,plan_json,plan_digest,workspace_id,environment_profile,origin_label,caller_id,auth_revision,authority_json)
 		 VALUES(?,?,'created',?,'',?,?,?,?,?,?,?,?,?,?)`,
-		runID, p.Name, string(inputBytes), rfc3339(now), rfc3339(now),
+		p.Name, string(inputBytes), rfc3339(now), rfc3339(now),
 		chosenPlan, effDigest, wsArg, cur.EnvironmentProfile, "schedule:"+cur.ID+":manual", callerID, authRev, authJSON,
-	); err != nil {
+	)
+	if err != nil {
 		return schedule.Fire{}, err
 	}
 	if err := appendEvent(tx, runID, state.EventRunCreated, runID, map[string]any{
@@ -650,8 +647,6 @@ func (s *Store) TickSchedulesWithAuthority(now time.Time, check func(schedule.De
 				}
 				continue
 			}
-			hash := sha256.Sum256([]byte(e.d.ID + "\x00" + due))
-			id := "scheduled_" + hex.EncodeToString(hash[:])
 			authRev := state.ComputeAuthRevision(callerID, liveAuthority == nil, liveAuthority)
 			authJSON := ""
 			if liveAuthority != nil {
@@ -670,10 +665,10 @@ func (s *Store) TickSchedulesWithAuthority(now time.Time, check func(schedule.De
 			if e.d.WorkspaceID != "" {
 				wsArg = e.d.WorkspaceID
 			}
-			_, err := tx.Exec(
+			id, err := allocateRunRow(tx,
 				`INSERT INTO runs(id,workflow_name,state,input_json,error,created_at,updated_at,plan_json,plan_digest,workspace_id,environment_profile,origin_label,caller_id,auth_revision,authority_json)
 				 VALUES(?,?,'created',?,'',?,?,?,?,?,?,?,?,?,?)`,
-				id, p.Name, string(e.d.Input), rfc3339(now), rfc3339(now),
+				p.Name, string(e.d.Input), rfc3339(now), rfc3339(now),
 				chosenPlan, effDigest, wsArg, e.d.EnvironmentProfile, "schedule:"+e.d.ID, callerID, authRev, authJSON,
 			)
 			if err != nil {

@@ -4,11 +4,16 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"time"
+
+	"github.com/muxlio/muxlio-core/internal/identity"
 )
 
 // RetriedInputRequestID identifies the successor of a cancelled input request.
 // Old request identities remain closed, including to delayed deliveries.
 func RetriedInputRequestID(requestID string) string {
+	if identity.IsCompact(requestID) {
+		return identity.Derive("retried-input-request", requestID)
+	}
 	sum := sha256.Sum256([]byte("input-retry:" + requestID))
 	return fmt.Sprintf("req_%x", sum[:16])
 }

@@ -27,10 +27,12 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/muxlio/muxlio-core/internal/diagnostic"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 )
 
@@ -446,12 +448,18 @@ func (s Subscription) VerifyBody(body []byte, headerValue string) error {
 // the same subscription always yields the same ID, so fanout retries and
 // replays collapse to a single delivery record.
 func DeliveryID(subscriptionID, runID string, seq int) string {
+	if identity.IsCompact(runID) {
+		return identity.Derive("subscription-delivery", subscriptionID, runID, strconv.Itoa(seq))
+	}
 	return fmt.Sprintf("%s:%s:%d", subscriptionID, runID, seq)
 }
 
 // EventID returns the durable event identifier exposed to receivers. It is
 // stable across redeliveries so a receiver can dedup at-least-once deliveries.
 func EventID(runID string, seq int) string {
+	if identity.IsCompact(runID) {
+		return identity.Derive("subscription-event", runID, strconv.Itoa(seq))
+	}
 	return fmt.Sprintf("%s:%d", runID, seq)
 }
 

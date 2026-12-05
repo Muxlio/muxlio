@@ -287,12 +287,10 @@ with the same diagnostic fields. HTTP plan validation returns those fields in
 `details[]` with status 422.
 
 Every diagnostic has a stable `code`, `id`, `message`, and suggested `fix`.
-The `diag_` identifier hashes the code, phase, subgraph, node, and JSON pointer;
-file failures without a pointer include the filename. It excludes prose and
-run/attempt IDs, so the same issue at the same location retains its identifier
-across retries and transports. An ID identifies an issue location, not a unique
-execution event. Use `runId`, `scopeId` (activation identity), and `attemptId` to
-identify an occurrence.
+The diagnostic ID derives from the code, phase, subgraph, node, and JSON pointer.
+File failures without a pointer use the filename. The same issue at the same
+location retains its identifier across retries and transports. Use `runId`,
+`scopeId` (activation identity), and `attemptId` to identify a specific occurrence.
 
 `source.pointer` is an escaped JSON Pointer into the submitted Plan IR.
 `source.line` and `source.column` are 1-based byte positions in that JSON.

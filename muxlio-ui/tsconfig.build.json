@@ -7,6 +7,7 @@
   },
   "files": [
     "src/format.ts",
+    "src/identity.ts",
     ".generated/templates.ts",
     ".generated/canvas-schema.ts",
     "src/components/template.ts",

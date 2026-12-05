@@ -1,9 +1,7 @@
 package sqlite
 
 import (
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -294,14 +292,6 @@ func (s *Store) ArchiveTrigger(id string, expectedRevision int64) (trigger.Trigg
 	return cur, nil
 }
 
-func newWebhookRunID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("webhook_%d", time.Now().UnixNano())
-	}
-	return "webhook_" + hex.EncodeToString(b[:])
-}
-
 // DeliverWebhook preserves the legacy trigger.Store start-mode entry point by
 // delegating to RouteWebhook.
 func (s *Store) DeliverWebhook(req trigger.WebhookDeliveryRequest) (trigger.WebhookDeliveryResult, error) {
@@ -580,7 +570,6 @@ func (s *Store) RouteWebhook(req trigger.RoutedWebhookRequest) (trigger.RoutedWe
 		if err := checkAutomationBackpressureTx(tx, callerID, req.TriggerID, req.Backpressure, now); err != nil {
 			return "", err
 		}
-		runID := newWebhookRunID()
 		startInput := req.StartInput
 		if len(startInput) == 0 {
 			startInput = json.RawMessage(`{}`)
@@ -589,10 +578,10 @@ func (s *Store) RouteWebhook(req trigger.RoutedWebhookRequest) (trigger.RoutedWe
 		if req.WorkspaceID != "" {
 			wsArg = req.WorkspaceID
 		}
-		_, err := tx.Exec(
+		runID, err := allocateRunRow(tx,
 			`INSERT INTO runs(id, workflow_name, state, input_json, error, created_at, updated_at, plan_json, plan_digest, workspace_id, environment_profile, origin_label, caller_id, auth_revision, authority_json)
 			 VALUES (?,?,'created',?,'',?,?,?,?,?,?,?,?,?,?)`,
-			runID, req.WorkflowName, string(startInput), rfc3339(now), rfc3339(now),
+			req.WorkflowName, string(startInput), rfc3339(now), rfc3339(now),
 			req.PlanJSON, effDigest, wsArg, req.EnvironmentProfile, req.OriginLabel, callerID, authRev, authJSON,
 		)
 		if err != nil {

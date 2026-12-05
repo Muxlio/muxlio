@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/muxlio/muxlio-core/internal/api"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 	"github.com/muxlio/muxlio-core/internal/workers"
@@ -187,8 +188,10 @@ func TestTelemetryAcrossCoordinatorAndWorkers(t *testing.T) {
 	}
 	for range 2 {
 		req := <-seen
-		if !strings.Contains(req.ActivationID, "sensitive-map-key-input-body") || !strings.Contains(req.AttemptID, "sensitive-map-key-input-body") {
-			t.Fatal("fixture did not exercise input-derived correlation IDs")
+		activation, err := store.GetActivation(req.ActivationID)
+		if err != nil || len(activation.ScopePath) != 1 || activation.ScopePath[0] != "map:outer:sensitive-map-key-input-body" ||
+			!identity.IsCompact(req.ActivationID) || !identity.IsCompact(req.AttemptID) {
+			t.Fatal("fixture did not exercise compact IDs for an input-derived scope")
 		}
 		if trace.SpanContextFromContext(req.Context).TraceID() != traceID || req.TraceContext["traceparent"] == "" {
 			t.Fatal("executor lost propagated context")

@@ -19,6 +19,7 @@ import (
 
 	"github.com/muxlio/muxlio-adapters/contract"
 	"github.com/muxlio/muxlio-core/internal/coordinatorlog"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
 	_ "modernc.org/sqlite"
@@ -434,10 +435,18 @@ func initializeSchema(db *sql.DB) error {
 	if version == schemaVersion {
 		return nil
 	}
-	if err := migrateSchemaV1(tx); err != nil {
-		return fmt.Errorf("muxlio: migrating SQLite schema from %d to 1: %w", version, err)
+	if version == 0 {
+		if err := migrateSchemaV1(tx); err != nil {
+			return fmt.Errorf("muxlio: migrating SQLite schema to 1: %w", err)
+		}
 	}
-	if _, err := tx.Exec(`PRAGMA user_version = 1`); err != nil {
+	if _, err := tx.Exec(`ALTER TABLE execution_attempts ADD COLUMN archived_execution INTEGER NOT NULL DEFAULT 0`); err != nil && !isDuplicateColumn(err) {
+		return fmt.Errorf("muxlio: migrating SQLite schema to 2: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE execution_attempts SET archived_execution=1 WHERE id GLOB 'worker-execution-*'`); err != nil {
+		return fmt.Errorf("muxlio: backfilling archived executions: %w", err)
+	}
+	if _, err := tx.Exec(`PRAGMA user_version = 2`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1712,7 +1721,7 @@ func (s *Store) GetAttemptLogPage(runID, activationID, attemptID string, current
 			SELECT e.id FROM execution_attempts e LEFT JOIN activations a ON a.id=e.activation_id
 			WHERE e.run_id=l.run_id AND e.activation_id=l.activation_id
 			AND (COALESCE(a.attempt_base,0)=0 OR e.retry_number>a.attempt_base OR e.state='succeeded')
-			ORDER BY e.retry_number DESC,(e.id GLOB '` + workerReplayArchivePrefix + `*'),e.rowid DESC LIMIT 1
+			ORDER BY e.retry_number DESC,e.archived_execution,e.rowid DESC LIMIT 1
 		) OR (attempt_id='' AND NOT EXISTS (
 			SELECT 1 FROM activations a WHERE a.id=l.activation_id AND a.attempt_base>0
 		)))`
@@ -2144,6 +2153,29 @@ func (s *Store) listExecutionAttemptPageOrdered(runID, activationID string, offs
 	return result, rows.Err()
 }
 
+// insertRunRow reports a collision on the run ID alone. Other constraints
+// still fail normally and abort the surrounding transaction.
+func insertRunRow(tx *sql.Tx, query string, args ...any) error {
+	result, err := tx.Exec(query+" ON CONFLICT(id) DO NOTHING", args...)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return identity.ErrConflict
+	}
+	return nil
+}
+
+func allocateRunRow(tx *sql.Tx, query string, args ...any) (string, error) {
+	return identity.Allocate(func(id string) error {
+		return insertRunRow(tx, query, append([]any{id}, args...)...)
+	})
+}
+
 func (s *Store) CreateRun(run *state.Run) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2177,7 +2209,7 @@ func (s *Store) CreateRun(run *state.Run) error {
 	}
 	defer tx.Rollback()
 
-	_, err = tx.Exec(
+	err = insertRunRow(tx,
 		`INSERT INTO runs (id, workflow_name, state, input_json, error, created_at, updated_at, plan_json, plan_digest, fork_json, workspace_id, origin_label, caller_id, auth_revision, authority_json, environment_profile)
 		 VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, NULLIF(?,''), ?, ?, ?, ?, ?)`,
 		run.ID, run.WorkflowName, run.State, inputJSON, rfc3339(run.CreatedAt), rfc3339(run.UpdatedAt), []byte(run.PlanJSON), run.PlanDigest, forkJSON, run.WorkspaceID, run.OriginLabel, run.CallerID, run.AuthRevision, authJSON, run.EnvironmentProfile,
@@ -2282,7 +2314,7 @@ func (s *Store) CreateRunIdempotent(run *state.Run, idempotencyKey, inputDigest 
 		}
 		authJSON = string(b)
 	}
-	_, err = tx.Exec(
+	err = insertRunRow(tx,
 		`INSERT INTO runs (id, workflow_name, state, input_json, error, created_at, updated_at, plan_json, plan_digest, fork_json, workspace_id, origin_label, caller_id, auth_revision, authority_json, environment_profile)
 		 VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, NULLIF(?,''), ?, ?, ?, ?, ?)`,
 		run.ID, run.WorkflowName, run.State, inputJSON, rfc3339(run.CreatedAt), rfc3339(run.UpdatedAt), []byte(run.PlanJSON), run.PlanDigest, forkJSON, run.WorkspaceID, run.OriginLabel, run.CallerID, run.AuthRevision, authJSON, run.EnvironmentProfile,

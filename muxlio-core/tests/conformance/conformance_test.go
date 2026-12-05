@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -134,7 +135,7 @@ func TestChildNestingAndOutputResolution(t *testing.T) {
 	for _, act := range acts {
 		seen[act.ID] = true
 	}
-	if !seen[runID+":invoke"] || !seen[runID+":child%3Amiddle:invoke%3Ainvoke:nested"] || !seen[runID+":child%3Amiddle:invoke%3Ainvoke:child%3Aleaf:invoke%3Anested:echo"] {
+	if !seen[identity.Activation(runID, nil, "invoke")] || !seen[identity.Activation(runID, []string{"child:middle", "invoke:invoke"}, "nested")] || !seen[identity.Activation(runID, []string{"child:middle", "invoke:invoke", "child:leaf", "invoke:nested"}, "echo")] {
 		t.Fatalf("unexpected child activation scopes: %+v", acts)
 	}
 }

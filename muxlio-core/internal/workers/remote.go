@@ -23,6 +23,7 @@ import (
 	"github.com/muxlio/muxlio-adapters/contract"
 	"github.com/muxlio/muxlio-core/internal/artifacts"
 	"github.com/muxlio/muxlio-core/internal/diagnostic"
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/subsystemhealth"
 	"github.com/muxlio/muxlio-core/internal/telemetry"
@@ -368,10 +369,7 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		labels[WorkspaceIdentityLabelPrefix+id] = "true"
 	}
 	cfg.Labels = labels
-	instance := make([]byte, 16)
-	if _, err := rand.Read(instance); err != nil {
-		return err
-	}
+	instance := identity.New()
 	// Attempt runners must own sessions and workspaces as this worker.
 	bind := func(e Executor) Executor {
 		if script, ok := e.(*ScriptExecutor); ok && script != nil {
@@ -401,7 +399,7 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		labels[SessionEnvironmentLabel] = script.SessionEnvironment()
 		cfg.Labels = labels
 	}
-	registration := remoteRegistration{InstanceID: fmt.Sprintf("%x", instance), ProtocolVersion: remoteProtocolVersion, WorkerID: cfg.WorkerID, OS: runtime.GOOS, Architecture: runtime.GOARCH, Capacity: cfg.Capacity, Capabilities: cfg.Capabilities, Labels: cfg.Labels}
+	registration := remoteRegistration{InstanceID: instance, ProtocolVersion: remoteProtocolVersion, WorkerID: cfg.WorkerID, OS: runtime.GOOS, Architecture: runtime.GOARCH, Capacity: cfg.Capacity, Capabilities: cfg.Capabilities, Labels: cfg.Labels}
 	// Register the effective limit, including an operator's initial zero, before
 	// any heartbeat or assignment poll can occur.
 	if cfg.CapacityLimit != nil {

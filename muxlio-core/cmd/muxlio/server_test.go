@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/muxlio/muxlio-core/internal/identity"
 )
 
 // TestServiceRetryFailedRun verifies POST /v1/runs/{id}/retry after a failed
@@ -427,7 +429,7 @@ print(json.dumps({"outputs":{"echoed": secret}}))
 			t.Fatalf("service.log missing %q\n%s", needle, tailLogs(bytes.NewBuffer(logData), 8000))
 		}
 	}
-	activationNeedle := `"activationId":"` + runID + `:work"`
+	activationNeedle := `"activationId":"` + identity.Activation(runID, nil, "work") + `"`
 	if !strings.Contains(logText, activationNeedle) {
 		t.Fatalf("service.log missing activation id %q\n%s", activationNeedle, tailLogs(bytes.NewBuffer(logData), 8000))
 	}

@@ -47,14 +47,14 @@ func (e *Engine) reconcileEffect(req workers.ExecuteRequest, a state.ExecutionAt
 	req.Action = "reconcile"
 	req.OperationAttemptID = a.ID
 	req.RemoteTask = a.OperationRef
-	req.ActivationID = a.ID + "-reconciliation"
+	req.ActivationID = operationActivationID(a.ID, "reconciliation")
 	// Each outcome lookup is an invocation too; use a fresh durable identity.
 	priorQueries, err := e.store.ListExecutionAttempts(a.RunID, req.ActivationID)
 	if err != nil {
 		return workers.ExecuteResult{}, false, err
 	}
 	queryNumber := len(priorQueries) + 1
-	req.AttemptID = fmt.Sprintf("%s-%d", req.ActivationID, queryNumber)
+	req.AttemptID = operationQueryID(req.ActivationID, queryNumber)
 	if _, queued := e.executor.(workers.QueuedExecutor); queued && len(priorQueries) > 0 {
 		prior := priorQueries[len(priorQueries)-1]
 		if prior.State == "running" || prior.State == "queued" {

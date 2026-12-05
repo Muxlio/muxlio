@@ -55,13 +55,13 @@ func (e *Engine) pollRemote(req workers.ExecuteRequest, a state.ExecutionAttempt
 		}
 		queryReq := req
 		queryReq.Action, queryReq.OperationAttemptID, queryReq.RemoteTask = "poll", a.ID, &ref
-		queryReq.ActivationID = a.ID + "-poll"
+		queryReq.ActivationID = operationActivationID(a.ID, "poll")
 		prior, err := e.store.ListExecutionAttempts(a.RunID, queryReq.ActivationID)
 		if err != nil {
 			return workers.ExecuteResult{}, err
 		}
 		queryNumber := len(prior) + 1
-		queryReq.AttemptID = fmt.Sprintf("%s-%d", queryReq.ActivationID, queryNumber)
+		queryReq.AttemptID = operationQueryID(queryReq.ActivationID, queryNumber)
 		// A queued poll may already have completed immediately before restart.
 		if _, queued := e.executor.(workers.QueuedExecutor); queued && len(prior) > 0 {
 			last := prior[len(prior)-1]

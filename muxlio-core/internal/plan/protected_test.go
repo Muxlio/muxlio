@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/muxlio/muxlio-core/internal/identity"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 	"github.com/muxlio/muxlio-core/internal/workers"
@@ -171,7 +172,7 @@ func TestProtectedReconciledReceiptMustValidateOutputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	attemptID := logicalAttemptID("run:node", 1)
+	attemptID := identity.Attempt("run:node", 1)
 	if err := store.RecordExecutionAttempt(state.ExecutionAttempt{
 		ID: attemptID, RunID: "run", ActivationID: "run:node", RetryNumber: 1,
 		State: "awaiting_reconciliation", AwaitReconciliationReason: "dispatch interrupted before receipt",
