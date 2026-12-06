@@ -285,7 +285,8 @@ regression("accounting presentation regression", async () => {
   });
   assert.match(alternative, /collected \(provider estimate\)/);
   assert.match(alternative, /alternative calculation/);
-  assert.match(alternative, /sha256:pin/);
+  assert.match(alternative, /catalog-v1:rule/);
+  assert.doesNotMatch(alternative, /sha256:pin/);
   const models = api.buildAttemptAccountingMarkup({
     models: [
       { id: "auto<script>", role: "selected", source: 'config"unsafe' },

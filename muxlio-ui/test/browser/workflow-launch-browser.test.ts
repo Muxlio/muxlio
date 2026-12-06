@@ -79,7 +79,10 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
         });
       if (url.searchParams.get("offset") === "0")
         return send({
-          workspaces: [{ workspaceId: "offline", status: "owner_offline" }],
+          workspaces: [
+            { workspaceId: "default", status: "configured" },
+            { workspaceId: "offline", status: "owner_offline" },
+          ],
           hasMore: true,
           nextOffset: 1,
         });
@@ -174,9 +177,9 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
     await version.evaluate((select) => document.activeElement === select),
     true,
   );
-  assert.equal(await workspace.inputValue(), "");
+  assert.equal(await workspace.inputValue(), "default");
   assert.doesNotMatch(await dialog.innerText(), /private\/fixture checkout/);
-  assert.equal(await preflight.isDisabled(), true);
+  assert.equal(await preflight.isDisabled(), false);
   assert.equal(await start.isDisabled(), true);
   for (let i = 0; i < 9; i++) {
     await page.keyboard.press("Tab");

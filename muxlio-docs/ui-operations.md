@@ -23,11 +23,19 @@ read its error and latest logs before deciding what to do next.
 
 ## Launch a workflow
 
-Open **Workflows** to see registered Plan IR versions. Use **Run workflow** or a
-row **Run** action to open the launch dialog. Pick the immutable version and an
-authorized workspace, then edit the JSON input, which starts at `{}`. A single
-workspace is preselected and visible, including the legacy `default` workspace.
-If the catalog lists several workspaces, select the one you want to use.
+Open **Workflows** to see registered Plan IR versions (display name and registration
+time). Use **Run workflow** or a row **Run** action to open the launch dialog. Pick
+the version you want, confirm or change the authorized workspace, then edit the
+JSON input, which starts at `{}`.
+
+The launch dialog preselects a workspace when it can:
+
+- **One authorized workspace** — that workspace is selected automatically.
+- **Several workspaces** — `default` is selected when it appears in the catalog
+  (typical single-checkout installs). Otherwise the dialog uses the Run history
+  **workspace** filter when that ID is still authorized.
+- **No match** — choose a workspace from the list before preflight.
+
 For example, if your workstation and the `sbx` Docker worker both offer Codex,
 choose `localhost` for the host checkout or `sandbox` for the Docker checkout.
 The workflow can use the same `agent/codex` executor in either place. [Host and sandbox example](docker-sandbox.md#choose-a-worker-by-workspace)
@@ -41,6 +49,23 @@ and JSON in the same dashboard tab to reuse its submission key.
 
 The dialog requires workspace catalog access. If it reports that your
 credential cannot read the catalog, ask the operator for `workspaces:read` access.
+
+Retired versions do not appear in the launch dialog or row **Run** actions.
+
+## Manage registered versions
+
+The **Workflows** table lists each registered version with **Active** or **Retired**
+status. The list refreshes when you open the page; there is no separate refresh
+control.
+
+- **Retire** — confirms, then retires the version so new runs cannot pin it.
+  Existing runs are unchanged. Retiring the current digest of a named workflow
+  fails until that workflow points at another version. Requires `workflows:register`.
+- **Pin plan** / **Unpin plan** — adds or removes a retention pin on the plan
+  bytes so automatic cleanup keeps them longer. Requires retention API access.
+
+Operators can also retire versions with `DELETE /v1/workflow-versions/<digest>` as
+described in the [MCP guide](mcp.md#save-and-start-a-registered-workflow).
 
 ## Add items to a running workflow
 

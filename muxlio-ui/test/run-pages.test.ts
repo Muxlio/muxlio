@@ -185,6 +185,7 @@ regression("run pages regression", async () => {
   panel("wbActivity");
   opsContext.renderRunOperations({
     id: "large-run",
+    workflowName: "Pinned workflow",
     planDigest: "sha256:pinned",
     limits: { maxAttempts: 100 },
     overview: {
@@ -233,7 +234,7 @@ regression("run pages regression", async () => {
     panel("runContract").innerHTML,
     /Incomplete · total may be higher/,
   );
-  assert.match(panel("runSettings").innerHTML, /sha256:pinned/);
+  assert.match(panel("runSettings").innerHTML, /Pinned workflow/);
   assert.doesNotMatch(
     opsContext.attemptMetadataMarkup([
       {

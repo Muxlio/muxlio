@@ -117,7 +117,6 @@ function renderCanvasArtifactPage(
     renderDefinitionRow("Run", runId),
     renderDefinitionRow("Step", activationId),
     renderDefinitionRow("Output", port),
-    renderDefinitionRow("Digest", targetDigest),
     renderDefinitionRow("Format", targetMime),
     renderDefinitionRow(
       "Status",

@@ -152,8 +152,9 @@ execution graph, attempts, live logs, and generated artifacts. Pause, resume, or
 retry when appropriate. Uncertain external effects require reconciliation before
 work can safely repeat.
 
-To launch a registered workflow from the dashboard, select its version and an
-authorized workspace, enter the inputs, and run preflight. See the
+To launch a registered workflow from the dashboard, pick its version (the dialog
+preselects `default` or your filtered workspace when possible), enter the inputs,
+and run preflight. See the
 [dashboard guide](muxlio-docs/ui-operations.md#launch-a-workflow).
 
 ```sh

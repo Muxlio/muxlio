@@ -57,7 +57,7 @@ function replaceHTMLPreservingDetails(root,html){
 document.addEventListener('toggle',event=>{const details=(event.target as UIElement);if(details?.tagName==='DETAILS'&&details.closest<UIElement>('[id]')){const root=details.closest<UIElement>('[id]');disclosureState.set(disclosureKey(root,details),details.open)}},true);
 
 function uiFetch(path: string,opts?: RequestInit){return fetch(path,opts)}
-async function api(path: string,opts?: RequestInit){const r=await uiFetch(path,opts);const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.message||d.error||`HTTP ${r.status}`);return d}
+async function api(path: string,opts?: RequestInit){const r=await uiFetch(path,opts);const d=await r.json().catch(()=>({}));if(!r.ok){const text=[d.message,d.fix,d.error].filter(Boolean).join(' · ')||`HTTP ${r.status}`;throw Object.assign(new Error(text),{status:r.status,code:d.code});}return d}
 function message(text,error=false){$('#message').innerHTML=text?renderNotice(text, {error}):''}
 function setView(view){
   for(const id of ['overview','runs','live','detail','workers','workerCapability','workflows','artifacts','transcript','analytics','operations','automation','retention','canvas'])$('#'+id+'View').hidden=id!==view;
@@ -114,7 +114,7 @@ function renderRuns(){
 }
 document.addEventListener('click',event=>{const button=(event.target as UIElement).closest<UIElement>('#runList .pager [data-page]');if(!button||button.disabled)return;runsPage=Number(button.dataset.page)||1;loadRuns()});
 
-const runDiscoveryFields={q:'search',state:'stateFilter',sort:'sortOrder',workspaceId:'workspaceFilter',planDigest:'digestFilter',createdAfter:'createdAfterFilter',createdBefore:'createdBeforeFilter',callerId:'callerFilter'};
+const runDiscoveryFields={q:'search',state:'stateFilter',sort:'sortOrder',workspaceId:'workspaceFilter',createdAfter:'createdAfterFilter',createdBefore:'createdBeforeFilter',callerId:'callerFilter'};
 function runDiscoveryQuery(){
  const query=new URLSearchParams();
  for(const [key,id] of Object.entries(runDiscoveryFields)){

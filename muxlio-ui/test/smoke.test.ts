@@ -199,7 +199,6 @@ regression("smoke regression", async () => {
     for (const metadata of [
       "text/markdown",
       "reports/out.md",
-      "sha256:abc",
       "12",
     ])
       assert.ok(

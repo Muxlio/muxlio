@@ -58,21 +58,39 @@
 
       <tr>
         <td class="primary-cell"><strong>{{value0}}</strong></td>
-        <td class="mono">{{value1}}</td>
+        <td>{{value1}}</td>
         <td style="color:var(--muted)">{{value2}}</td>
         <td style="color:var(--muted)">{{value3}}</td>
         <td>
           <div class="row-actions">
-            <button type="button" class="btn primary" data-wf-run="{{value4}}">Run</button>
-            <button type="button" class="btn ghost" data-wf-digest="{{value4}}" data-wf-name="{{value5}}">View plan</button>
+            {{value4}}
+            <button type="button" class="btn ghost" data-wf-digest="{{value5}}" data-wf-name="{{value6}}">View plan</button>
+            {{value7}}
+            {{value8}}
           </div>
         </td>
       </tr>
 </template>
 
+<template data-view="wf-run-btn">
+<button type="button" class="btn primary" data-wf-run="{{value0}}">Run</button>
+</template>
+
+<template data-view="wf-retire-btn">
+<button type="button" class="btn ghost" data-wf-retire="{{value0}}" data-wf-name="{{value1}}" style="color:var(--red)">Retire</button>
+</template>
+
+<template data-view="wf-pin-btn">
+<button type="button" class="btn ghost" data-wf-pin="{{value0}}" data-wf-pinned="true">Pin plan</button>
+</template>
+
+<template data-view="wf-unpin-btn">
+<button type="button" class="btn ghost" data-wf-pin="{{value0}}" data-wf-pinned="false">Unpin plan</button>
+</template>
+
 <template data-view="el-inner-html-tablebox-2">
 <div class="tablebox"><table>
-    <thead><tr><th>Name</th><th>Digest</th><th>IR Version</th><th>Registered</th><th style="width:140px"></th></tr></thead>
+    <thead><tr><th>Name</th><th>Status</th><th>IR Version</th><th>Registered</th><th style="width:240px"></th></tr></thead>
     <tbody>{{value0}}
     </tbody></table></div>
 </template>
@@ -89,10 +107,6 @@
 <button class="btn ghost" data-art-download="{{value0}}" data-art-name="{{value1}}">Download</button>
 </template>
 
-<template data-view="el-inner-html-btn-2">
-<button class="btn ghost" data-art-copy="{{value0}}">Copy digest</button>
-</template>
-
 <template data-view="el-inner-html-btn-canvas">
 <a class="btn ghost" href="{{value0}}">Open Canvas</a>
 </template>
@@ -103,18 +117,16 @@
         <td class="primary-cell"><strong>{{value0}}</strong>{{value1}}</td>
         <td><a href="/runs/{{value2}}" style="color:var(--teal)">{{value3}}</a><small style="display:block;color:var(--muted)">{{value4}}</small></td>
         <td class="mono">{{value5}}</td>
-        <td class="mono">{{value6}}</td>
         <td class="row-actions">
+          {{value6}}
           {{value7}}
-          {{value8}}
-          {{value9}}
         </td>
       </tr>
 </template>
 
 <template data-view="el-inner-html-tablebox-4">
 <div class="tablebox"><table>
-    <thead><tr><th>Name</th><th>Run / node</th><th>MIME / path</th><th>Digest</th><th style="width:90px"></th></tr></thead>
+    <thead><tr><th>Name</th><th>Run / node</th><th>MIME / path</th><th style="width:120px"></th></tr></thead>
     <tbody>{{value0}}
     </tbody></table></div>
 </template>

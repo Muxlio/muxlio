@@ -376,17 +376,44 @@ window.addEventListener('pagehide',()=>{stopRefresh();for(const c of requestCont
 
 // ── Workflows view ────────────────────────────────────────────────────────
 let workflowVersions=[];
+let workflowPlanPins=new Set<string>();
 const openRunWorkflowButton=document.querySelector<HTMLButtonElement>('#openRunWorkflow')!;
 
-openRunWorkflowButton?.addEventListener('click',()=>openWorkflowRunModal(workflowVersions,openRunWorkflowButton));
+function activeWorkflowVersions(){return workflowVersions.filter(w=>!w.retired);}
+function workflowStatusBadge(retired){
+  return retired
+    ?renderStatusBadge('cancelled','Retired')
+    :renderStatusBadge('succeeded','Active');
+}
+function workflowRetentionAction(digest,pinned){
+  if(!digest)return '';
+  return pinned
+    ?renderViewTemplate("workspace/wf-unpin-btn",[viewValue(esc(digest))])
+    :renderViewTemplate("workspace/wf-pin-btn",[viewValue(esc(digest))]);
+}
 
-async function loadWorkflows(force?){
+openRunWorkflowButton?.addEventListener('click',()=>openWorkflowRunModal(activeWorkflowVersions(),openRunWorkflowButton));
+
+async function loadWorkflowPlanPins(epoch){
+  try{
+    const page=await api('/v1/retention?limit=500');
+    if(epoch!==refreshEpoch)return;
+    workflowPlanPins=new Set((page.pins||[]).filter(p=>p.kind==='plan').map(p=>p.id));
+  }catch{
+    if(epoch!==refreshEpoch)return;
+    workflowPlanPins=new Set();
+  }
+}
+
+async function loadWorkflows(){
   const epoch=refreshEpoch;
   try{
     const data=await api('/v1/workflow-versions');
     if(epoch!==refreshEpoch)return;
     workflowVersions=(data.workflowVersions||[]).slice().sort((a,b)=>
       (b.createdAt||'').localeCompare(a.createdAt||''));
+    await loadWorkflowPlanPins(epoch);
+    if(epoch!==refreshEpoch)return;
     renderWorkflowList();
     connectionOK();
   }catch(err){
@@ -401,15 +428,141 @@ async function loadWorkflows(force?){
 function renderWorkflowList(){
   const el=(document.getElementById('workflowList') as UIElement);
   if(!el)return;
-  if(openRunWorkflowButton)openRunWorkflowButton.disabled=!workflowVersions.length;
+  const active=activeWorkflowVersions();
+  if(openRunWorkflowButton)openRunWorkflowButton.disabled=!active.length;
   if(!workflowVersions.length){
     el.innerHTML=renderEmptyState("No workflows registered", "Workflows are registered automatically when a run is submitted via the coordinator API.");
     return;
   }
-  el.innerHTML=renderViewTemplate("workspace/el-inner-html-tablebox-2", [viewValue(workflowVersions.map(w=>renderViewTemplate("workspace/el-inner-html-primary-cell", [viewValue(esc(w.name||'Unnamed')), viewValue(esc(w.digest?w.digest.slice(0,24)+'…':'-')), viewValue(esc(w.irVersion||'-')), viewValue(esc(date(w.createdAt))), viewValue(esc(w.digest)), viewValue(esc(w.name||''))])).join(''))]);
+  el.innerHTML=renderViewTemplate("workspace/el-inner-html-tablebox-2", [viewValue(workflowVersions.map(w=>{
+    const digest=w.digest||'';
+    const pinned=digest?workflowPlanPins.has(digest):false;
+  const runBtn=!w.retired&&digest?renderViewTemplate("workspace/wf-run-btn",[viewValue(esc(digest))]):'';
+    const retireBtn=!w.retired&&digest?renderViewTemplate("workspace/wf-retire-btn",[viewValue(esc(digest)),viewValue(esc(w.name||'Unnamed'))]):'';
+    const retentionBtn=workflowRetentionAction(digest,pinned);
+    return renderViewTemplate("workspace/el-inner-html-primary-cell", [
+      viewValue(esc(w.name||'Unnamed')),
+      viewValue(workflowStatusBadge(!!w.retired)),
+      viewValue(esc(w.irVersion||'-')),
+      viewValue(esc(date(w.createdAt))),
+      viewValue(runBtn),
+      viewValue(esc(digest)),
+      viewValue(esc(w.name||'')),
+      viewValue(retireBtn),
+      viewValue(retentionBtn),
+    ]);
+  }).join(''))]);
   el.querySelectorAll<UIElement>('[data-wf-digest]').forEach(btn=>btn.onclick=()=>openPlanModal(btn.dataset.wfDigest,btn.dataset.wfName));
-  el.querySelectorAll<UIElement>('[data-wf-run]').forEach(btn=>btn.onclick=()=>openWorkflowRunModal(workflowVersions,btn,btn.dataset.wfRun));
+  el.querySelectorAll<UIElement>('[data-wf-run]').forEach(btn=>btn.onclick=()=>openWorkflowRunModal(activeWorkflowVersions(),btn,btn.dataset.wfRun));
+  el.querySelectorAll<HTMLButtonElement>('[data-wf-retire]').forEach(btn=>{btn.onclick=async()=>{
+    const digest=btn.dataset.wfRetire;
+    const name=btn.dataset.wfName;
+    if(!digest)return;
+    if(!await openRetireWorkflowModal(name||'this version'))return;
+    await retireWorkflowVersion(digest,name);
+  };});
+  el.querySelectorAll<HTMLButtonElement>('[data-wf-pin]').forEach(btn=>{btn.onclick=async()=>toggleWorkflowPlanPin(btn);});
 }
+
+let retireWorkflowResolve:null|((confirmed:boolean)=>void)=null;
+function openRetireWorkflowModal(name){
+  if(retireWorkflowResolve)return Promise.resolve(false);
+  return new Promise<boolean>(resolve=>{
+    const modal=(document.getElementById('retireWorkflowModal') as UIElement);
+    const label=(document.getElementById('retireWorkflowModalName') as UIElement);
+    if(!modal){resolve(false);return;}
+    if(label)label.textContent=name||'this version';
+    retireWorkflowResolve=resolve;
+    modal.hidden=false;
+    modal.style.display='';
+  });
+}
+function closeRetireWorkflowModal(confirmed){
+  const modal=(document.getElementById('retireWorkflowModal') as UIElement);
+  if(modal)modal.hidden=true;
+  const resolve=retireWorkflowResolve;
+  retireWorkflowResolve=null;
+  if(resolve)resolve(confirmed);
+}
+
+let unpinPlanResolve:null|((confirmed:boolean)=>void)=null;
+function openUnpinPlanModal(name){
+  if(unpinPlanResolve)return Promise.resolve(false);
+  return new Promise<boolean>(resolve=>{
+    const modal=(document.getElementById('unpinPlanModal') as UIElement);
+    const label=(document.getElementById('unpinPlanModalName') as UIElement);
+    if(!modal){resolve(false);return;}
+    if(label)label.textContent=name||'this plan';
+    unpinPlanResolve=resolve;
+    modal.hidden=false;
+    modal.style.display='';
+  });
+}
+function closeUnpinPlanModal(confirmed){
+  const modal=(document.getElementById('unpinPlanModal') as UIElement);
+  if(modal)modal.hidden=true;
+  const resolve=unpinPlanResolve;
+  unpinPlanResolve=null;
+  if(resolve)resolve(confirmed);
+}
+async function retireWorkflowVersion(digest,name){
+  const button=document.querySelector<HTMLButtonElement>(`[data-wf-retire="${CSS.escape(digest)}"]`);
+  if(button)button.disabled=true;
+  try{
+    await api(`/v1/workflow-versions/${encodeURIComponent(digest)}`,{method:'DELETE'});
+    message(`Retired ${name||'workflow version'}.`);
+    await loadWorkflows();
+  }catch(err){
+    message(err.message||String(err),true);
+    if(button)button.disabled=false;
+  }
+}
+async function toggleWorkflowPlanPin(button){
+  const digest=button.dataset.wfPin;
+  const pinned=button.dataset.wfPinned==='true';
+  if(!digest||button.disabled)return;
+  if(!pinned){
+    const row=button.closest('tr');
+    const name=row?.querySelector('.primary-cell strong')?.textContent?.trim()||digest;
+    if(!await openUnpinPlanModal(name))return;
+  }
+  button.disabled=true;
+  try{
+    await api('/v1/retention',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind:'plan',id:digest,pinned})});
+    if(pinned)workflowPlanPins.add(digest);
+    else workflowPlanPins.delete(digest);
+    message(pinned?'Plan pinned against automatic removal.':'Plan unpinned; it can be removed when retention allows.');
+    renderWorkflowList();
+  }catch(err){
+    message(err.message||String(err),true);
+  }finally{
+    button.disabled=false;
+  }
+}
+(document.getElementById('retireWorkflowModalCancel') as UIElement)?.addEventListener('click',()=>closeRetireWorkflowModal(false));
+(document.getElementById('retireWorkflowModalConfirm') as UIElement)?.addEventListener('click',()=>closeRetireWorkflowModal(true));
+(document.getElementById('retireWorkflowModal') as UIElement)?.addEventListener('click',e=>{
+  if((e.target as UIElement)===e.currentTarget)closeRetireWorkflowModal(false);
+});
+(document.getElementById('unpinPlanModalCancel') as UIElement)?.addEventListener('click',()=>closeUnpinPlanModal(false));
+(document.getElementById('unpinPlanModalConfirm') as UIElement)?.addEventListener('click',()=>closeUnpinPlanModal(true));
+(document.getElementById('unpinPlanModal') as UIElement)?.addEventListener('click',e=>{
+  if((e.target as UIElement)===e.currentTarget)closeUnpinPlanModal(false);
+});
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Escape')return;
+  const retireModal=(document.getElementById('retireWorkflowModal') as UIElement);
+  if(retireModal&&!retireModal.hidden&&retireWorkflowResolve){
+    e.preventDefault();
+    closeRetireWorkflowModal(false);
+    return;
+  }
+  const unpinModal=(document.getElementById('unpinPlanModal') as UIElement);
+  if(unpinModal&&!unpinModal.hidden&&unpinPlanResolve){
+    e.preventDefault();
+    closeUnpinPlanModal(false);
+  }
+});
 
 let planModalRequest=0;
 function closePlanModal(){
@@ -427,14 +580,19 @@ async function openPlanModal(digest,name){
   const subgraphsEl=(document.getElementById('planModalSubgraphs') as UIElement);
   if(!modal)return;
   if(titleEl)titleEl.textContent=name||'Plan IR';
-  if(eyebrowEl)eyebrowEl.textContent=digest?digest.slice(0,20)+'…':'Plan IR';
+  if(eyebrowEl)eyebrowEl.textContent='Plan IR';
   if(metaEl)metaEl.innerHTML=renderViewTemplate("workspace/meta-el-inner-html-mono");
   if(schemaEl)schemaEl.textContent='Loading…';
   if(subgraphsEl)subgraphsEl.textContent='Loading…';
   modal.hidden=false;
   modal.style.display='';
   try{
-    const data=await api(`/v1/workflow-versions/${encodeURIComponent(digest)}`);
+    const response=await uiFetch(`/v1/workflow-versions/${encodeURIComponent(digest)}`);
+    if(!response.ok){
+      const body=await response.json().catch(()=>({}));
+      throw Object.assign(new Error(body.message||`HTTP ${response.status}`),{status:response.status});
+    }
+    const data=await response.json();
     if(request!==planModalRequest)return;
     if(titleEl)titleEl.textContent=data.name||name||'Plan IR';
     if(metaEl){
@@ -455,7 +613,12 @@ async function openPlanModal(digest,name){
       subgraphsEl.textContent=pretty(summary);
     }
   }catch(err){
-    if(request===planModalRequest&&schemaEl)schemaEl.textContent='Error: '+err.message;
+    if(request!==planModalRequest)return;
+    const note=err.status===410||/retired/i.test(err.message)
+      ?'This workflow version is retired and its plan definition is no longer available.'
+      :'Error: '+err.message;
+    if(schemaEl)schemaEl.textContent=note;
+    if(subgraphsEl)subgraphsEl.textContent='';
   }
 }
 
@@ -506,13 +669,9 @@ function renderArtifacts(){
     el.innerHTML=renderEmptyState(q?'No matching artifacts':'No artifacts found', "")+runPager('artifact-index',artifactOffset,artifactPageMore,'Artifacts');
     return;
   }
-  el.innerHTML=renderViewTemplate("workspace/el-inner-html-tablebox-4", [viewValue(filtered.map(a=>{const isCanvas=a.mime==='application/vnd.muxlio.canvas+json';const canvasHref=isCanvas&&a.runId&&a.activationId&&a.name?'/artifacts/view/'+encodeURIComponent(a.runId)+'/'+encodeURIComponent(a.activationId)+'/'+encodeURIComponent(a.name):'';return renderViewTemplate("workspace/el-inner-html-primary-cell-2", [viewValue(esc(a.name)), viewValue(a.mime?renderSmallContent(a.mime):''), viewValue(encodeURIComponent(a.runId)), viewValue(esc(a.workflowName||a.runId)), viewValue(esc(a.nodeId)), viewValue(esc(a.path||a.mime||'—')), viewValue(a.digest?esc(a.digest.slice(0,22))+'…':'—'), viewValue(a.digest?renderViewTemplate("workspace/el-inner-html-btn", [viewValue(esc(a.digest)), viewValue(esc(a.path||a.name||'artifact'))]):''), viewValue(a.digest?renderViewTemplate("workspace/el-inner-html-btn-2", [viewValue(esc(a.digest))]):''), viewValue(canvasHref?renderViewTemplate("workspace/el-inner-html-btn-canvas", [viewValue(canvasHref)]):'')]);}).join(''))])+runPager('artifact-index',artifactOffset,artifactPageMore,'Artifacts');
+  el.innerHTML=renderViewTemplate("workspace/el-inner-html-tablebox-4", [viewValue(filtered.map(a=>{const isCanvas=a.mime==='application/vnd.muxlio.canvas+json';const canvasHref=isCanvas&&a.runId&&a.activationId&&a.name?'/artifacts/view/'+encodeURIComponent(a.runId)+'/'+encodeURIComponent(a.activationId)+'/'+encodeURIComponent(a.name):'';return renderViewTemplate("workspace/el-inner-html-primary-cell-2", [viewValue(esc(a.name)), viewValue(a.mime?renderSmallContent(a.mime):''), viewValue(encodeURIComponent(a.runId)), viewValue(esc(a.workflowName||a.runId)), viewValue(esc(a.nodeId)), viewValue(esc(a.path||a.mime||'—')), viewValue(a.digest?renderViewTemplate("workspace/el-inner-html-btn", [viewValue(esc(a.digest)), viewValue(esc(a.path||a.name||'artifact'))]):''), viewValue(canvasHref?renderViewTemplate("workspace/el-inner-html-btn-canvas", [viewValue(canvasHref)]):'')]);}).join(''))])+runPager('artifact-index',artifactOffset,artifactPageMore,'Artifacts');
 
   el.querySelectorAll<UIElement>('[data-art-download]').forEach(btn=>btn.onclick=()=>downloadArtifact(btn.dataset.artDownload,btn.dataset.artName,btn));
-  el.querySelectorAll<UIElement>('[data-art-copy]').forEach(btn=>btn.onclick=async()=>{
-    try{await navigator.clipboard.writeText(btn.dataset.artCopy);message('Digest copied.');}
-    catch(e){message('Copy failed: '+e.message,true);}
-  });
 }
 
 async function downloadArtifact(digest,filename,btn){

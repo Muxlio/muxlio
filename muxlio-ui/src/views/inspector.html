@@ -90,7 +90,7 @@
 </template>
 
 <template data-view="markup-artifact">
-<section class="artifact snapshot-artifact"><div class="artifact-head"><div class="artifact-title"><span class="artifact-file-icon" aria-hidden="true">▤</span><div><strong>{{value0}}</strong><span class="artifact-subtitle">seq {{value1}}</span></div></div></div><time class="snapshot-time">{{value4}}</time><details class="insp-record-details"><summary>Snapshot details</summary><dl class="artifact-meta"><dt>Attempt</dt><dd title="{{value2}}">{{value3}}</dd></dl><details class="digest-details"><summary>Show digest</summary><code class="artifact-digest">{{value5}}</code><button class="btn ghost" data-copy-value="{{value6}}">Copy digest</button></details></details><div class="artifact-actions"><button class="btn ghost" data-snapshot-seq="{{value7}}">View snapshot</button></div></section>
+<section class="artifact snapshot-artifact"><div class="artifact-head"><div class="artifact-title"><span class="artifact-file-icon" aria-hidden="true">▤</span><div><strong>{{value0}}</strong><span class="artifact-subtitle">seq {{value1}}</span></div></div></div><time class="snapshot-time">{{value4}}</time><details class="insp-record-details"><summary>Snapshot details</summary><dl class="artifact-meta"><dt>Attempt</dt><dd title="{{value2}}">{{value3}}</dd></dl></details><div class="artifact-actions"><button class="btn ghost" data-snapshot-seq="{{value5}}">View snapshot</button></div></section>
 </template>
 
 <template data-view="markup-subtle">
@@ -111,10 +111,6 @@
 
 <template data-view="output-markup-artifact">
 <section class="artifact"><div class="artifact-head"><strong>{{value0}}</strong><span class="data-type">{{value1}}</span></div>{{value2}}</section>
-</template>
-
-<template data-view="output-markup-digest-details">
-<details class="digest-details"><summary>Show digest</summary><code class="artifact-digest">{{value0}}</code><button class="btn ghost" data-copy-value="{{value1}}">Copy digest</button></details>
 </template>
 
 <template data-view="output-markup-dt">
@@ -301,8 +297,11 @@ max="{{value0}}"
 <section class="insp-section session-continuity-panel"><h3 class="insp-output-title">Session continuity</h3>{{value0}}</section>
 </template>
 
+<template data-view="session-reset-action">
+<div><button type="button" class="btn" data-reset-session="{{value0}}">Reset session</button><span role="status"></span></div>
+</template>
 <template data-view="session-continuity-card">
-<article class="artifact session-continuity-card"><div class="artifact-head"><div class="artifact-title"><span class="artifact-file-icon" aria-hidden="true">⟲</span><div><strong>{{value0}}</strong><span class="artifact-subtitle">generation {{value1}} · {{value2}}</span></div></div>{{value3}}</div><dl class="artifact-meta">{{value4}}</dl>{{value5}}{{value6}}</article>
+<article class="artifact session-continuity-card"><div class="artifact-head"><div class="artifact-title"><span class="artifact-file-icon" aria-hidden="true">⟲</span><div><strong>{{value0}}</strong><span class="artifact-subtitle">generation {{value1}} · {{value2}}</span></div></div>{{value3}}</div><dl class="artifact-meta">{{value4}}</dl>{{value5}}{{value6}}{{value7}}</article>
 </template>
 
 <template data-view="session-continuity-reason">

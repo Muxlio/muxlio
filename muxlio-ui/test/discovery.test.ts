@@ -14,7 +14,6 @@ test("run discovery restores shareable workspace filters and preserves paging", 
     "sortOrder",
     "stateFilter",
     "workspaceFilter",
-    "digestFilter",
     "callerFilter",
     "createdAfterFilter",
     "createdBeforeFilter",
@@ -32,7 +31,7 @@ test("run discovery restores shareable workspace filters and preserves paging", 
     location: {
       pathname: "/runs",
       search:
-        "?state=running&workspaceId=project%20%26%20one&planDigest=sha256%3Aone&callerId=me&createdAfter=2026-01-02T00%3A00%3A00Z",
+        "?state=running&workspaceId=project%20%26%20one&callerId=me&createdAfter=2026-01-02T00%3A00%3A00Z",
     },
     get: (id: string) => controls.get(id),
     api: async (path: string) => {
@@ -53,7 +52,6 @@ test("run discovery restores shareable workspace filters and preserves paging", 
   const query = new URL(calls[0], "http://coordinator").searchParams;
   assert.equal(query.get("state"), "running");
   assert.equal(query.get("workspaceId"), "project & one");
-  assert.equal(query.get("planDigest"), "sha256:one");
   assert.equal(query.get("callerId"), "me");
   assert.equal(query.get("createdAfter"), "2026-01-02T00:00:00.000Z");
   assert.equal(query.get("offset"), "25");
@@ -78,7 +76,6 @@ test("run discovery restores shareable workspace filters and preserves paging", 
   assert.equal(vm.runInContext("runsPage", context), 1);
   const shared = new URL(routes[0], "http://coordinator").searchParams;
   assert.equal(shared.get("q"), "workflow name");
-  assert.equal(shared.get("planDigest"), "sha256:one");
   assert.equal(shared.has("workspaceId"), false);
   // A shared URL or browser navigation selects a new result set.
   vm.runInContext("runsPage=4", context);

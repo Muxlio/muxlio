@@ -281,7 +281,8 @@ The HTTP equivalent is `POST /v1/runs` with the same body fields except that
 `POST /v1/workflow-versions` with the Plan IR itself as the body.
 `list_workflow_versions` lists registered digests and their retirement state.
 Unknown digests return 404. Operators can retire a definition with authenticated
-`DELETE /v1/workflow-versions/<digest>`; future reference submissions return 410
+`DELETE /v1/workflow-versions/<digest>` or **Retire** on the **Workflows** page in
+the dashboard; future reference submissions return 410
 (`MUXLIO_WORKFLOW_VERSION_RETIRED`). Retirement persists across restart and
 does not change existing runs. Uploading identical content does not reactivate a
 retired version. Change the definition and register its new digest.

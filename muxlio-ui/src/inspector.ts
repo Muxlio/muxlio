@@ -6,6 +6,26 @@ let transcriptPollTimer=null,transcriptPollToken=0;
 let selectedActivationDetail=null,attemptOffset=0,attemptPageMore=false;
 let inspectorRunSessions: RunSessionsPayload | null = null;
 let inspectorSessionsRunId = '';
+let resetSessionResolve:null|((confirmed:boolean)=>void)=null;
+function openResetSessionModal(sessionKey){
+  if(resetSessionResolve)return Promise.resolve(false);
+  return new Promise<boolean>(resolve=>{
+    const modal=document.getElementById('resetSessionModal') as UIElement|null;
+    const label=document.getElementById('resetSessionModalKey') as UIElement|null;
+    if(!modal){resolve(false);return;}
+    if(label)label.textContent=sessionKey||'this session';
+    resetSessionResolve=resolve;
+    modal.hidden=false;
+    modal.style.display='';
+  });
+}
+function closeResetSessionModal(confirmed){
+  const modal=document.getElementById('resetSessionModal') as UIElement|null;
+  if(modal)modal.hidden=true;
+  const resolve=resetSessionResolve;
+  resetSessionResolve=null;
+  if(resolve)resolve(confirmed);
+}
 
 function sessionContinuityTone(state){
   return {active:'succeeded',pending:'queued',unsupported:'waiting',invalidated:'paused',uncertain:'failed'}[state]||'';
@@ -72,6 +92,9 @@ function buildInspectorSessionMarkup(act){
       viewValue(metaMarkup),
       viewValue(reasonMarkup),
       viewValue(turnMarkup),
+      viewValue(attr.state==='uncertain'&&attr.logicalKey
+        ?renderViewTemplate("inspector/session-reset-action",[viewValue(esc(attr.logicalKey))])
+        :''),
     ]);
   }).join('');
   return renderViewTemplate("inspector/session-continuity-section",[viewValue(cards)]);
@@ -244,6 +267,34 @@ function renderInspectorWb(act){
   const hasTranscript=activationHasTranscript(act);
   replaceHTMLPreservingDetails(body,renderViewTemplate("inspector/render-inspector-wb-insp-section", [viewValue(stateClass(act.state)||''), viewValue(esc(act.state)), viewValue(act.occurrence?`· iteration ${act.occurrence}`:'')]).trimEnd()+renderViewTemplate("inspector/render-inspector-wb-dd")+
         renderViewTemplate("inspector/render-inspector-wb-insp-value-id", [viewValue(act.queueReason?renderViewTemplate("inspector/render-inspector-wb-dt", [viewValue(esc(act.queueReason))]):""), viewValue(esc(agent)), viewValue(act.skill?renderViewTemplate("inspector/render-inspector-wb-dt-2", [viewValue(esc(skill))]):""), viewValue(esc(inRef)), viewValue(esc(inRef)), viewValue(esc(outRef)), viewValue(esc(outRef)), viewValue(hasTranscript?renderViewTemplate("inspector/render-inspector-wb-insp-detail-actions", [viewValue(transcriptUrl)]):''), viewValue(evidences.length?renderViewTemplate("inspector/render-inspector-wb-insp-section-2", [viewValue(evidences.map(ev=>renderViewTemplate("inspector/render-inspector-wb-evidence-item", [viewValue(esc(ev))])).join('')), viewValue(route?renderViewTemplate("inspector/render-inspector-wb-evidence-route", [viewValue(esc(route)), viewValue(esc(route))]):'')]):''), viewValue(act.outputs?renderViewTemplate("inspector/render-inspector-wb-insp-section-3", [viewValue(outputMarkup(act.outputs,{runId:current,activationId:act.id}))]):''), viewValue(act.error?renderViewTemplate("inspector/render-inspector-wb-insp-section-4", [viewValue(esc(act.error))]):''), viewValue(buildInspectorSessionMarkup(act)+buildAttemptUsageMarkup(act)), viewValue(buildInspectorAttemptsMarkup(inspectorAttempts.filter(a=>a.activationId===act.id), transcriptUrl)), viewValue(session?renderViewTemplate("inspector/render-inspector-wb-insp-section-5"):''), viewValue(transcriptSectionMarkup(act,current))]));
+  const runId=current;
+  const resetButtons=typeof body.querySelectorAll==='function'
+    ?body.querySelectorAll<HTMLButtonElement>('[data-reset-session]')
+    :[];
+  resetButtons.forEach(button=>{
+    button.onclick=async ()=>{
+      const logicalKey=button.dataset.resetSession;
+      if(!logicalKey||button.disabled||current!==runId)return;
+      if(!await openResetSessionModal(logicalKey))return;
+      button.disabled=true;
+      try{
+        await api(`/v1/runs/${encodeURIComponent(runId)}/sessions/reset`,{
+          method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({logicalKey,reason:'Session reset from the run inspector'}),
+        });
+        if(current!==runId)return;
+        button.textContent='Session reset';
+        const status=button.parentElement?.querySelector('[role="status"]');
+        if(status)status.textContent='Session reset. Retry the run to continue.';
+        await ensureInspectorSessions(runId);
+      }catch(error){
+        button.disabled=false;
+        const status=button.parentElement?.querySelector('[role="status"]');
+        if(status)status.textContent=error instanceof Error?error.message:String(error);
+      }
+    };
+  });
   if(inspectorSessionsRunId!==current)ensureInspectorSessions(current);
   if(activationHasTranscript(act)&&(act.state==='running'||activationTranscripts.get(act.id)?.agent))scheduleTranscriptPoll(act,current);
   loadInspectorSnapshots(act,current);
@@ -270,7 +321,7 @@ async function loadInspectorSnapshots(act,runId){
   const el=$('#inspSnapshots');if(!el)return;
   const markup=renderViewTemplate("inspector/markup-insp-output-title")+(snapshots.length?renderViewTemplate("inspector/snapshot-caption"):'')+snapshots.map(event=>{
    const ref=event.payload.snapshot;
-   return renderViewTemplate("inspector/markup-artifact", [viewValue(esc(ref.name)), viewValue(esc(event.seq)), viewValue(esc(event.subjectId)), viewValue(esc(event.subjectId)), viewValue(esc(date(event.timestamp))), viewValue(esc(ref.digest)), viewValue(esc(ref.digest)), viewValue(esc(event.seq))]);
+   return renderViewTemplate("inspector/markup-artifact", [viewValue(esc(ref.name)), viewValue(esc(event.seq)), viewValue(esc(event.subjectId)), viewValue(esc(event.subjectId)), viewValue(esc(date(event.timestamp))), viewValue(esc(event.seq))]);
   }).join('')+(!snapshots.length?renderViewTemplate("inspector/markup-subtle"):'')+
   (snapshotPageIndex>0||data.hasMore?renderViewTemplate("inspector/markup-pager", [viewValue(snapshotPageIndex+1), viewValue(snapshotPageIndex===0?' disabled':''), viewValue(!data.hasMore?' disabled':'')]):'');
   if(el._snapshotMarkup!==markup){el._snapshotMarkup=markup;if(typeof replaceHTMLPreservingDetails==='function')replaceHTMLPreservingDetails(el,markup);else el.innerHTML=markup;}
@@ -293,7 +344,7 @@ function artifactData(v){if(v&&typeof v==='object'&&!Array.isArray(v)&&('mime'in
 function isWholeArtifactRef(v){return Boolean(v&&typeof v==='object'&&!Array.isArray(v)&&('$artifact'in v||(typeof v.digest==='string'&&typeof (v.mime??v.mimeType)==='string')))}
 function outputItems(value){if(value===undefined||value===null)return [];if(Array.isArray(value))return value.map((v,i)=>[String(i),v]);if(isWholeArtifactRef(value))return [['Output',value]];if(typeof value==='object'){const entries=Object.entries(value);return entries.length?entries:[['Output',value]]}return [['Output',value]]}
 function safePreview(value,mime){let raw;if(typeof value==='string')raw=value;else if(value===undefined||value===null)return null;else raw=JSON.stringify(value,null,2);if(!raw)return null;if(mime&&!/(text\/|json|xml|javascript|yaml|csv|markdown)/i.test(mime))return null;return {text:raw.slice(0,PREVIEW_LIMIT),truncated:raw.length>PREVIEW_LIMIT,raw}}
-function outputMarkup(value, ..._extra: unknown[]){if(value===undefined||value===null)return renderViewTemplate("inspector/input-markup-data-empty", [viewValue(value===null?'Output is null.':'No output recorded.')]);const items=outputItems(value);return `${items.map(([name,item])=>{const ref=artifactData(item);if(!ref){const panel=MuxlioJson.jsonPanelFromValue(item,esc,{title:name,statePath:`output:${name}`});return renderViewTemplate("inspector/output-markup-artifact", [viewValue(esc(name)), viewValue(esc(valueType(item))), viewValue(typeof item==='string'?renderViewTemplate("inspector/output-markup-markdown-body", [viewValue(renderMarkdown(item))]):panel.html)])}const mime=typeof (ref.mime||ref.mimeType)==='string'?(ref.mime||ref.mimeType):'',path=typeof ref.path==='string'?ref.path:'',data=ref.data;let size=typeof data==='string'?new TextEncoder().encode(data).length:null;const meta=[['MIME',mime],['Path',path],['Digest',ref.digest||''],['Size',ref.size??(size===null?'':`${size} B`)]].filter(x=>x[1]!=='');const context=_extra.find(v=>v&&typeof v==='object') as {runId?:string,activationId?:string}|undefined;const owner=context?.activationId?context:typeof activationData!=='undefined'?activationData.find(a=>Object.values(a.outputs||{}).some((v:any)=>ref.digest&&v?.digest===ref.digest)):undefined;const runId=context?.runId||owner?.runId||(typeof current!=='undefined'?current:''),actId=context?.activationId||owner?.id;if(mime.split(';')[0].trim().toLowerCase()==='application/vnd.muxlio.canvas+json'&&runId&&actId){const href='/artifacts/view/'+encodeURIComponent(runId)+'/'+encodeURIComponent(actId)+'/'+encodeURIComponent(name);return renderViewTemplate("inspector/output-canvas",[viewValue(esc(path||name)),viewValue(esc(name)),viewValue(href)])}const jsonPreview=MuxlioJson.jsonArtifactPreview(ref,esc);return renderViewTemplate("inspector/output-markup-artifact-2", [viewValue(esc(path||name)), viewValue(esc(name)), viewValue(meta.length?renderViewTemplate("inspector/output-markup-artifact-meta", [viewValue(meta.map(([k,v])=>renderViewTemplate("inspector/output-markup-dt", [viewValue(esc(k)), viewValue(k==='Digest'?'':esc(v)), viewValue(k==='Digest'?renderViewTemplate("inspector/output-markup-digest-details", [viewValue(esc(v)), viewValue(esc(v))]):esc(v))])).join(''))]):''), viewValue(jsonPreview||''), viewValue(esc(name)), viewValue(esc(name))])}).join('')}`}
+function outputMarkup(value, ..._extra: unknown[]){if(value===undefined||value===null)return renderViewTemplate("inspector/input-markup-data-empty", [viewValue(value===null?'Output is null.':'No output recorded.')]);const items=outputItems(value);return `${items.map(([name,item])=>{const ref=artifactData(item);if(!ref){const panel=MuxlioJson.jsonPanelFromValue(item,esc,{title:name,statePath:`output:${name}`});return renderViewTemplate("inspector/output-markup-artifact", [viewValue(esc(name)), viewValue(esc(valueType(item))), viewValue(typeof item==='string'?renderViewTemplate("inspector/output-markup-markdown-body", [viewValue(renderMarkdown(item))]):panel.html)])}const mime=typeof (ref.mime||ref.mimeType)==='string'?(ref.mime||ref.mimeType):'',path=typeof ref.path==='string'?ref.path:'',data=ref.data;let size=typeof data==='string'?new TextEncoder().encode(data).length:null;const meta=[['MIME',mime],['Path',path],['Size',ref.size??(size===null?'':`${size} B`)]].filter(x=>x[1]!=='');const context=_extra.find(v=>v&&typeof v==='object') as {runId?:string,activationId?:string}|undefined;const owner=context?.activationId?context:typeof activationData!=='undefined'?activationData.find(a=>Object.values(a.outputs||{}).some((v:any)=>ref.digest&&v?.digest===ref.digest)):undefined;const runId=context?.runId||owner?.runId||(typeof current!=='undefined'?current:''),actId=context?.activationId||owner?.id;if(mime.split(';')[0].trim().toLowerCase()==='application/vnd.muxlio.canvas+json'&&runId&&actId){const href='/artifacts/view/'+encodeURIComponent(runId)+'/'+encodeURIComponent(actId)+'/'+encodeURIComponent(name);return renderViewTemplate("inspector/output-canvas",[viewValue(esc(path||name)),viewValue(esc(name)),viewValue(href)])}const jsonPreview=MuxlioJson.jsonArtifactPreview(ref,esc);return renderViewTemplate("inspector/output-markup-artifact-2", [viewValue(esc(path||name)), viewValue(esc(name)), viewValue(meta.length?renderViewTemplate("inspector/output-markup-artifact-meta", [viewValue(meta.map(([k,v])=>renderViewTemplate("inspector/output-markup-dt", [viewValue(esc(k)), viewValue(esc(v)), viewValue(esc(v))])).join(''))]):''), viewValue(jsonPreview||''), viewValue(esc(name)), viewValue(esc(name))])}).join('')}`}
 function safeFilename(name){return String(name||'artifact').replace(/[^a-z0-9._-]+/gi,'_').replace(/^\.+/,'').slice(0,100)||'artifact'}
 async function loadArtifactBlob(ref){
   const mime=ref.mime||ref.mimeType||'application/octet-stream';
@@ -335,9 +386,25 @@ async function showArtifactOutput(ref,name,value?){
     body._jsonRaw=text;
   }catch(err){if(request===outputModalRequest){body.classList.remove('json-loading');body.innerHTML=renderNotice(err.message, {error:true});}}
 }
+const resetSessionModalCancel=document.getElementById('resetSessionModalCancel');
+const resetSessionModalConfirm=document.getElementById('resetSessionModalConfirm');
+const resetSessionModal=document.getElementById('resetSessionModal');
+if(resetSessionModalCancel?.addEventListener)resetSessionModalCancel.addEventListener('click',()=>closeResetSessionModal(false));
+if(resetSessionModalConfirm?.addEventListener)resetSessionModalConfirm.addEventListener('click',()=>closeResetSessionModal(true));
+if(resetSessionModal?.addEventListener)resetSessionModal.addEventListener('click',e=>{
+  if((e.target as UIElement)===e.currentTarget)closeResetSessionModal(false);
+});
 (document.getElementById('closeOutputModal') as UIElement)?.addEventListener('click',closeArtifactOutput);
 (document.getElementById('outputModal') as UIElement)?.addEventListener('click',e=>{if((e.target as UIElement).id==='outputModal')closeArtifactOutput();});
 document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){
+    const resetModal=document.getElementById('resetSessionModal') as UIElement|null;
+    if(resetModal&&!resetModal.hidden&&resetSessionResolve){
+      e.preventDefault();
+      closeResetSessionModal(false);
+      return;
+    }
+  }
   const modal=$('#outputModal');if(!modal||modal.hidden)return;
   if(e.key==='Escape'){e.preventDefault();closeArtifactOutput();}
   if(e.key==='Tab'){
@@ -532,7 +599,7 @@ function workerCapabilityDetailMarkup(cap,workerID=''){
  const title=value=>String(value).replace(/([a-z])([A-Z])/g,'$1 $2').replace(/[-_]/g,' ').replace(/^./,c=>c.toUpperCase());
  const featureLabels={artifacts:'Artifacts',cancel:'Cancellation',progress:'Live progress',remoteTask:'Remote tasks',session:'Sessions',typedResult:'Typed results',usage:'Usage reporting'};
  const features=Object.entries(contract.capabilities||{}).filter(([,enabled])=>enabled===true).map(([name])=>renderViewTemplate("inspector/features-worker-feature", [viewValue(esc(featureLabels[name]||title(name)))])).join('');
- return renderViewTemplate("inspector/worker-capability-detail-markup-worker-capability", [viewValue(esc(workerID)), viewValue(esc(cap.name||'unknown')), viewValue(esc(cap.version||'')), viewValue(esc(cap.name||'Unnamed capability')), viewValue(cap.version?`Version ${esc(cap.version)}`:'Version unavailable'), viewValue(failed?` · ${failed} ${failed===1?'check needs':'checks need'} attention`:''), viewValue(readiness), viewValue(label), viewValue(features||renderViewTemplate("inspector/worker-capability-detail-markup-subtle")), viewValue(esc(contract.contractVersion||'Unavailable')), viewValue(contract.environment?.digest?renderViewTemplate("inspector/worker-capability-detail-markup-div", [viewValue(esc(contract.environment.digest)), viewValue(esc(contract.environment.digest))]):''), viewValue(checks.length?renderViewTemplate("inspector/worker-capability-detail-markup-worker-readiness-checks", [viewValue(checks.map(check=>{const state=check.passed===true?'passed':check.passed===false?'failed':'unknown';return renderViewTemplate("inspector/worker-capability-detail-markup-worker-readiness-check", [viewValue(state), viewValue(state==='passed'?'Passed':state==='failed'?'Failed':'Not reported'), viewValue(state==='passed'?'✓':state==='failed'?'!':'—'), viewValue(esc(title(check.name||'Check'))), viewValue(esc(check.message||'No details reported.'))])}).join(''))]):renderPlaceholder("No readiness check details reported.", "subtle worker-check-empty"))]);
+ return renderViewTemplate("inspector/worker-capability-detail-markup-worker-capability", [viewValue(esc(workerID)), viewValue(esc(cap.name||'unknown')), viewValue(esc(cap.version||'')), viewValue(esc(cap.name||'Unnamed capability')), viewValue(cap.version?`Version ${esc(cap.version)}`:'Version unavailable'), viewValue(failed?` · ${failed} ${failed===1?'check needs':'checks need'} attention`:''), viewValue(readiness), viewValue(label), viewValue(features||renderViewTemplate("inspector/worker-capability-detail-markup-subtle")), viewValue(esc(contract.contractVersion||'Unavailable')), viewValue(''), viewValue(checks.length?renderViewTemplate("inspector/worker-capability-detail-markup-worker-readiness-checks", [viewValue(checks.map(check=>{const state=check.passed===true?'passed':check.passed===false?'failed':'unknown';return renderViewTemplate("inspector/worker-capability-detail-markup-worker-readiness-check", [viewValue(state), viewValue(state==='passed'?'Passed':state==='failed'?'Failed':'Not reported'), viewValue(state==='passed'?'✓':state==='failed'?'!':'—'), viewValue(esc(title(check.name||'Check'))), viewValue(esc(check.message||'No details reported.'))])}).join(''))]):renderPlaceholder("No readiness check details reported.", "subtle worker-check-empty"))]);
 }
 async function loadWorkers(){
   try{

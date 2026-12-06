@@ -1,7 +1,15 @@
 type WorkflowCatalogEntry = {
   digest: string;
   name?: string;
+  createdAt?: string;
+  retired?: boolean;
 };
+
+function workflowRunLabel(entry: WorkflowCatalogEntry) {
+  const name = entry.name || "Unnamed";
+  if (!entry.createdAt) return name;
+  return `${name} · ${date(entry.createdAt)}`;
+}
 type WorkspaceCatalogEntry = {
   workspaceId: string;
   status: string;
@@ -97,6 +105,25 @@ function workflowRunOption(value: string, label: string) {
     viewValue(esc(value)),
     viewValue(esc(label)),
   ]);
+}
+
+function workflowRunPreferredWorkspaceId(
+  workspaces: WorkspaceCatalogEntry[],
+) {
+  if (!workspaces.length) return "";
+  if (workspaces.length === 1) return workspaces[0].workspaceId;
+  if (workspaces.some((entry) => entry.workspaceId === "default"))
+    return "default";
+  const filterEl = document.getElementById(
+    "workspaceFilter",
+  ) as HTMLInputElement | null;
+  const filter =
+    filterEl?.value ||
+    new URLSearchParams(currentRoute().split("?")[1] || "").get("workspaceId") ||
+    "";
+  if (filter && workspaces.some((entry) => entry.workspaceId === filter))
+    return filter;
+  return "";
 }
 
 const workflowRunDialog =
@@ -200,10 +227,9 @@ async function openWorkflowRunModal(
   if (workflowRunDialog.open) return;
   const session = ++workflowRunSession;
   workflowRunOpener = opener;
-  workflowRunVersion.innerHTML = versions
-    .map(({ digest, name }) =>
-      workflowRunOption(digest, `${name || "Unnamed"} · ${digest}`),
-    )
+  const runnable = versions.filter((entry) => !entry.retired);
+  workflowRunVersion.innerHTML = runnable
+    .map((entry) => workflowRunOption(entry.digest, workflowRunLabel(entry)))
     .join("");
   if (selectedDigest) workflowRunVersion.value = selectedDigest;
   workflowRunWorkspace.innerHTML = workflowRunOption("", "Loading workspaces…");
@@ -243,6 +269,8 @@ async function openWorkflowRunModal(
           ),
         )
         .join("");
+    const preferred = workflowRunPreferredWorkspaceId(workspaces);
+    if (preferred) workflowRunWorkspace.value = preferred;
   } catch (error) {
     if (session !== workflowRunSession) return;
     workflowRunWorkspace.innerHTML = workflowRunOption(

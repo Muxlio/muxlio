@@ -171,7 +171,7 @@ regression("json output regression", async () => {
   const artifact = ctx.outputMarkup({
     result: { mime: "application/json", data: "{}", digest: "sha256:test" },
   });
-  assert.match(artifact, /data-copy-value="sha256:test"/);
+  assert.doesNotMatch(artifact, /data-copy-value=|Show digest|Copy digest/);
   assert.match(artifact, /data-view-artifact="result"/);
   assert.match(artifact, /data-download="artifact"/);
   const canvas = ctx.outputMarkup(

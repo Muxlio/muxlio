@@ -8,7 +8,6 @@ get('workersNav').onclick=()=>{};
 const refreshOverview=get('refreshOverview');if(refreshOverview)refreshOverview.onclick=loadOverview;
 const refreshRuns=get('refreshRuns');if(refreshRuns)refreshRuns.onclick=loadRuns;
 const refreshWorkers=get('refreshWorkers');if(refreshWorkers)refreshWorkers.onclick=loadWorkers;
-const refreshWorkflowsEl=get('refreshWorkflows');if(refreshWorkflowsEl)refreshWorkflowsEl.onclick=()=>loadWorkflows(true);
 const refreshArtifactsEl=get('refreshArtifacts');if(refreshArtifactsEl)refreshArtifactsEl.onclick=()=>loadArtifacts(true);
 const searchEl=get('search');if(searchEl)searchEl.oninput=updateRunDiscoveryFilters;
 const stateFilterEl=get('stateFilter');if(stateFilterEl)stateFilterEl.onchange=updateRunDiscoveryFilters;
