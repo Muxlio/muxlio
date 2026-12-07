@@ -408,11 +408,11 @@ each source call. The tool descriptions and
 rejection messages expose the risk before execution. This acknowledgement is
 not a sandbox or a substitute for reviewing the source and dependencies.
 
-Compilation invokes only project-local tsx **4.23.15** using Node, checks its
-package version, and never invokes npx or installs packages. Install the root
-lockfile explicitly with `npm ci` in a trusted environment. The version check is
-not an integrity check against malicious local dependencies: the workflow,
-Node binary, and installed dependency tree must all be trusted.
+Installed releases ship tsx and an SDK fallback beside the executable and use
+Node.js 22.15 or later. Standalone Go builds check the version of project-local
+tsx against **4.23.15**. Compilation never invokes a package manager or
+installs packages. Review the workflow, Node binary, and installed dependency
+tree before compiling.
 
 The compiler receives an allowlisted environment (PATH, a disposable HOME and
 TMPDIR, MUXLIO_COMPILE, a fixed NODE_OPTIONS heap limit, and disabled tsx caching).

@@ -32,11 +32,18 @@ fi
     }
     cp "$repo/muxlio-adapters/cmd/$adapter/adapter.json" "$stage/libexec/muxlio/adapters/$adapter.json"
   done
-  # Homebrew/fresh clones have no node_modules. The UI build imports TypeScript
-  # and PDF bundlers from workspace devDependencies.
-  if [ ! -e "$repo/node_modules/typescript" ] && [ ! -e "$repo/muxlio-ui/node_modules/typescript" ]; then
+  # The compiler bundle and UI use the release checkout's pinned dependencies.
+  if [ ! -e "$repo/node_modules/typescript" ] || [ ! -e "$repo/node_modules/tsx" ]; then
     (cd "$repo" && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD="${PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD:-1}" npm ci --include=dev)
   fi
+  compiler="$stage/share/muxlio/compiler"
+  sdk="$compiler/node_modules/@muxlio/sdk"
+  mkdir -p "$sdk"
+  cp "$repo/muxlio-compiler/src/register.mjs" "$compiler/"
+  cp -RL "$repo/node_modules/"{tsx,esbuild,@esbuild,zod} "$compiler/node_modules/"
+  cp "$repo/muxlio-sdk/package.json" "$sdk/"
+  (cd "$repo" && npm run build --workspace @muxlio/sdk -- --outDir "$sdk/dist")
+
   (cd "$repo" && MUXLIO_UI_BUILD_DIR="$stage/share/muxlio/ui/dist" MUXLIO_UI_RELEASE_VERSION="$version" npm run build --workspace muxlio-ui) || {
     status=$?
     printf 'Failed to build the bundled UI\n' >&2

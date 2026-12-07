@@ -17,6 +17,23 @@ printf '%s\n' 'authorized workspace' > "$workspace/acceptance-source.txt"
 
 cp -r "$source/." "$prefix"
 
+# Compile a multi-file TypeScript workflow in a directory with no npm setup.
+cat > "$workspace/value.ts" <<'EOF'
+export const name: string = "bundled compiler";
+EOF
+cat > "$workspace/workflow.ts" <<'EOF'
+import { defineWorkflow } from "@muxlio/sdk";
+import { name } from "./value.js";
+
+export default defineWorkflow({
+  name,
+  build(g) {
+    g.output({ message: { expr: g.literal("hello") } });
+  },
+});
+EOF
+(cd "$workspace" && "$prefix/bin/muxlio" build workflow.ts --out "$tmp/compiled.json")
+
 # Write fake-echo adapter
 adapter="$prefix/libexec/muxlio/adapters/fake-echo"
 cat > "$adapter" <<'EOF'

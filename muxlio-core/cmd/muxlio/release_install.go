@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/muxlio/muxlio-core/internal/authoring"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
@@ -190,6 +191,8 @@ func validateRelease(stage, version string) error {
 		"bin/muxlio", "bin/muxlio-mcp", "share/muxlio/LICENSE",
 		"share/muxlio/skills/SKILL.md", "skills/SKILL.md",
 		"share/muxlio/templates/echo.json", "share/muxlio/templates/task.json",
+		authoring.ReleaseCompiler, "share/muxlio/compiler/node_modules/@muxlio/sdk/dist/index.js",
+		"share/muxlio/compiler/node_modules/tsx/dist/loader.mjs",
 		"share/muxlio/ui/index.html", "share/muxlio/ui/logo.png", "share/muxlio/ui/favicon.ico",
 		"share/muxlio/ui/dist/server.mjs", "share/muxlio/ui/dist/app.js", "share/muxlio/ui/dist/app.js.map",
 		"share/muxlio/ui/dist/app.css", "share/muxlio/ui/dist/canvas.html", "share/muxlio/ui/dist/canvas.js",

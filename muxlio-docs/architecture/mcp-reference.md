@@ -434,9 +434,10 @@ imports or compiles a source file.
 Source compilation requires per-call acknowledgement (`trustedSource: true`). This is
 arbitrary code execution, including imports and top-level side effects, with
 host filesystem and network access; fake executors do not make compilation a
-dry run. Review the source and its dependencies first. The host needs Node and
-project-local tsx **4.23.15**, installed explicitly from the pinned lockfile;
-compilation never invokes a package manager or downloads missing dependencies.
+dry run. Review the source and its dependencies first. Installed releases bundle
+tsx and an SDK fallback and require Node.js 22.15 or later for compilation.
+Standalone Go builds require project-local tsx **4.23.15**. Compilation never
+invokes a package manager or downloads missing dependencies.
 See [compilation security](execution-security.md#workflow-compilation) for
 limits and environment precautions.
 

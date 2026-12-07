@@ -134,11 +134,11 @@ and shipped in `share/muxlio/templates`. With MCP, use `workflow_template`,
 then `check_plan` and `start_run`. No Node packages or registry access are
 needed for JSON authoring, validation, fake testing, or submission.
 
-See [the installed authoring guide](muxlio-skills/references/authoring.md) for
-an empty-workspace example and submission instructions. Optional TypeScript/
-JavaScript compilation executes arbitrary code, requires
-project-local dependencies installed from
-your pinned lockfile, and never implicitly downloads packages.
+Installed releases also bundle the TypeScript compiler and `@muxlio/sdk`.
+With Node.js 22.15 or later, run `muxlio build workflow.ts --out plan.json`
+from a fresh checkout. Install any additional packages your workflow imports.
+Compilation executes arbitrary code and never downloads packages. See
+[the installed authoring guide](muxlio-skills/references/authoring.md).
 
 The installed service does not need Muxlio's source checkout. Workers need the
 files, authenticated agent CLIs, and tools required by your workflow.

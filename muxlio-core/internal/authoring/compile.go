@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,8 +18,10 @@ const compileTimeout = 30 * time.Second
 const maxPlanBytes = 8 << 20
 const maxDiagnosticBytes = 64 << 10
 
-// Compile executes arbitrary local code. Never invoke package managers here:
-// resolution is restricted to an explicitly installed project-local tsx.
+const ReleaseCompiler = "share/muxlio/compiler/register.mjs"
+
+// Compile executes arbitrary local code using the installed compiler or, for
+// standalone Go builds, a pinned project-local tsx. It never installs packages.
 func Compile(filePath string) ([]byte, error) {
 	return compile(filePath, compileTimeout)
 }
@@ -29,33 +32,10 @@ func compile(filePath string, timeout time.Duration) ([]byte, error) {
 		return nil, err
 	}
 	dir := filepath.Dir(abs)
-	var runner string
-	for current := dir; ; current = filepath.Dir(current) {
-		candidate := filepath.Join(current, "node_modules", "tsx", "dist", "cli.mjs")
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			metadata, err := os.ReadFile(filepath.Join(current, "node_modules", "tsx", "package.json"))
-			var pkg struct {
-				Version string `json:"version"`
-			}
-			if err != nil || json.Unmarshal(metadata, &pkg) != nil || pkg.Version != compilerVersion {
-				return nil, fmt.Errorf("source compilation requires project-local tsx %s; install the pinned lockfile explicitly", compilerVersion)
-			}
-			runner = candidate
-			break
-		}
-		if filepath.Dir(current) == current {
-			return nil, fmt.Errorf("no project-local tsx installed; install dependencies explicitly using your project's pinned lockfile, or use a built-in JSON template (no packages required)")
-		}
+	args, err := compilerArgs(abs)
+	if err != nil {
+		return nil, err
 	}
-	snippet := fmt.Sprintf(`
-import { pathToFileURL } from 'node:url';
-import(pathToFileURL(%q).href).then((mod) => {
-  const def = mod.default?.default || mod.default || mod;
-  const plan = def?.plan || (def?.subgraphs ? def : null);
-  if (!plan || !plan.subgraphs) throw new Error('workflow must export a plan');
-  process.stdout.write(JSON.stringify(plan));
-}).catch((err) => { console.error(err); process.exitCode = 1; });
-`, abs)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	home, err := os.MkdirTemp("", "muxlio-compile-*")
@@ -63,7 +43,7 @@ import(pathToFileURL(%q).href).then((mod) => {
 		return nil, err
 	}
 	defer os.RemoveAll(home)
-	cmd := exec.CommandContext(ctx, "node", runner, "-e", snippet)
+	cmd := exec.CommandContext(ctx, "node", args...)
 	cmd.Dir = dir
 	// Do not forward operator credentials, Node hooks, or package-manager settings.
 	// This is defense in depth for trusted code, not filesystem/network isolation.
@@ -89,6 +69,44 @@ import(pathToFileURL(%q).href).then((mod) => {
 		return nil, fmt.Errorf("workflow %s produced no plan", filePath)
 	}
 	return stdout.buffer.Bytes(), nil
+}
+
+func compilerArgs(abs string) ([]string, error) {
+	snippet := fmt.Sprintf(`
+import { pathToFileURL } from 'node:url';
+import(pathToFileURL(%q).href).then((mod) => {
+  const def = mod.default?.default || mod.default || mod;
+  const plan = def?.plan || (def?.subgraphs ? def : null);
+  if (!plan || !plan.subgraphs) throw new Error('workflow must export a plan');
+  process.stdout.write(JSON.stringify(plan));
+}).catch((err) => { console.error(err); process.exitCode = 1; });
+`, abs)
+	if exe, err := os.Executable(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			runner := filepath.Join(filepath.Dir(filepath.Dir(resolved)), ReleaseCompiler)
+			if info, err := os.Stat(runner); err == nil && info.Mode().IsRegular() {
+				preload := url.URL{Scheme: "file", Path: runner}
+				return []string{"--import", preload.String(), "--input-type=module", "-e", snippet}, nil
+			}
+		}
+	}
+
+	for current := filepath.Dir(abs); ; current = filepath.Dir(current) {
+		candidate := filepath.Join(current, "node_modules", "tsx", "dist", "cli.mjs")
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			metadata, err := os.ReadFile(filepath.Join(current, "node_modules", "tsx", "package.json"))
+			var pkg struct {
+				Version string `json:"version"`
+			}
+			if err != nil || json.Unmarshal(metadata, &pkg) != nil || pkg.Version != compilerVersion {
+				return nil, fmt.Errorf("source compilation requires project-local tsx %s; install the pinned lockfile explicitly", compilerVersion)
+			}
+			return []string{candidate, "-e", snippet}, nil
+		}
+		if filepath.Dir(current) == current {
+			return nil, fmt.Errorf("no project-local tsx or bundled compiler found; use a Muxlio release or install the pinned project dependencies")
+		}
+	}
 }
 
 // Retain bounded output and stop execution as soon as either stream exceeds it.

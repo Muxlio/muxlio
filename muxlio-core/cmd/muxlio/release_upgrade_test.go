@@ -72,9 +72,11 @@ exit 0
 	}
 	t.Setenv("MUXLIO_TEST_NPM", npm)
 	npmStub := `#!/bin/sh
-[ "${MUXLIO_FAIL_UI:-}" = 1 ] && exit 32
-if [ "${MUXLIO_FAIL_METADATA:-}" = 1 ]; then
-  mkdir "${MUXLIO_UI_BUILD_DIR%/share/muxlio/ui/dist}/version"
+if [ -n "${MUXLIO_UI_BUILD_DIR:-}" ]; then
+  [ "${MUXLIO_FAIL_UI:-}" = 1 ] && exit 32
+  if [ "${MUXLIO_FAIL_METADATA:-}" = 1 ]; then
+    mkdir "${MUXLIO_UI_BUILD_DIR%/share/muxlio/ui/dist}/version"
+  fi
 fi
 exec "$MUXLIO_TEST_NPM" "$@"
 `

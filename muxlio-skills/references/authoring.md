@@ -65,16 +65,13 @@ source code or download dependencies.
 
 Developers can author TypeScript workflows using the SDK and compile them with
 `muxlio build`. Compilation executes arbitrary code with your local permissions.
-Compile only definitions you trust. It requires Node and explicitly installed
-project-local tsx 4.23.15, SDK, and other dependencies. MCP `build` and `test`
-also require `trustedSource: true` on each source call; this acknowledges host
-filesystem and network access, not a sandbox. Use JSON/IR for untrusted or
-agent-generated submissions. Pin those dependencies and use
-your project's lockfile with `npm ci` during explicit setup; compilation never
-invokes npm/npx, downloads packages, or falls back to global tools. This optional
-developer path is not the standalone authoring distribution. An existing JSON
-plan skips that compilation step. Use `muxlio test` with fake outputs to check
-dataflow before real execution.
+Compile only definitions you trust. Installed releases include tsx and the SDK
+for Node.js 22.15 or later. Install any additional workflow dependencies from
+the project's lockfile. MCP `build` and `test` require `trustedSource: true` on
+each source call and execute with host filesystem and network access. Use
+JSON Plan IR for untrusted or agent-generated submissions. Compilation never
+invokes a package manager or downloads dependencies. Use `muxlio test` with
+fake outputs to check dataflow before real execution.
 
 The repository's `recipes/implement-features` workflow is an example used to
 develop Muxlio. It implements, reviews, checks, repairs, and commits features

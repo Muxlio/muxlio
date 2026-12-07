@@ -28,11 +28,12 @@ export PATH="$HOME/.local/muxlio/bin:$PATH"
 The resulting prefix contains `bin/muxlio`, eight compiled adapters under
 `libexec/muxlio/adapters` (`agent-a2a`, `agent-acp`, `agent-antigravity`, `agent-claude`, `agent-codex`, `agent-cursor`,
 `agent-kiro`, and `command`), and UI assets under
-`share/muxlio/ui`. Copy the
+`share/muxlio/ui` and the TypeScript compiler and SDK under
+`share/muxlio/compiler`. Copy the
 **whole prefix** to a stable location, for example `$HOME/.local/muxlio`, before
 removing or moving the checkout. Relative resource discovery uses the installed
-executable, never its build directory. No SDK is required to execute compiled
-plans. Use the SDK/compiler from a development checkout to author plans.
+executable, never its build directory. The bundled compiler can build
+TypeScript workflows with Node.js 22.15 or later.
 
 The Homebrew formula uses the same release builder to install the current main
 branch. See the [installation guide](../service.md#install). Maintainers can use
