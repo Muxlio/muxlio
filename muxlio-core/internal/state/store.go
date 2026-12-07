@@ -21,10 +21,18 @@ var ErrWorkflowVersionRetired = errors.New("muxlio: workflow version is retired"
 
 // WorkflowVersionSummary provides metadata for a registered immutable workflow version.
 type WorkflowVersionSummary struct {
-	Retired   bool   `json:"retired,omitempty"`
-	Digest    string `json:"digest"`
-	Name      string `json:"name"`
-	CreatedAt string `json:"createdAt"`
+	Retired   bool                     `json:"retired,omitempty"`
+	Digest    string                   `json:"digest"`
+	Name      string                   `json:"name"`
+	IRVersion string                   `json:"irVersion"`
+	CreatedAt string                   `json:"createdAt"`
+	Workflows []WorkflowVersionBinding `json:"workflows,omitempty"`
+}
+
+// WorkflowVersionBinding identifies a named workflow that published this digest.
+type WorkflowVersionBinding struct {
+	WorkflowID string `json:"workflowId"`
+	Current    bool   `json:"current"`
 }
 
 // Store is the coordinator's current-state and event log.

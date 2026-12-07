@@ -23,7 +23,7 @@ type Memory struct {
 	sessionBindings         map[[2]string]*SessionBinding
 	sessionReceipts         map[string]*SessionTurnReceipt
 	namedWorkflows          map[string]NamedWorkflow
-	workflowVersions        map[string][]byte
+	workflowVersions        map[string]registeredWorkflowVersion
 	retiredWorkflowVersions map[string]bool
 	mu                      sync.RWMutex
 	runs                    map[string]*Run
@@ -53,12 +53,17 @@ type memIdempotencyEntry struct {
 	workspaceID string
 }
 
+type registeredWorkflowVersion struct {
+	planJSON  []byte
+	createdAt string
+}
+
 // New returns an in-memory store.
 func New() *Memory {
 	return &Memory{
 		collections:             make(map[[2]string]RunCollection),
 		namedWorkflows:          make(map[string]NamedWorkflow),
-		workflowVersions:        make(map[string][]byte),
+		workflowVersions:        make(map[string]registeredWorkflowVersion),
 		retiredWorkflowVersions: make(map[string]bool),
 		sessionQueues:           make(map[string]*SessionQueue),
 		sessionBindings:         make(map[[2]string]*SessionBinding),
@@ -1245,12 +1250,17 @@ func (s *Memory) SaveWorkflowVersion(digest string, planJSON []byte) error {
 }
 
 func (s *Memory) saveWorkflowVersion(digest string, planJSON []byte) error {
-	if existing, ok := s.workflowVersions[digest]; ok && !bytes.Equal(existing, planJSON) {
-		return fmt.Errorf("muxlio: workflow version %q is immutable", digest)
+	if existing, ok := s.workflowVersions[digest]; ok {
+		if !bytes.Equal(existing.planJSON, planJSON) {
+			return fmt.Errorf("muxlio: workflow version %q is immutable", digest)
+		}
+		return nil
 	}
 	cp := make([]byte, len(planJSON))
 	copy(cp, planJSON)
-	s.workflowVersions[digest] = cp
+	s.workflowVersions[digest] = registeredWorkflowVersion{
+		planJSON: cp, createdAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}
 	return nil
 }
 
@@ -1275,29 +1285,40 @@ func (s *Memory) GetWorkflowVersion(digest string) ([]byte, error) {
 	if s.retiredWorkflowVersions[digest] {
 		return nil, ErrWorkflowVersionRetired
 	}
-	raw, ok := s.workflowVersions[digest]
+	version, ok := s.workflowVersions[digest]
 	if !ok {
 		return nil, fmt.Errorf("workflow version %q not found", digest)
 	}
-	cp := make([]byte, len(raw))
-	copy(cp, raw)
+	cp := make([]byte, len(version.planJSON))
+	copy(cp, version.planJSON)
 	return cp, nil
 }
 
 func (s *Memory) ListWorkflowVersions() ([]WorkflowVersionSummary, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	summaries := make([]WorkflowVersionSummary, 0, len(s.workflowVersions))
-	for digest, raw := range s.workflowVersions {
-		var p struct {
-			Name string `json:"name"`
+	bindings := make(map[string][]WorkflowVersionBinding)
+	for id, workflow := range s.namedWorkflows {
+		for _, version := range workflow.Versions {
+			bindings[version.Digest] = append(bindings[version.Digest], WorkflowVersionBinding{
+				WorkflowID: id, Current: version.Digest == workflow.CurrentDigest,
+			})
 		}
-		_ = json.Unmarshal(raw, &p)
+	}
+	summaries := make([]WorkflowVersionSummary, 0, len(s.workflowVersions))
+	for digest, version := range s.workflowVersions {
+		var p struct {
+			Name      string `json:"name"`
+			IRVersion string `json:"irVersion"`
+		}
+		_ = json.Unmarshal(version.planJSON, &p)
 		summaries = append(summaries, WorkflowVersionSummary{
 			Retired:   s.retiredWorkflowVersions[digest],
 			Digest:    digest,
 			Name:      p.Name,
-			CreatedAt: time.Now().UTC().Format(time.RFC3339),
+			IRVersion: p.IRVersion,
+			CreatedAt: version.createdAt,
+			Workflows: bindings[digest],
 		})
 	}
 	return summaries, nil

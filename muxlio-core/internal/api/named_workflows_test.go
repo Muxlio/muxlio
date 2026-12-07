@@ -108,4 +108,22 @@ func TestNamedWorkflowLifecycle(t *testing.T) {
 	call(http.MethodGet, "workflow-versions/"+second.CurrentDigest, "admin", "", 410, CodeWorkflowVersionRetired)
 	switched.Versions[1].Retired = true
 	assertSame(read(call(http.MethodGet, workflow, "admin", "", 200, "")), switched)
+
+	var registry struct {
+		WorkflowVersions []state.WorkflowVersionSummary
+	}
+	list := call(http.MethodGet, "workflow-versions", "admin", "", 200, "")
+	if err := json.Unmarshal(list.Body.Bytes(), &registry); err != nil {
+		t.Fatal(err)
+	}
+	if len(registry.WorkflowVersions) != 2 {
+		t.Fatalf("registry = %+v", registry)
+	}
+	for _, version := range registry.WorkflowVersions {
+		current := version.Digest == first.CurrentDigest
+		expected := []state.WorkflowVersionBinding{{WorkflowID: "example", Current: current}}
+		if version.IRVersion != "1.0" || version.Retired == current || !reflect.DeepEqual(version.Workflows, expected) {
+			t.Errorf("unexpected summary: %+v", version)
+		}
+	}
 }

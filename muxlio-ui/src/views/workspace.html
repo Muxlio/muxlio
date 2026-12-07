@@ -54,22 +54,36 @@
 <span>Hold</span>
 </template>
 
-<template data-view="el-inner-html-primary-cell">
+<template data-view="workflow-row">
+<tr>
+  <th scope="row" class="workflow-name">
+    <strong>{{value0}}</strong>
+    <small class="workflow-id">{{value1}}</small>
+    <code class="workflow-digest" title="{{value2}}">{{value3}}</code>
+  </th>
+  <td>{{value4}}</td>
+  <td class="muted">{{value5}}</td>
+  <td class="muted">{{value6}}</td>
+  <td><div class="row-actions workflow-actions">{{value7}}</div></td>
+</tr>
+</template>
 
-      <tr>
-        <td class="primary-cell"><strong>{{value0}}</strong></td>
-        <td>{{value1}}</td>
-        <td style="color:var(--muted)">{{value2}}</td>
-        <td style="color:var(--muted)">{{value3}}</td>
-        <td>
-          <div class="row-actions">
-            {{value4}}
-            <button type="button" class="btn ghost" data-wf-digest="{{value5}}" data-wf-name="{{value6}}">View plan</button>
-            {{value7}}
-            {{value8}}
-          </div>
-        </td>
-      </tr>
+<template data-view="workflow-current">
+<tbody class="workflow-current">{{value0}}</tbody>
+</template>
+
+<template data-view="workflow-history">
+<tbody class="workflow-history" id="{{value0}}" aria-label="Other versions of {{value1}}" hidden>
+  {{value2}}
+</tbody>
+</template>
+
+<template data-view="wf-history-btn">
+<button type="button" class="btn workflow-history-btn" data-wf-history="{{value0}}" aria-controls="{{value1}}" aria-expanded="false">History <span>{{value2}}</span></button>
+</template>
+
+<template data-view="wf-view-btn">
+<button type="button" class="btn" data-wf-digest="{{value0}}" data-wf-name="{{value1}}">View plan</button>
 </template>
 
 <template data-view="wf-run-btn">
@@ -77,22 +91,18 @@
 </template>
 
 <template data-view="wf-retire-btn">
-<button type="button" class="btn ghost" data-wf-retire="{{value0}}" data-wf-name="{{value1}}" style="color:var(--red)">Retire</button>
+<button type="button" class="btn workflow-retire" data-wf-retire="{{value0}}" data-wf-name="{{value1}}">Retire</button>
 </template>
 
 <template data-view="wf-pin-btn">
-<button type="button" class="btn ghost" data-wf-pin="{{value0}}" data-wf-pinned="true">Pin plan</button>
+<button type="button" class="btn" data-wf-pin="{{value0}}" data-wf-pinned="{{value1}}">{{value2}}</button>
 </template>
 
-<template data-view="wf-unpin-btn">
-<button type="button" class="btn ghost" data-wf-pin="{{value0}}" data-wf-pinned="false">Unpin plan</button>
-</template>
-
-<template data-view="el-inner-html-tablebox-2">
-<div class="tablebox"><table>
-    <thead><tr><th>Name</th><th>Status</th><th>IR Version</th><th>Registered</th><th style="width:240px"></th></tr></thead>
-    <tbody>{{value0}}
-    </tbody></table></div>
+<template data-view="workflow-table">
+<div class="tablebox"><table class="workflow-table">
+  <thead><tr><th scope="col">Name</th><th scope="col">Status</th><th scope="col">IR version</th><th scope="col">Registered</th><th scope="col">Actions</th></tr></thead>
+  {{value0}}
+</table></div>
 </template>
 
 <template data-view="meta-el-inner-html-mono">

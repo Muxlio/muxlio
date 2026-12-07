@@ -3538,29 +3538,39 @@ func (s *Store) RetireWorkflowVersion(digest string) error {
 func (s *Store) ListWorkflowVersions() ([]state.WorkflowVersionSummary, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.Query(`SELECT digest, plan_json, created_at, retired FROM workflow_versions ORDER BY ` + runTimestamp("created_at") + ` DESC`)
+	rows, err := s.db.Query(`SELECT p.digest, p.plan_json, p.created_at, p.retired, COALESCE(b.workflows, '[]')
+		FROM workflow_versions p LEFT JOIN (
+			SELECT h.digest, json_group_array(json_object(
+				'workflowId', h.workflow_id,
+				'current', json(CASE WHEN w.current_digest=h.digest THEN 'true' ELSE 'false' END)
+			)) AS workflows
+			FROM named_workflow_versions h JOIN named_workflows w ON w.id=h.workflow_id
+			GROUP BY h.digest
+		) b ON b.digest=p.digest
+		ORDER BY ` + runTimestamp("p.created_at") + ` DESC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var list []state.WorkflowVersionSummary
 	for rows.Next() {
-		var digest, createdAt string
-		var retired bool
+		var version state.WorkflowVersionSummary
+		var bindings string
 		var raw []byte
-		if err := rows.Scan(&digest, &raw, &createdAt, &retired); err != nil {
+		if err := rows.Scan(&version.Digest, &raw, &version.CreatedAt, &version.Retired, &bindings); err != nil {
 			return nil, err
 		}
 		var p struct {
-			Name string `json:"name"`
+			Name      string `json:"name"`
+			IRVersion string `json:"irVersion"`
 		}
 		_ = json.Unmarshal(raw, &p)
-		list = append(list, state.WorkflowVersionSummary{
-			Retired:   retired,
-			Digest:    digest,
-			Name:      p.Name,
-			CreatedAt: createdAt,
-		})
+		version.Name = p.Name
+		version.IRVersion = p.IRVersion
+		if err := json.Unmarshal([]byte(bindings), &version.Workflows); err != nil {
+			return nil, err
+		}
+		list = append(list, version)
 	}
 	return list, rows.Err()
 }

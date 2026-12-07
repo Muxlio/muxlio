@@ -192,10 +192,9 @@ function renderCanvasMarkdown(node: CanvasMarkdownNode): ComponentHTML {
     ? renderMarkdown(node.text)
     : componentEscape(node.text);
   return componentBody(
-    renderComponent("canvas-text", {
+    renderComponent("canvas-markdown", {
       id: node.id,
-      variantClass: "canvas-text--body markdown-body",
-      text: componentBody(rendered),
+      body: componentBody(rendered),
     }),
   );
 }

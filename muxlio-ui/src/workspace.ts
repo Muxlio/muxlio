@@ -375,94 +375,166 @@ window.addEventListener('pagehide',()=>{stopRefresh();for(const c of requestCont
 // ── kick off ──────────────────────────────────────────────────────────────
 
 // ── Workflows view ────────────────────────────────────────────────────────
-let workflowVersions=[];
-let workflowPlanPins=new Set<string>();
-const openRunWorkflowButton=document.querySelector<HTMLButtonElement>('#openRunWorkflow')!;
+type RegisteredWorkflowVersion = WorkflowCatalogEntry & {
+  irVersion?: string;
+  workflows?: { workflowId: string; current: boolean }[];
+};
+type WorkflowGroup = {
+  key: string;
+  workflowId: string;
+  current: RegisteredWorkflowVersion;
+  versions: RegisteredWorkflowVersion[];
+};
 
-function activeWorkflowVersions(){return workflowVersions.filter(w=>!w.retired);}
-function workflowStatusBadge(retired){
-  return retired
-    ?renderStatusBadge('cancelled','Retired')
-    :renderStatusBadge('succeeded','Active');
-}
-function workflowRetentionAction(digest,pinned){
-  if(!digest)return '';
-  return pinned
-    ?renderViewTemplate("workspace/wf-unpin-btn",[viewValue(esc(digest))])
-    :renderViewTemplate("workspace/wf-pin-btn",[viewValue(esc(digest))]);
-}
+let workflowGroups: WorkflowGroup[] = [];
+let workflowPlanPins = new Set<string>();
+let workflowListMarkup = '';
+const expandedWorkflowHistory = new Set<string>();
+const workflowList = document.getElementById('workflowList');
+const openRunWorkflowButton = document.querySelector<HTMLButtonElement>('#openRunWorkflow')!;
 
-openRunWorkflowButton?.addEventListener('click',()=>openWorkflowRunModal(activeWorkflowVersions(),openRunWorkflowButton));
-
-async function loadWorkflowPlanPins(epoch){
-  try{
-    const page=await api('/v1/retention?limit=500');
-    if(epoch!==refreshEpoch)return;
-    workflowPlanPins=new Set((page.pins||[]).filter(p=>p.kind==='plan').map(p=>p.id));
-  }catch{
-    if(epoch!==refreshEpoch)return;
-    workflowPlanPins=new Set();
+function groupWorkflowVersions(versions: RegisteredWorkflowVersion[]): WorkflowGroup[] {
+  // Registry timestamps are UTC. Pad the fractional part so versions registered
+  // in the same millisecond still sort in registration order.
+  const timestamp = (version: RegisteredWorkflowVersion) =>
+    (version.createdAt || '').replace(/(?:\.(\d+))?Z$/, (_, fraction = '') => '.' + fraction.padEnd(9, '0') + 'Z');
+  const newestFirst = (a: RegisteredWorkflowVersion, b: RegisteredWorkflowVersion) =>
+    timestamp(b).localeCompare(timestamp(a)) || a.digest.localeCompare(b.digest);
+  const sorted = versions.slice().sort(newestFirst);
+  const groups = new Map<string, WorkflowGroup>();
+  for (const version of sorted) {
+    const bindings = version.workflows?.length
+      ? version.workflows
+      : [{ workflowId: '', current: false }];
+    for (const { workflowId, current } of bindings) {
+      const key = workflowId ? 'id:' + workflowId
+        : version.name ? 'name:' + version.name : 'digest:' + version.digest;
+      const group = groups.get(key);
+      if (!group) {
+        groups.set(key, { key, workflowId, current: version, versions: [version] });
+        continue;
+      }
+      group.versions.push(version);
+      if (current || (!workflowId && group.current.retired && !version.retired)) {
+        group.current = version;
+      }
+    }
   }
+  return [...groups.values()].sort((a, b) =>
+    newestFirst(a.current, b.current) || a.key.localeCompare(b.key));
 }
 
-async function loadWorkflows(){
-  const epoch=refreshEpoch;
-  try{
-    const data=await api('/v1/workflow-versions');
-    if(epoch!==refreshEpoch)return;
-    workflowVersions=(data.workflowVersions||[]).slice().sort((a,b)=>
-      (b.createdAt||'').localeCompare(a.createdAt||''));
-    await loadWorkflowPlanPins(epoch);
-    if(epoch!==refreshEpoch)return;
+function activeWorkflowVersions() {
+  const versions = workflowGroups.map(group => group.current).filter(version => !version.retired);
+  return [...new Map(versions.map(version => [version.digest, version])).values()];
+}
+
+openRunWorkflowButton?.addEventListener('click', () =>
+  openWorkflowRunModal(activeWorkflowVersions(), openRunWorkflowButton));
+
+async function loadWorkflows() {
+  const epoch = refreshEpoch;
+  try {
+    const data = await api('/v1/workflow-versions');
+    const retention = await api('/v1/retention?limit=500').catch(() => null);
+    if (epoch !== refreshEpoch) return;
+    workflowGroups = groupWorkflowVersions(data.workflowVersions || []);
+    workflowPlanPins = new Set((retention?.pins || []).filter(p => p.kind === 'plan').map(p => p.id));
     renderWorkflowList();
     connectionOK();
-  }catch(err){
-    if(epoch!==refreshEpoch)return;
-    if(openRunWorkflowButton)openRunWorkflowButton.disabled=true;
-    const el=(document.getElementById('workflowList') as UIElement);
-    if(el)el.innerHTML=renderNotice(`Unable to load workflows: ${err.message??''}`, {error:true});
+  } catch (err) {
+    if (epoch !== refreshEpoch) return;
+    if (openRunWorkflowButton) openRunWorkflowButton.disabled = true;
+    if (workflowList) workflowList.innerHTML = renderNotice(`Unable to load workflows: ${err.message ?? ''}`, { error: true });
+    workflowListMarkup = '';
     connectionError(err);
   }
 }
 
-function renderWorkflowList(){
-  const el=(document.getElementById('workflowList') as UIElement);
-  if(!el)return;
-  const active=activeWorkflowVersions();
-  if(openRunWorkflowButton)openRunWorkflowButton.disabled=!active.length;
-  if(!workflowVersions.length){
-    el.innerHTML=renderEmptyState("No workflows registered", "Workflows are registered automatically when a run is submitted via the coordinator API.");
+function renderWorkflowVersionRow(version: RegisteredWorkflowVersion, historyButton = '', workflowId = '') {
+  const { digest, retired } = version;
+  const name = version.name || workflowId || 'Unnamed';
+  const actions = [historyButton];
+  if (!retired) {
+    actions.unshift(
+      renderViewTemplate('workspace/wf-run-btn', [esc(digest)]),
+      renderViewTemplate('workspace/wf-view-btn', [esc(digest), esc(name)]),
+    );
+  }
+  const pinned = workflowPlanPins.has(digest);
+  actions.push(renderViewTemplate('workspace/wf-pin-btn', [esc(digest), String(!pinned), pinned ? 'Unpin plan' : 'Pin plan']));
+  if (!retired && !version.workflows?.some(binding => binding.current)) {
+    actions.push(renderViewTemplate('workspace/wf-retire-btn', [esc(digest), esc(name)]));
+  }
+  return renderViewTemplate('workspace/workflow-row', [
+    esc(name),
+    esc(workflowId === name ? '' : workflowId),
+    esc(digest),
+    esc(digest.replace(/^sha256:/, '').slice(0, 12)),
+    retired ? renderStatusBadge('cancelled', 'Retired') : renderStatusBadge('succeeded', 'Active'),
+    esc(version.irVersion || '—'),
+    esc(date(version.createdAt)),
+    actions.join(''),
+  ]);
+}
+
+function renderWorkflowList() {
+  if (!workflowList) return;
+  if (openRunWorkflowButton) openRunWorkflowButton.disabled = !activeWorkflowVersions().length;
+  const markup = workflowGroups.length
+    ? renderViewTemplate('workspace/workflow-table', [workflowGroups.map((group, index) => {
+        const previous = group.versions.filter(version => version !== group.current);
+        const id = 'workflow-history-' + index;
+        const button = previous.length ? renderViewTemplate('workspace/wf-history-btn', [
+          esc(group.key), id, String(previous.length),
+        ]) : '';
+        const row = renderWorkflowVersionRow(group.current, button, group.workflowId);
+        const current = renderViewTemplate('workspace/workflow-current', [row]);
+        if (!previous.length) return current;
+        return current + renderViewTemplate('workspace/workflow-history', [
+          id, esc(group.current.name || group.workflowId || 'Unnamed'),
+          previous.map(version => renderWorkflowVersionRow(version)).join(''),
+        ]);
+      }).join('')])
+    : renderEmptyState('No workflows registered', 'Workflows are registered automatically when a run is submitted via the coordinator API.');
+  if (markup === workflowListMarkup) return;
+  workflowListMarkup = markup;
+  workflowList.innerHTML = markup;
+  for (const button of workflowList.querySelectorAll<HTMLButtonElement>('[data-wf-history]')) {
+    if (expandedWorkflowHistory.has(button.dataset.wfHistory)) setWorkflowHistory(button, true);
+  }
+}
+
+function setWorkflowHistory(button: HTMLButtonElement, expanded: boolean) {
+  const history = document.getElementById(button.getAttribute('aria-controls') || '');
+  if (!history) return;
+  history.hidden = !expanded;
+  button.setAttribute('aria-expanded', String(expanded));
+}
+
+workflowList?.addEventListener('click', async event => {
+  const button = (event.target as Element).closest<HTMLButtonElement>('button');
+  if (!button || button.disabled) return;
+  const { wfHistory, wfDigest, wfRun, wfRetire, wfPin, wfName } = button.dataset;
+  if (wfHistory !== undefined) {
+    const expanded = button.getAttribute('aria-expanded') === 'false';
+    setWorkflowHistory(button, expanded);
+    if (expanded) expandedWorkflowHistory.add(wfHistory);
+    else expandedWorkflowHistory.delete(wfHistory);
     return;
   }
-  el.innerHTML=renderViewTemplate("workspace/el-inner-html-tablebox-2", [viewValue(workflowVersions.map(w=>{
-    const digest=w.digest||'';
-    const pinned=digest?workflowPlanPins.has(digest):false;
-  const runBtn=!w.retired&&digest?renderViewTemplate("workspace/wf-run-btn",[viewValue(esc(digest))]):'';
-    const retireBtn=!w.retired&&digest?renderViewTemplate("workspace/wf-retire-btn",[viewValue(esc(digest)),viewValue(esc(w.name||'Unnamed'))]):'';
-    const retentionBtn=workflowRetentionAction(digest,pinned);
-    return renderViewTemplate("workspace/el-inner-html-primary-cell", [
-      viewValue(esc(w.name||'Unnamed')),
-      viewValue(workflowStatusBadge(!!w.retired)),
-      viewValue(esc(w.irVersion||'-')),
-      viewValue(esc(date(w.createdAt))),
-      viewValue(runBtn),
-      viewValue(esc(digest)),
-      viewValue(esc(w.name||'')),
-      viewValue(retireBtn),
-      viewValue(retentionBtn),
-    ]);
-  }).join(''))]);
-  el.querySelectorAll<UIElement>('[data-wf-digest]').forEach(btn=>btn.onclick=()=>openPlanModal(btn.dataset.wfDigest,btn.dataset.wfName));
-  el.querySelectorAll<UIElement>('[data-wf-run]').forEach(btn=>btn.onclick=()=>openWorkflowRunModal(activeWorkflowVersions(),btn,btn.dataset.wfRun));
-  el.querySelectorAll<HTMLButtonElement>('[data-wf-retire]').forEach(btn=>{btn.onclick=async()=>{
-    const digest=btn.dataset.wfRetire;
-    const name=btn.dataset.wfName;
-    if(!digest)return;
-    if(!await openRetireWorkflowModal(name||'this version'))return;
-    await retireWorkflowVersion(digest,name);
-  };});
-  el.querySelectorAll<HTMLButtonElement>('[data-wf-pin]').forEach(btn=>{btn.onclick=async()=>toggleWorkflowPlanPin(btn);});
-}
+  if (wfDigest) return openPlanModal(wfDigest, wfName);
+  if (wfRun) {
+    const versions = activeWorkflowVersions();
+    const selected = workflowGroups.flatMap(group => group.versions).find(version => version.digest === wfRun);
+    if (selected && !versions.some(version => version.digest === wfRun)) versions.push(selected);
+    return openWorkflowRunModal(versions, button, wfRun);
+  }
+  if (wfRetire && await openRetireWorkflowModal(wfName || 'this version')) {
+    return retireWorkflowVersion(wfRetire, wfName, button);
+  }
+  if (wfPin) return toggleWorkflowPlanPin(button);
+});
 
 let retireWorkflowResolve:null|((confirmed:boolean)=>void)=null;
 function openRetireWorkflowModal(name){
@@ -505,8 +577,7 @@ function closeUnpinPlanModal(confirmed){
   unpinPlanResolve=null;
   if(resolve)resolve(confirmed);
 }
-async function retireWorkflowVersion(digest,name){
-  const button=document.querySelector<HTMLButtonElement>(`[data-wf-retire="${CSS.escape(digest)}"]`);
+async function retireWorkflowVersion(digest, name, button: HTMLButtonElement) {
   if(button)button.disabled=true;
   try{
     await api(`/v1/workflow-versions/${encodeURIComponent(digest)}`,{method:'DELETE'});
@@ -523,7 +594,7 @@ async function toggleWorkflowPlanPin(button){
   if(!digest||button.disabled)return;
   if(!pinned){
     const row=button.closest('tr');
-    const name=row?.querySelector('.primary-cell strong')?.textContent?.trim()||digest;
+    const name=row?.querySelector('.workflow-name strong')?.textContent?.trim()||digest;
     if(!await openUnpinPlanModal(name))return;
   }
   button.disabled=true;

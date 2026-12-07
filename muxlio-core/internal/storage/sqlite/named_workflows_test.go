@@ -23,7 +23,7 @@ func TestNamedWorkflowConcurrentPublicationAndReload(t *testing.T) {
 		return s
 	}
 	a, b := open(), open()
-	initial := state.WorkflowPublication{Digest: "initial", Name: "first", PlanJSON: []byte(`{"name":"first"}`)}
+	initial := state.WorkflowPublication{Digest: "initial", Name: "first", PlanJSON: []byte(`{"name":"first","irVersion":"1.0"}`)}
 	first, err := a.PublishWorkflow("flow", 0, initial)
 	if err != nil {
 		t.Fatal(err)
@@ -122,5 +122,16 @@ func TestNamedWorkflowConcurrentPublicationAndReload(t *testing.T) {
 	if err != nil || switched.CurrentDigest != initial.Digest || switched.CurrentRevision != 3 ||
 		!reflect.DeepEqual(switched.Versions, []state.NamedWorkflowVersion{first.Versions[0], winner.Versions[0]}) {
 		t.Fatalf("switch after reload and GC: %+v, %v", switched, err)
+	}
+	versions, err := reloaded.ListWorkflowVersions()
+	if err != nil || len(versions) != 2 {
+		t.Fatalf("registry = %+v, %v", versions, err)
+	}
+	for _, version := range versions {
+		current := version.Digest == initial.Digest
+		expected := []state.WorkflowVersionBinding{{WorkflowID: "flow", Current: current}}
+		if !reflect.DeepEqual(version.Workflows, expected) || (current && version.IRVersion != "1.0") {
+			t.Errorf("unexpected summary: %+v", version)
+		}
 	}
 }

@@ -23,10 +23,10 @@ read its error and latest logs before deciding what to do next.
 
 ## Launch a workflow
 
-Open **Workflows** to see registered Plan IR versions (display name and registration
-time). Use **Run workflow** or a row **Run** action to open the launch dialog.
-Pick a version, edit the JSON input if needed, and select **Start run**. The
-input starts at `{}`.
+Open **Workflows** and select **Run workflow** or a row's **Run** button to
+open the launch dialog. To run an older active version, open **History** and
+select its **Run** button. Confirm the selected version, edit the JSON input if
+needed, and select **Start run**. The input starts at `{}`.
 
 The launch dialog preselects a workspace when it can:
 
@@ -53,13 +53,15 @@ Retired versions do not appear in the launch dialog or row **Run** actions.
 
 ## Manage registered versions
 
-The **Workflows** table lists each registered version with **Active** or **Retired**
-status. The list refreshes when you open the page; there is no separate refresh
-control.
+The **Workflows** table shows one row per workflow with the selected plan's IR
+version and digest. Named workflows show their published current version. Plans
+registered directly are grouped by name and show the newest active version, or
+the newest retired version if none are active. Open **History** to see the other
+registered versions and their actions.
 
 - **Retire** — confirms, then retires the version so new runs cannot pin it.
-  Existing runs are unchanged. Retiring the current digest of a named workflow
-  fails until that workflow points at another version. Requires `workflows:register`.
+  The action is available on active versions that are not current for a named
+  workflow. Requires `workflows:register`.
 - **Pin plan** / **Unpin plan** — adds or removes a retention pin on the plan
   bytes so automatic cleanup keeps them longer. Requires retention API access.
 

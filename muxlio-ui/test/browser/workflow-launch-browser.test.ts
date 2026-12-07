@@ -19,9 +19,36 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
   const unsafe = '"><img src=x onerror=window.workflowInjected=true>';
   const digest = "sha256:" + "a".repeat(64);
   const legacyDigest = "sha256:" + "b".repeat(64);
+  const previousDigest = "sha256:" + "c".repeat(64);
+  const legacyPreviousDigest = "sha256:" + "d".repeat(64);
   const versions = [
-    { digest, name: unsafe, createdAt: "2026-01-02" },
-    { digest: legacyDigest, name: "Second workflow", createdAt: "2026-01-01" },
+    {
+      digest,
+      name: unsafe,
+      irVersion: "1.0",
+      createdAt: "2026-01-02",
+      workflows: [{ workflowId: "fixture", current: true }],
+    },
+    {
+      digest: previousDigest,
+      name: "Earlier published plan",
+      irVersion: "2.0",
+      createdAt: "2026-01-03",
+      workflows: [{ workflowId: "fixture", current: false }],
+    },
+    {
+      digest: legacyDigest,
+      name: "Second workflow",
+      irVersion: "1.0",
+      createdAt: "2026-01-01",
+    },
+    {
+      digest: legacyPreviousDigest,
+      name: "Second workflow",
+      irVersion: "1.0",
+      createdAt: "2026-01-04",
+      retired: true,
+    },
   ];
   const input = '{"n":9007199254740993,"fraction":0.1234567890123456789}';
   const paths = {
@@ -61,6 +88,8 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
     if (req.headers.authorization !== `Bearer ${fixtureToken}`)
       return send({}, 401);
     if (path === paths.versions) return send({ workflowVersions: versions });
+    if (path === paths.versions + "/" + encodeURIComponent(previousDigest))
+      return send(versions[1]);
     if (path === paths.catalog) {
       if (catalog === "denied")
         return send({ message: "Private workspace identity" }, 403);
@@ -159,6 +188,46 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
     );
 
   await page.goto(base + "/workflows");
+  await row.waitFor();
+  const table = page.locator(".workflow-table");
+  assert.equal(await table.getByRole("row").count(), 3);
+  const currentRow = table.getByRole("row").filter({ hasText: unsafe });
+  assert.equal(await currentRow.getByRole("cell", { name: "1.0" }).count(), 1);
+  assert.equal(
+    await currentRow.getByRole("button", { name: "Retire" }).count(),
+    0,
+  );
+  const history = currentRow.getByRole("button", { name: "History 1" });
+  await history.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await history.getAttribute("aria-expanded"), "true");
+  const previousRow = table
+    .getByRole("row")
+    .filter({ hasText: "Earlier published plan" });
+  await previousRow.waitFor();
+  assert.equal(await previousRow.getByRole("cell", { name: "2.0" }).count(), 1);
+  await previousRow.getByRole("button", { name: "View plan" }).click();
+  const plan = page.getByRole("dialog", { name: "Earlier published plan" });
+  await plan.getByText("2.0", { exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  await previousRow.getByRole("button", { name: "Run", exact: true }).click();
+  await dialog.waitFor();
+  assert.equal(await version.inputValue(), previousDigest);
+  await page.keyboard.press("Escape");
+  await history.click();
+  assert.equal(await history.getAttribute("aria-expanded"), "false");
+  assert.equal(await previousRow.count(), 0);
+  const legacyHistory = table
+    .getByRole("row")
+    .filter({ hasText: "Second workflow" })
+    .getByRole("button", { name: "History 1" });
+  await legacyHistory.click();
+  const retiredRow = table.getByRole("row").filter({ hasText: "Retired" });
+  assert.equal(
+    await retiredRow.getByRole("button", { name: "Run", exact: true }).count(),
+    0,
+  );
+  await legacyHistory.click();
   await row.focus();
   await page.keyboard.press("Enter");
   await dialog.waitFor();
@@ -167,6 +236,7 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
     .filter({ hasText: "advertised" })
     .waitFor({ state: "attached" });
   assert.equal(await version.inputValue(), legacyDigest);
+  assert.equal(await version.locator("option").count(), 2);
   assert.match(await version.locator("option").first().textContent(), /<img/);
   assert.equal(
     await version.evaluate((select) => document.activeElement === select),

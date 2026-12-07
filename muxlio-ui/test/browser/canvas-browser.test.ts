@@ -45,6 +45,25 @@ const document = {
         port: "report",
         label: "Full research report",
       },
+      {
+        type: "section",
+        id: "report-section",
+        title: "Report notes",
+        children: [
+          {
+            type: "markdown",
+            id: "report-notes",
+            text: [
+              "## Summary",
+              "This paragraph introduces the report.",
+              "## Evidence",
+              "- First observation\n- Second observation",
+              "## References",
+              "1. https://example.com/" + "long-reference".repeat(12),
+            ].join("\n\n"),
+          },
+        ],
+      },
     ],
   },
 };
@@ -100,6 +119,32 @@ test("standalone canvas URL renders and refreshes with the shared navigation", a
     await page.locator("#canvasRoot h1").textContent(),
     "Research dashboard",
   );
+  const notes = page.locator("#report-notes");
+  assert.deepEqual(
+    await notes
+      .locator(":scope > *")
+      .evaluateAll((blocks) => blocks.map((block) => block.tagName)),
+    ["H2", "P", "H2", "UL", "H2", "OL"],
+  );
+  const assertReportSpacing = async () => {
+    const layout = await notes.evaluate((body) => {
+      const paragraph = body.querySelector("p")!.getBoundingClientRect();
+      const heading = body.querySelectorAll("h2")[1].getBoundingClientRect();
+      return {
+        headingGap: heading.top - paragraph.bottom,
+        listInsets: [...body.querySelectorAll("ul, ol")].map(
+          (list) =>
+            list.firstElementChild!.getBoundingClientRect().left -
+            body.getBoundingClientRect().left,
+        ),
+        overflows: body.scrollWidth > body.clientWidth,
+      };
+    });
+    assert.ok(layout.headingGap > 0);
+    assert.ok(layout.listInsets.every((inset) => inset >= 16));
+    assert.equal(layout.overflows, false);
+  };
+  await assertReportSpacing();
   assert.equal(await page.locator("#workspaceNavigation").isVisible(), true);
   assert.equal(
     await page.locator("#workspaceNavigation #runsNav").getAttribute("href"),
@@ -176,6 +221,7 @@ test("standalone canvas URL renders and refreshes with the shared navigation", a
   await page.locator("#canvasRoot h1").waitFor();
   assert.equal(await page.locator("#canvasRoot").isVisible(), true);
   await page.setViewportSize({ width: 390, height: 844 });
+  await assertReportSpacing();
   await page.locator("#canvasToggleProvenanceBtn").click();
   assert.equal(await page.locator("#canvasRailSlot").isVisible(), true);
   assert.equal(await page.locator("#workspaceNavigation").isVisible(), false);
