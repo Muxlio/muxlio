@@ -24,9 +24,9 @@ read its error and latest logs before deciding what to do next.
 ## Launch a workflow
 
 Open **Workflows** to see registered Plan IR versions (display name and registration
-time). Use **Run workflow** or a row **Run** action to open the launch dialog. Pick
-the version you want, confirm or change the authorized workspace, then edit the
-JSON input, which starts at `{}`.
+time). Use **Run workflow** or a row **Run** action to open the launch dialog.
+Pick a version, edit the JSON input if needed, and select **Start run**. The
+input starts at `{}`.
 
 The launch dialog preselects a workspace when it can:
 
@@ -34,21 +34,20 @@ The launch dialog preselects a workspace when it can:
 - **Several workspaces** — `default` is selected when it appears in the catalog
   (typical single-checkout installs). Otherwise the dialog uses the Run history
   **workspace** filter when that ID is still authorized.
-- **No match** — choose a workspace from the list before preflight.
+- **No match** — choose a workspace or use the workflow or server default.
+
+When the workspace list is unavailable, you can enter a known workspace ID or
+leave it blank to let the coordinator resolve the workspace for the run.
 
 For example, if your workstation and the `sbx` Docker worker both offer Codex,
 choose `localhost` for the host checkout or `sandbox` for the Docker checkout.
 The workflow can use the same `agent/codex` executor in either place. [Host and sandbox example](docker-sandbox.md#choose-a-worker-by-workspace)
 
-Select **Preflight** to validate the plan, workspace binding, and input schema.
-The dialog shows the coordinator's diagnostics and unverified checks. A feasible
-result enables **Start run**. If you change the version, workspace, or input,
-run preflight again. When the coordinator returns a run ID, the dashboard opens
-that run. If a submission response is lost, retry the same version, workspace,
-and JSON in the same dashboard tab to reuse its submission key.
-
-The dialog requires workspace catalog access. If it reports that your
-credential cannot read the catalog, ask the operator for `workspaces:read` access.
+Select **Preflight** if you want to check the plan, workspace binding, input
+schema, and worker availability before starting. The dialog shows diagnostics
+and unverified checks. When the coordinator accepts a submission, the dashboard
+opens the run. If a submission response is lost, retry the same version,
+workspace, and JSON in the same dashboard tab to reuse its submission key.
 
 Retired versions do not appear in the launch dialog or row **Run** actions.
 

@@ -23,7 +23,6 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
     { digest, name: unsafe, createdAt: "2026-01-02" },
     { digest: legacyDigest, name: "Second workflow", createdAt: "2026-01-01" },
   ];
-  const compiled = `{ "digest": "${digest}", "inputSchema": {"maximum":9007199254740993} }`;
   const input = '{"n":9007199254740993,"fraction":0.1234567890123456789}';
   const paths = {
     versions: "/v1/workflow-versions",
@@ -62,12 +61,6 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
     if (req.headers.authorization !== `Bearer ${fixtureToken}`)
       return send({}, 401);
     if (path === paths.versions) return send({ workflowVersions: versions });
-    if (path.startsWith(paths.versions + "/")) {
-      if (versionStatus !== 200)
-        return send({ message: "Missing version" }, versionStatus);
-      res.writeHead(200, { "content-type": "application/json" });
-      return res.end(compiled);
-    }
     if (path === paths.catalog) {
       if (catalog === "denied")
         return send({ message: "Private workspace identity" }, 403);
@@ -98,6 +91,8 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
       });
     }
     if (path === paths.check) {
+      if (versionStatus !== 200)
+        return send({ message: "Missing version" }, versionStatus);
       const { workspaceId, input } = JSON.parse(raw);
       const offline = workspaceId === "offline";
       const wrongInput = input.n === undefined;
@@ -180,7 +175,7 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
   assert.equal(await workspace.inputValue(), "default");
   assert.doesNotMatch(await dialog.innerText(), /private\/fixture checkout/);
   assert.equal(await preflight.isDisabled(), false);
-  assert.equal(await start.isDisabled(), true);
+  assert.equal(await start.isEnabled(), true);
   for (let i = 0; i < 9; i++) {
     await page.keyboard.press("Tab");
     assert.equal(
@@ -218,7 +213,7 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
   await dialog
     .getByText("No available owning worker", { exact: false })
     .waitFor();
-  assert.equal(await start.isDisabled(), true);
+  assert.equal(await start.isEnabled(), true);
   assert.equal(posts().length, 0);
   assert.equal(await dialog.locator("img").count(), 0);
 
@@ -229,13 +224,12 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
   const check = calls.filter(({ url }) => url.pathname === paths.check).at(-1)!;
   assert.equal(
     check.raw,
-    `{"workspaceId":${JSON.stringify(unsafe)},"plan":${compiled},"input":${input}}`,
+    `{"planDigest":"${digest}","workspaceId":${JSON.stringify(unsafe)},"input":${input}}`,
   );
   assert.equal(await start.isEnabled(), true);
   await editor.fill("null");
-  assert.equal(await start.isDisabled(), true);
+  assert.equal(await start.isEnabled(), true);
   await editor.fill(input);
-  await preflight.click();
   await start.click();
   await dialog
     .getByText("This credential cannot start the selected workflow.")
@@ -247,10 +241,9 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
   await dialog
     .getByText("The submission conflicts", { exact: false })
     .waitFor();
-  assert.equal(await start.isDisabled(), true);
+  assert.equal(await start.isEnabled(), true);
 
   submissionStatus = 410;
-  await preflight.click();
   await start.click();
   await dialog
     .getByText("This workflow version is no longer registered", {
@@ -265,21 +258,29 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
 
   catalog = "denied";
   await header.click();
-  await dialog
-    .getByText("This credential cannot read the workspace catalog.")
-    .waitFor();
-  assert.equal(await workspace.isDisabled(), true);
-  assert.equal(await preflight.isDisabled(), true);
+  const manualWorkspace = dialog.getByLabel("Workspace ID (optional)");
+  await manualWorkspace.waitFor();
+  assert.equal(await workspace.isVisible(), false);
+  assert.equal(await preflight.isEnabled(), true);
+  assert.equal(await start.isEnabled(), true);
   assert.doesNotMatch(await dialog.innerText(), /Private workspace identity/);
+  await manualWorkspace.fill("  known-workspace  ");
+  await preflight.click();
+  await dialog.getByText("input.n is required").waitFor();
+  assert.equal(
+    JSON.parse(
+      calls.filter(({ url }) => url.pathname === paths.check).at(-1)!.raw,
+    ).workspaceId,
+    "known-workspace",
+  );
   await page.keyboard.press("Escape");
 
   catalog = "empty";
   await header.click();
   await workspace
-    .locator("option")
-    .filter({ hasText: "No authorized workspaces" })
+    .getByText("Use workflow or server default")
     .waitFor({ state: "attached" });
-  assert.equal(await start.isDisabled(), true);
+  assert.equal(await start.isEnabled(), true);
   await page.keyboard.press("Escape");
 
   catalog = "legacy";
@@ -360,5 +361,24 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
   await page.goto(base + "/runs?workspaceId=default");
   await discovery;
   assert.equal(await page.locator("#workspaceFilter").inputValue(), "default");
+
+  catalog = "denied";
+  await page.goto(base + "/workflows");
+  await header.click();
+  await manualWorkspace.waitFor();
+  const checksBefore = calls.filter(
+    ({ url }) => url.pathname === paths.check,
+  ).length;
+  await start.click();
+  await page.waitForURL("**/runs/confirmed-run");
+  assert.deepEqual(JSON.parse(posts().at(-1)!.raw), {
+    planDigest: digest,
+    workspaceId: "",
+    input: {},
+  });
+  assert.equal(
+    calls.filter(({ url }) => url.pathname === paths.check).length,
+    checksBefore,
+  );
   assert.deepEqual(errors, []);
 });

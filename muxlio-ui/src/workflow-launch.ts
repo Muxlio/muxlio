@@ -134,6 +134,15 @@ const workflowRunVersion = workflowRunDialog.querySelector<HTMLSelectElement>(
 const workflowRunWorkspace = workflowRunDialog.querySelector<HTMLSelectElement>(
   "#runWorkflowWorkspace",
 )!;
+const workflowRunWorkspaceCatalog = workflowRunDialog.querySelector<HTMLElement>(
+  "#runWorkflowWorkspaceCatalog",
+)!;
+const workflowRunWorkspaceManual = workflowRunDialog.querySelector<HTMLElement>(
+  "#runWorkflowWorkspaceManual",
+)!;
+const workflowRunWorkspaceId = workflowRunDialog.querySelector<HTMLInputElement>(
+  "#runWorkflowWorkspaceId",
+)!;
 const workflowRunInput =
   workflowRunDialog.querySelector<HTMLTextAreaElement>("#runWorkflowInput")!;
 const workflowRunInputError = workflowRunDialog.querySelector<HTMLElement>(
@@ -157,7 +166,7 @@ const workflowRunCloseButtons =
 
 let workflowRunSession = 0;
 let workflowRunBusy: "preflight" | "start" | null = null;
-let workflowRunFeasible = false;
+let workflowRunCatalogLoading = false;
 let workflowRunOpener: HTMLElement | null = null;
 const workflowRunKeys = new Map<string, string>();
 
@@ -167,6 +176,12 @@ function setWorkflowRunStatus(message: string, error = false) {
   workflowRunStatus.textContent = message;
 }
 
+function selectedWorkflowRunWorkspace() {
+  return workflowRunWorkspaceManual.hidden
+    ? workflowRunWorkspace.value
+    : workflowRunWorkspaceId.value.trim();
+}
+
 function syncWorkflowRunControls() {
   const { raw, error } = parseWorkflowRunInput(workflowRunInput.value);
   workflowRunInputError.textContent = error ?? "";
@@ -174,14 +189,15 @@ function syncWorkflowRunControls() {
   const busy = workflowRunBusy !== null;
   workflowRunVersion.disabled = busy;
   workflowRunWorkspace.disabled =
-    busy || ![...workflowRunWorkspace.options].some((option) => option.value);
+    busy || workflowRunCatalogLoading;
+  workflowRunWorkspaceId.readOnly = busy;
   workflowRunInput.readOnly = busy;
   const ready =
     !!workflowRunVersion.value &&
-    !!workflowRunWorkspace.value &&
+    !workflowRunCatalogLoading &&
     raw !== undefined;
   workflowRunPreflightButton.disabled = busy || !ready;
-  workflowRunStartButton.disabled = busy || !ready || !workflowRunFeasible;
+  workflowRunStartButton.disabled = busy || !ready;
   workflowRunStartButton.textContent =
     workflowRunBusy === "start" ? "Starting…" : "Start run";
   for (const button of workflowRunCloseButtons)
@@ -189,7 +205,6 @@ function syncWorkflowRunControls() {
 }
 
 function resetWorkflowRunPreflight() {
-  workflowRunFeasible = false;
   workflowRunResult.innerHTML = "";
 }
 
@@ -232,6 +247,10 @@ async function openWorkflowRunModal(
     .map((entry) => workflowRunOption(entry.digest, workflowRunLabel(entry)))
     .join("");
   if (selectedDigest) workflowRunVersion.value = selectedDigest;
+  workflowRunCatalogLoading = true;
+  workflowRunWorkspaceCatalog.hidden = false;
+  workflowRunWorkspaceManual.hidden = true;
+  workflowRunWorkspaceId.value = "";
   workflowRunWorkspace.innerHTML = workflowRunOption("", "Loading workspaces…");
   workflowRunInput.value = "{}";
   resetWorkflowRunPreflight();
@@ -240,10 +259,12 @@ async function openWorkflowRunModal(
   workflowRunDialog.showModal();
   try {
     const workspaces: WorkspaceCatalogEntry[] = [];
+    const signal = AbortSignal.timeout(5000);
     let offset = 0;
     while (true) {
       const response = await workflowRunFetch(
         `/v1/workspaces?limit=100&offset=${offset}`,
+        { signal },
       );
       const page = await response.json();
       if (session !== workflowRunSession) return;
@@ -253,14 +274,8 @@ async function openWorkflowRunModal(
         throw new Error("The workspace catalog returned an invalid page.");
       offset = page.nextOffset;
     }
-    const placeholder =
-      workspaces.length === 0
-        ? workflowRunOption("", "No authorized workspaces")
-        : workspaces.length > 1
-          ? workflowRunOption("", "Select a workspace…")
-          : "";
     workflowRunWorkspace.innerHTML =
-      placeholder +
+      workflowRunOption("", "Use workflow or server default") +
       workspaces
         .map(({ workspaceId, status }) =>
           workflowRunOption(
@@ -271,27 +286,17 @@ async function openWorkflowRunModal(
         .join("");
     const preferred = workflowRunPreferredWorkspaceId(workspaces);
     if (preferred) workflowRunWorkspace.value = preferred;
-  } catch (error) {
+  } catch {
     if (session !== workflowRunSession) return;
-    workflowRunWorkspace.innerHTML = workflowRunOption(
-      "",
-      "Catalog unavailable",
-    );
-    setWorkflowRunStatus(
-      error.status === 403 || error.status === 401
-        ? "This credential cannot read the workspace catalog."
-        : "Could not load the workspace catalog. Reopen the dialog to retry.",
-      true,
-    );
+    workflowRunWorkspaceCatalog.hidden = true;
+    workflowRunWorkspaceManual.hidden = false;
   }
+  workflowRunCatalogLoading = false;
   syncWorkflowRunControls();
 }
 
 function workflowRunRequestError(error, step: "preflight" | "start") {
-  if (
-    error.status === 410 ||
-    (error.status === 404 && (step === "start" || error.versionLookup))
-  ) {
+  if (error.status === 410 || error.status === 404) {
     workflowRunVersion.selectedOptions[0].disabled = true;
     workflowRunVersion.selectedIndex = -1;
     resetWorkflowRunPreflight();
@@ -320,25 +325,17 @@ function workflowRunRequestError(error, step: "preflight" | "start") {
 async function runWorkflowPreflight() {
   if (workflowRunPreflightButton.disabled) return;
   const session = workflowRunSession;
-  const digest = workflowRunVersion.value;
-  const workspace = JSON.stringify(workflowRunWorkspace.value);
+  const digest = JSON.stringify(workflowRunVersion.value);
+  const workspace = JSON.stringify(selectedWorkflowRunWorkspace());
   const { raw } = parseWorkflowRunInput(workflowRunInput.value);
   workflowRunBusy = "preflight";
   resetWorkflowRunPreflight();
   setWorkflowRunStatus("Running preflight…");
   syncWorkflowRunControls();
   try {
-    const response = await workflowRunFetch(
-      `/v1/workflow-versions/${encodeURIComponent(digest)}`,
-      { cache: "no-store" },
-    ).catch((error) => {
-      throw Object.assign(error, { versionLookup: true });
-    });
-    const plan = await response.text();
-    if (session !== workflowRunSession) return;
     const result = await workflowRunPost(
       "/v1/runs/preflight",
-      `{"workspaceId":${workspace},"plan":${plan},"input":${raw}}`,
+      `{"planDigest":${digest},"workspaceId":${workspace},"input":${raw}}`,
     );
     if (session !== workflowRunSession) return;
     if (
@@ -349,7 +346,6 @@ async function runWorkflowPreflight() {
         "The coordinator returned an invalid preflight response.",
       );
     workflowRunResult.innerHTML = renderPreflightPanel(result);
-    workflowRunFeasible = result.feasible;
     setWorkflowRunStatus("");
   } catch (error) {
     if (session === workflowRunSession)
@@ -367,7 +363,7 @@ async function submitWorkflowRun() {
   const session = workflowRunSession;
   const { raw } = parseWorkflowRunInput(workflowRunInput.value);
   const digest = JSON.stringify(workflowRunVersion.value);
-  const workspace = JSON.stringify(workflowRunWorkspace.value);
+  const workspace = JSON.stringify(selectedWorkflowRunWorkspace());
   const body = `{"planDigest":${digest},"workspaceId":${workspace},"input":${raw}}`;
   let key = workflowRunKeys.get(body);
   if (!key) {
@@ -395,6 +391,7 @@ async function submitWorkflowRun() {
       error.status >= 400 &&
       error.status < 500 &&
       error.status !== 408 &&
+      error.status !== 409 &&
       error.status !== 429
     )
       workflowRunKeys.delete(body);
@@ -415,6 +412,7 @@ workflowRunDialog.addEventListener("cancel", (event) => {
 });
 workflowRunVersion.addEventListener("change", workflowRunEdited);
 workflowRunWorkspace.addEventListener("change", workflowRunEdited);
+workflowRunWorkspaceId.addEventListener("input", workflowRunEdited);
 workflowRunInput.addEventListener("input", workflowRunEdited);
 workflowRunPreflightButton.addEventListener("click", runWorkflowPreflight);
 workflowRunStartButton.addEventListener("click", submitWorkflowRun);

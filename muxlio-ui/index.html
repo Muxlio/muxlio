@@ -1082,8 +1082,8 @@
             Unpinning
             <strong id="unpinPlanModalName">this plan</strong> removes protection
             from automatic cleanup. If the version is retired and no runs or
-            named workflows reference it, the coordinator can delete it after the
-            plan cache retention period.
+            named workflows reference it, the coordinator can delete it after
+            the plan cache retention period.
           </p>
           <div class="modal-actions">
             <button class="btn ghost" type="button" id="unpinPlanModalCancel">
@@ -1193,12 +1193,25 @@
           Workflow version
           <select id="runWorkflowVersion" autofocus></select>
         </label>
-        <label>
+        <label id="runWorkflowWorkspaceCatalog">
           Workspace
           <select
             id="runWorkflowWorkspace"
             aria-label="Authorized workspace"
           ></select>
+        </label>
+        <label id="runWorkflowWorkspaceManual" hidden>
+          Workspace ID (optional)
+          <input
+            id="runWorkflowWorkspaceId"
+            type="text"
+            spellcheck="false"
+            placeholder="Use workflow or server default"
+            aria-describedby="runWorkflowWorkspaceHelp"
+          />
+          <span class="subtle" id="runWorkflowWorkspaceHelp">
+            Workspace list unavailable. Enter a workspace ID if needed.
+          </span>
         </label>
         <label>
           Run input (JSON)
