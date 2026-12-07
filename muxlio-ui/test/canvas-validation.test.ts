@@ -150,6 +150,114 @@ test("json component data is inline JSON, not a source reference", () => {
   );
 });
 
+test("Canvas viewer rejects invalid when predicates and effect targets", () => {
+  const control = {
+    type: "search",
+    id: "query",
+    label: "Q",
+    initial: "",
+  };
+  assert.throws(
+    () =>
+      validateCanvasDocument({
+        version: 1,
+        title: "Bad when",
+        controls: { query: control },
+        content: {
+          type: "when",
+          id: "w",
+          when: {},
+          children: [{ type: "text", id: "t", text: "nope" }],
+        },
+      }),
+    /when predicate must include/,
+  );
+  assert.throws(
+    () =>
+      validateCanvasDocument({
+        version: 1,
+        title: "Compound when",
+        controls: { query: control },
+        content: {
+          type: "stack",
+          id: "root",
+          children: [
+            {
+              type: "barChart",
+              id: "chart",
+              categoryField: "k",
+              valueField: "v",
+              data: [{ k: "a", v: 1 }],
+            },
+            {
+              type: "when",
+              id: "w",
+              when: {
+                stateId: "query",
+                chartSelected: "chart",
+              },
+              children: [{ type: "text", id: "t", text: "nope" }],
+            },
+          ],
+        },
+      }),
+    /only one of stateId, chartSelected, or tabActive/,
+  );
+  assert.throws(
+    () =>
+      validateCanvasDocument({
+        version: 1,
+        title: "Bad action",
+        controls: { query: control },
+        content: {
+          type: "action",
+          id: "a",
+          label: "Go",
+          effect: { type: "setState", stateId: "missing", value: "" },
+        },
+      }),
+    /does not exist/,
+  );
+});
+
+test("Canvas viewer rejects data filter without field", () => {
+  assert.throws(
+    () =>
+      validateCanvasDocument({
+        version: 1,
+        title: "Bad filter",
+        content: {
+          type: "table",
+          id: "t",
+          columns: [{ field: "x", label: "X" }],
+          data: {
+            source: "rows",
+            filter: { field: "", equals: "a" },
+          },
+        },
+        sources: { rows: { value: [{ x: "a" }] } },
+      }),
+    /field is required/,
+  );
+});
+
+test("Canvas viewer rejects unsafe link href schemes", () => {
+  assert.throws(
+    () =>
+      validateCanvasDocument({
+        version: 1,
+        title: "Bad link",
+        content: {
+          type: "link",
+          id: "x",
+          label: "Nope",
+          href: "javascript:alert(1)",
+        },
+      }),
+    /http:, https:, or mailto:/,
+  );
+});
+
 test("inline source size matches the coordinator's escaped JSON encoding", () => {
   // JSON.stringify keeps "<" literal; encoding/json writes \u003c (6 bytes).
   const value = "<".repeat(50 * 1024);

@@ -77,6 +77,32 @@
     }
   },
   "$defs": {
+    "dataFilter": {
+      "type": "object",
+      "required": ["field"],
+      "additionalProperties": false,
+      "properties": {
+        "field": {
+          "type": "string",
+          "description": "Object property name to test in each collection element."
+        },
+        "equalsState": {
+          "type": "string",
+          "description": "State key whose current browser-local value must match the field."
+        },
+        "equalsSelectedChart": {
+          "type": "string",
+          "description": "Chart component id whose selected point key must match the field."
+        },
+        "equalsActiveTab": {
+          "type": "string",
+          "description": "Tabs component id; the row field must equal that tabs group's active tab id."
+        },
+        "equals": {
+          "description": "Literal value that the field must equal."
+        }
+      }
+    },
     "dataRef": {
       "type": "object",
       "required": ["source"],
@@ -91,21 +117,113 @@
           "description": "RFC 6901 JSON pointer (e.g. /daily or /metrics/summary)."
         },
         "filter": {
+          "$ref": "#/$defs/dataFilter"
+        },
+        "filters": {
+          "type": "array",
+          "maxItems": 8,
+          "description": "Additional row filters combined with AND (after filter, if present).",
+          "items": {
+            "$ref": "#/$defs/dataFilter"
+          }
+        }
+      }
+    },
+    "canvasEffect": {
+      "oneOf": [
+        {
           "type": "object",
-          "required": ["field"],
+          "required": ["type", "stateId", "value"],
           "additionalProperties": false,
           "properties": {
-            "field": {
+            "type": { "const": "setState" },
+            "stateId": { "type": "string" },
+            "value": {}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "tabs", "tabId"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "selectTab" },
+            "tabs": { "type": "string" },
+            "tabId": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "pageStack", "pageId"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "selectPage" },
+            "pageStack": { "type": "string" },
+            "pageId": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "pageStack"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "backPage" },
+            "pageStack": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "chartId"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "clearChartSelection" },
+            "chartId": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "targetId"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "scrollTo" },
+            "targetId": {
               "type": "string",
-              "description": "Object property name to test in each collection element."
-            },
-            "equalsState": {
-              "type": "string",
-              "description": "State key whose current browser-local value must match the field."
-            },
-            "equals": {
-              "description": "Literal value that the field must equal."
+              "description": "Component id to scroll into view (element with that id)."
             }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "tabs", "tabId"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "focusTab" },
+            "tabs": { "type": "string" },
+            "tabId": { "type": "string" },
+            "scrollToId": {
+              "type": "string",
+              "description": "Optional component id to scroll after activating the tab."
+            }
+          }
+        }
+      ]
+    },
+    "canvasWhen": {
+      "type": "object",
+      "description": "Use exactly one of stateId, chartSelected, or tabActive. equals, notEquals, and truthy apply only with stateId.",
+      "additionalProperties": false,
+      "properties": {
+        "stateId": { "type": "string" },
+        "equals": {},
+        "notEquals": {},
+        "truthy": { "type": "boolean" },
+        "chartSelected": { "type": "string" },
+        "tabActive": {
+          "type": "object",
+          "required": ["tabs", "tabId"],
+          "additionalProperties": false,
+          "properties": {
+            "tabs": { "type": "string" },
+            "tabId": { "type": "string" }
           }
         }
       }
@@ -240,12 +358,49 @@
             "type": { "const": "tabs" },
             "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
             "initial": { "type": "string" },
+            "variant": {
+              "type": "string",
+              "enum": ["inline", "app"],
+              "description": "app uses a full-width sticky tab bar suited to one-page-app layouts."
+            },
+            "sticky": {
+              "type": "boolean",
+              "description": "When true with variant app, keeps the tab bar pinned while scrolling."
+            },
             "tabs": {
               "type": "array",
               "minItems": 1,
               "items": {
                 "type": "object",
                 "required": ["id", "label", "children"],
+                "additionalProperties": false,
+                "properties": {
+                  "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
+                  "label": { "type": "string" },
+                  "children": {
+                    "type": "array",
+                    "items": { "$ref": "#/$defs/node" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "pages"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "pageStack" },
+            "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
+            "initial": { "type": "string" },
+            "showBack": { "type": "boolean" },
+            "pages": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": ["id", "children"],
                 "additionalProperties": false,
                 "properties": {
                   "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
@@ -407,8 +562,59 @@
                 "properties": {
                   "field": { "type": "string" },
                   "label": { "type": "string" },
-                  "kind": { "type": "string", "enum": ["text", "integer", "number", "percent", "date", "badge"] }
+                  "kind": {
+                    "type": "string",
+                    "enum": ["text", "integer", "number", "percent", "date", "badge", "copy", "sparkline", "navigate", "tabNavigate"]
+                  },
+                  "sparkline": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "valueField": {
+                        "type": "string",
+                        "description": "When the cell value is an array of objects, numeric field to plot."
+                      }
+                    }
+                  },
+                  "navigate": {
+                    "type": "object",
+                    "required": ["pageStack"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "pageStack": { "type": "string" },
+                      "pageId": { "type": "string" },
+                      "pageIdField": { "type": "string" }
+                    }
+                  },
+                  "tabNavigate": {
+                    "type": "object",
+                    "required": ["tabs"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "tabs": { "type": "string" },
+                      "tabId": { "type": "string" },
+                      "tabIdField": { "type": "string" }
+                    }
+                  }
                 }
+              }
+            },
+            "rowTabNavigate": {
+              "type": "object",
+              "required": ["tabs", "tabIdField"],
+              "additionalProperties": false,
+              "properties": {
+                "tabs": { "type": "string" },
+                "tabIdField": { "type": "string" }
+              }
+            },
+            "rowNavigate": {
+              "type": "object",
+              "required": ["pageStack", "pageIdField"],
+              "additionalProperties": false,
+              "properties": {
+                "pageStack": { "type": "string" },
+                "pageIdField": { "type": "string" }
               }
             },
             "sortable": { "type": "boolean" },
@@ -467,6 +673,54 @@
         },
         {
           "type": "object",
+          "required": ["type", "id", "xField", "yField"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "lineChart" },
+            "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
+            "title": { "type": "string" },
+            "data": {
+              "oneOf": [
+                { "$ref": "#/$defs/dataRef" },
+                { "type": "array", "items": { "type": "object" } }
+              ]
+            },
+            "xField": { "type": "string" },
+            "yField": { "type": "string" },
+            "xFormat": { "type": "string", "enum": ["text", "number", "date", "datetime"] },
+            "yFormat": { "type": "string", "enum": ["number", "percent", "bytes", "duration"] },
+            "selectedKey": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "label", "tabs", "tabId"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "tabAction" },
+            "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
+            "label": { "type": "string" },
+            "tabs": { "type": "string" },
+            "tabId": { "type": "string" },
+            "variant": { "type": "string", "enum": ["primary", "secondary", "ghost"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "label", "action", "pageStack"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "pageAction" },
+            "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
+            "label": { "type": "string" },
+            "action": { "type": "string", "enum": ["selectPage", "back"] },
+            "pageStack": { "type": "string" },
+            "pageId": { "type": "string" },
+            "variant": { "type": "string", "enum": ["primary", "secondary", "ghost"] }
+          }
+        },
+        {
+          "type": "object",
           "required": ["type", "id", "label", "options"],
           "additionalProperties": false,
           "properties": {
@@ -514,6 +768,142 @@
         },
         {
           "type": "object",
+          "required": ["type", "id", "when", "children"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "when" },
+            "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
+            "when": { "$ref": "#/$defs/canvasWhen" },
+            "children": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/node" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "conditions", "children"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "whenAll" },
+            "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
+            "conditions": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "items": { "$ref": "#/$defs/canvasWhen" }
+            },
+            "children": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/node" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "conditions", "children"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "whenAny" },
+            "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
+            "conditions": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "items": { "$ref": "#/$defs/canvasWhen" }
+            },
+            "children": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/node" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "label", "effect"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "action" },
+            "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
+            "label": { "type": "string" },
+            "variant": { "type": "string", "enum": ["primary", "secondary", "ghost"] },
+            "effect": { "$ref": "#/$defs/canvasEffect" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "actions"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "buttonGroup" },
+            "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
+            "actions": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 12,
+              "items": {
+                "type": "object",
+                "required": ["label", "effect"],
+                "additionalProperties": false,
+                "properties": {
+                  "label": { "type": "string" },
+                  "variant": { "type": "string", "enum": ["primary", "secondary", "ghost"] },
+                  "effect": { "$ref": "#/$defs/canvasEffect" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "data"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "itemList" },
+            "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
+            "title": { "type": "string" },
+            "data": {
+              "oneOf": [
+                { "$ref": "#/$defs/dataRef" },
+                { "type": "array", "items": { "type": "object" } }
+              ]
+            },
+            "titleField": { "type": "string" },
+            "subtitleField": { "type": "string" },
+            "fields": {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "type": "object",
+                "required": ["field", "label"],
+                "additionalProperties": false,
+                "properties": {
+                  "field": { "type": "string" },
+                  "label": { "type": "string" },
+                  "kind": {
+                    "type": "string",
+                    "enum": ["text", "integer", "number", "percent", "date", "badge"]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "value"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "progress" },
+            "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
+            "label": { "type": "string" },
+            "value": { "type": "number" },
+            "max": { "type": "number", "minimum": 1 },
+            "format": { "type": "string", "enum": ["number", "percent"] }
+          }
+        },
+        {
+          "type": "object",
           "required": ["type", "id", "port", "label"],
           "additionalProperties": false,
           "properties": {
@@ -522,6 +912,43 @@
             "port": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
             "label": { "type": "string" },
             "description": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "label", "href"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "link" },
+            "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
+            "label": { "type": "string" },
+            "href": {
+              "type": "string",
+              "minLength": 1,
+              "description": "http:, https:, or mailto: URL only."
+            },
+            "description": { "type": "string" },
+            "variant": {
+              "type": "string",
+              "enum": ["inline", "button"]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "port", "alt"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "image" },
+            "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
+            "port": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_.-]+$",
+              "description": "Sibling output port on the same activation (image MIME)."
+            },
+            "alt": { "type": "string" },
+            "maxWidth": { "type": "integer", "minimum": 32, "maximum": 1200 },
+            "maxHeight": { "type": "integer", "minimum": 32, "maximum": 1200 }
           }
         }
       ]

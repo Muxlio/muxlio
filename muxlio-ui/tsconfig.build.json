@@ -26,6 +26,8 @@
     "src/canvas/source.ts",
     "src/canvas/validate.ts",
     "src/canvas/interactions.ts",
+    "src/canvas/conditions.ts",
+    "src/canvas/effects.ts",
     "src/canvas/registry.ts",
     "src/canvas/render.ts",
     "src/canvas/export.ts",

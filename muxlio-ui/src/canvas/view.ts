@@ -7,6 +7,62 @@ let activeCanvasViewMode: "preview" | "source" = "preview";
 let activeCanvasUnsubscribe: (() => void) | null = null;
 let activeCanvasRawText = "";
 let canvasLoadGeneration = 0;
+const canvasArtifactImageCache = new Map<string, string>();
+const canvasArtifactImageInflight = new Map<string, Promise<string | undefined>>();
+
+function resetCanvasArtifactImageCache(): void {
+  for (const url of canvasArtifactImageCache.values()) {
+    URL.revokeObjectURL(url);
+  }
+  canvasArtifactImageCache.clear();
+  canvasArtifactImageInflight.clear();
+}
+
+function canvasArtifactInflightKey(
+  scopeGen: number,
+  digest: string,
+): string {
+  return scopeGen + ":" + digest;
+}
+
+async function canvasArtifactBlobUrl(
+  digest: string,
+  scopeGen: number,
+): Promise<string | undefined> {
+  if (scopeGen !== canvasLoadGeneration) return undefined;
+  const cached = canvasArtifactImageCache.get(digest);
+  if (cached) return cached;
+  const inflightKey = canvasArtifactInflightKey(scopeGen, digest);
+  let inflight = canvasArtifactImageInflight.get(inflightKey);
+  if (!inflight) {
+    inflight = (async () => {
+      try {
+        const resp = await uiFetch(
+          "/v1/artifacts/" + encodeURIComponent(digest),
+        );
+        if (!resp.ok || scopeGen !== canvasLoadGeneration) return undefined;
+        const blob = await resp.blob();
+        if (scopeGen !== canvasLoadGeneration) return undefined;
+        let url = canvasArtifactImageCache.get(digest);
+        if (!url) {
+          url = URL.createObjectURL(blob);
+          if (scopeGen !== canvasLoadGeneration) {
+            URL.revokeObjectURL(url);
+            return undefined;
+          }
+          canvasArtifactImageCache.set(digest, url);
+        }
+        return url;
+      } catch {
+        return undefined;
+      } finally {
+        canvasArtifactImageInflight.delete(inflightKey);
+      }
+    })();
+    canvasArtifactImageInflight.set(inflightKey, inflight);
+  }
+  return inflight;
+}
 let activeCanvasInfo = {
   runId: "",
   activationId: "",
@@ -172,6 +228,10 @@ function renderCanvasArtifactPage(
   }
 
   attachCanvasDOMListeners(container);
+  const previewRoot = document.getElementById("canvasRoot");
+  if (previewRoot && !previewRoot.hidden) {
+    void hydrateCanvasArtifactImages(previewRoot);
+  }
 }
 
 async function loadCanvasPage(
@@ -185,6 +245,7 @@ async function loadCanvasPage(
   if (!container) return;
 
   const generation = ++canvasLoadGeneration;
+  resetCanvasArtifactImageCache();
   activeCanvasDoc = null;
   activeCanvasStore = null;
   activeCanvasContext = null;
@@ -455,6 +516,8 @@ async function loadCanvasPage(
         activeTabsState: activeCanvasStore.activeTabs,
         selectedPointState: activeCanvasStore.selectedPoints,
         collapsedSections: activeCanvasStore.collapsedSections,
+        activePagesState: activeCanvasStore.activePages,
+        pageHistoryState: activeCanvasStore.pageHistory,
       };
       activeCanvasContext = rendererCtx;
 
@@ -504,6 +567,14 @@ async function loadCanvasPage(
         return;
       const rootEl = document.getElementById("canvasRoot");
       if (!rootEl) return;
+      activeCanvasContext.state = activeCanvasStore.state;
+      activeCanvasContext.activeTabsState = activeCanvasStore.activeTabs;
+      activeCanvasContext.selectedPointState = activeCanvasStore.selectedPoints;
+      activeCanvasContext.activePagesState = activeCanvasStore.activePages;
+      activeCanvasContext.pageHistoryState = activeCanvasStore.pageHistory;
+      activeCanvasContext.tableSortState = activeCanvasStore.tableSort;
+      activeCanvasContext.tablePageState = activeCanvasStore.tablePages;
+      activeCanvasContext.collapsedSections = activeCanvasStore.collapsedSections;
       const scrollY = rootEl.scrollTop;
       const rootHtml = renderCanvasDocumentBody(
         activeCanvasDoc,
@@ -525,6 +596,7 @@ async function loadCanvasPage(
             }
           : null;
       rootEl.innerHTML = rootHtml;
+      void hydrateCanvasArtifactImages(rootEl);
       if (focusId || focusControl) {
         const replacement = focusControl
           ? Array.from(
@@ -552,6 +624,121 @@ async function loadCanvasPage(
   }
 }
 
+function scrollCanvasToId(componentId: string): void {
+  if (!componentId) return;
+  const el =
+    document.getElementById(componentId) ||
+    document.getElementById("ctrl-" + componentId);
+  el?.scrollIntoView({
+    behavior: "smooth",
+    block: "start",
+  });
+}
+
+async function hydrateCanvasArtifactImages(root: HTMLElement): Promise<void> {
+  const scopeGen = canvasLoadGeneration;
+  const imgs = root.querySelectorAll<HTMLImageElement>(
+    "img.canvas-artifact-image[data-artifact-digest]",
+  );
+  const pending: Promise<void>[] = [];
+  for (const img of imgs) {
+    const digest = img.dataset.artifactDigest;
+    if (!digest) continue;
+    const known = canvasArtifactImageCache.get(digest);
+    if (known) {
+      if (img.src !== known) img.src = known;
+      continue;
+    }
+    pending.push(
+      (async () => {
+        const url = await canvasArtifactBlobUrl(digest, scopeGen);
+        if (url && scopeGen === canvasLoadGeneration) img.src = url;
+      })(),
+    );
+  }
+  if (pending.length) await Promise.all(pending);
+}
+
+const CANVAS_ARTIFACT_PLACEHOLDER_SRC =
+  "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
+function canvasPdfRasterDataUrl(src: string): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const probe = new Image();
+    probe.onload = () => {
+      try {
+        const canvas = document.createElement("canvas");
+        const w = probe.naturalWidth || 1;
+        const h = probe.naturalHeight || 1;
+        if (w <= 1 && h <= 1 && src === CANVAS_ARTIFACT_PLACEHOLDER_SRC) {
+          resolve(undefined);
+          return;
+        }
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(undefined);
+          return;
+        }
+        ctx.drawImage(probe, 0, 0);
+        resolve(canvas.toDataURL("image/jpeg", 0.92));
+      } catch {
+        resolve(undefined);
+      }
+    };
+    probe.onerror = () => resolve(undefined);
+    probe.src = src;
+  });
+}
+
+async function canvasPdfResolveImageSrc(
+  img: HTMLImageElement,
+): Promise<string | undefined> {
+  let src = img.getAttribute("src") || "";
+  const digest = img.dataset.artifactDigest;
+  if (
+    digest &&
+    (!src ||
+      src === CANVAS_ARTIFACT_PLACEHOLDER_SRC ||
+      src.startsWith("data:image/gif"))
+  ) {
+    const cached = canvasArtifactImageCache.get(digest);
+    if (cached) src = cached;
+  }
+  if (!src || src === CANVAS_ARTIFACT_PLACEHOLDER_SRC) return undefined;
+  if (src.startsWith("blob:")) {
+    try {
+      const blob = await fetch(src).then((r) => r.blob());
+      src = await canvasBlobDataURL(blob);
+    } catch {
+      return undefined;
+    }
+  }
+  if (src.startsWith("data:image/jpeg") || src.startsWith("data:image/png")) {
+    return src;
+  }
+  return canvasPdfRasterDataUrl(src);
+}
+
+function canvasPdfRemoveImage(img: HTMLImageElement): void {
+  const figure = img.closest("figure.canvas-image");
+  if (figure) figure.remove();
+  else img.remove();
+}
+
+async function canvasPdfInlineArtifactImages(copy: HTMLElement): Promise<void> {
+  for (const img of copy.querySelectorAll<HTMLImageElement>("img")) {
+    const pdfSrc = await canvasPdfResolveImageSrc(img);
+    if (pdfSrc) {
+      img.src = pdfSrc;
+      img.removeAttribute("data-artifact-digest");
+    } else {
+      canvasPdfRemoveImage(img);
+    }
+  }
+}
+
 function attachCanvasDOMListeners(root: HTMLElement): void {
   // Mode toggles
   const btnPrev = document.getElementById("canvasModePreview");
@@ -569,7 +756,10 @@ function attachCanvasDOMListeners(root: HTMLElement): void {
       btnSrc.tabIndex = -1;
       const r = document.getElementById("canvasRoot");
       const s = document.getElementById("canvasSourceView");
-      if (r) r.hidden = false;
+      if (r) {
+        r.hidden = false;
+        void hydrateCanvasArtifactImages(r);
+      }
       if (s) s.hidden = true;
     };
     btnSrc.onclick = () => {
@@ -693,70 +883,133 @@ function attachCanvasDOMListeners(root: HTMLElement): void {
     };
   }
 
-  // Delegated Canvas content events
+  // Delegated Canvas content events (nearest data-canvas-action wins over row wrappers).
   root.onclick = (e) => {
     if (!activeCanvasStore) return;
     const target = e.target as HTMLElement | null;
     if (!target) return;
 
-    // Tabs
-    const tabBtn = target.closest<HTMLElement>("[data-canvas-action='tab']");
-    if (tabBtn) {
-      const ownerId = tabBtn.dataset.canvasOwner;
-      const tabId = tabBtn.dataset.canvasTarget;
-      if (ownerId && tabId) {
-        activeCanvasStore.dispatch({
-          type: "selectTab",
-          componentId: ownerId,
-          tabId,
-        });
-      }
-      return;
-    }
+    const actionEl = target.closest<HTMLElement>("[data-canvas-action]");
+    if (!actionEl) return;
 
-    // Table sort
-    const sortTh = target.closest<HTMLElement>("[data-canvas-action='sort']");
-    if (sortTh) {
-      const ownerId = sortTh.dataset.canvasOwner;
-      const field = sortTh.dataset.canvasField;
-      if (ownerId && field) {
-        activeCanvasStore.dispatch({
-          type: "sortTable",
-          componentId: ownerId,
-          field,
-        });
+    switch (actionEl.dataset.canvasAction) {
+      case "tab": {
+        const ownerId = actionEl.dataset.canvasOwner;
+        const tabId = actionEl.dataset.canvasTarget;
+        if (ownerId && tabId) {
+          activeCanvasStore.dispatch({
+            type: "selectTab",
+            componentId: ownerId,
+            tabId,
+          });
+        }
+        break;
       }
-      return;
-    }
-
-    // Table page
-    const pageBtn = target.closest<HTMLElement>("[data-canvas-action='page']");
-    if (pageBtn) {
-      const ownerId = pageBtn.dataset.canvasOwner;
-      const pageStr = pageBtn.dataset.canvasPage;
-      if (ownerId && pageStr) {
-        activeCanvasStore.dispatch({
-          type: "setPage",
-          componentId: ownerId,
-          page: Number(pageStr),
-        });
+      case "sort": {
+        const ownerId = actionEl.dataset.canvasOwner;
+        const field = actionEl.dataset.canvasField;
+        if (ownerId && field) {
+          activeCanvasStore.dispatch({
+            type: "sortTable",
+            componentId: ownerId,
+            field,
+          });
+        }
+        break;
       }
-      return;
-    }
-
-    // Bar chart point selection
-    const barItem = target.closest<HTMLElement>("[data-canvas-action='point']");
-    if (barItem) {
-      const ownerId = barItem.dataset.canvasOwner;
-      const key = barItem.dataset.canvasKey;
-      if (ownerId && key !== undefined) {
-        activeCanvasStore.dispatch({
-          type: "selectChartPoint",
-          componentId: ownerId,
-          key,
-        });
+      case "page": {
+        const ownerId = actionEl.dataset.canvasOwner;
+        const pageStr = actionEl.dataset.canvasPage;
+        if (ownerId && pageStr) {
+          activeCanvasStore.dispatch({
+            type: "setPage",
+            componentId: ownerId,
+            page: Number(pageStr),
+          });
+        }
+        break;
       }
-      return;
+      case "point": {
+        const ownerId = actionEl.dataset.canvasOwner;
+        const key = actionEl.dataset.canvasKey;
+        if (ownerId && key !== undefined) {
+          activeCanvasStore.dispatch({
+            type: "selectChartPoint",
+            componentId: ownerId,
+            key,
+          });
+        }
+        break;
+      }
+      case "setState": {
+        const stateId = actionEl.dataset.canvasStateId;
+        const raw = actionEl.dataset.canvasStateValue;
+        if (!stateId || raw === undefined) break;
+        let value: CanvasStateValue = raw;
+        try {
+          value = JSON.parse(raw) as CanvasStateValue;
+        } catch {
+          value = raw;
+        }
+        activeCanvasStore.dispatch({ type: "setState", stateId, value });
+        break;
+      }
+      case "scrollTo":
+        scrollCanvasToId(actionEl.dataset.canvasTarget || "");
+        break;
+      case "focusTab": {
+        const ownerId = actionEl.dataset.canvasOwner;
+        const tabId = actionEl.dataset.canvasTarget;
+        if (ownerId && tabId) {
+          activeCanvasStore.dispatch({
+            type: "selectTab",
+            componentId: ownerId,
+            tabId,
+          });
+          requestAnimationFrame(() => {
+            document
+              .getElementById("panel-" + ownerId + "-" + tabId)
+              ?.scrollIntoView({ behavior: "smooth", block: "start" });
+            const after = actionEl.dataset.canvasScrollTo;
+            if (after) scrollCanvasToId(after);
+          });
+        }
+        break;
+      }
+      case "copy": {
+        const text = actionEl.dataset.canvasCopy ?? "";
+        if (text) void navigator.clipboard?.writeText(text);
+        break;
+      }
+      case "clearChart": {
+        const chartId = actionEl.dataset.canvasOwner;
+        if (chartId) {
+          activeCanvasStore.dispatch({
+            type: "clearChartSelection",
+            componentId: chartId,
+          });
+        }
+        break;
+      }
+      case "backPage": {
+        const stackId = actionEl.dataset.canvasPageStack;
+        if (stackId) {
+          activeCanvasStore.dispatch({ type: "backPage", pageStackId: stackId });
+        }
+        break;
+      }
+      case "selectPage": {
+        const stackId = actionEl.dataset.canvasPageStack;
+        const pageId = actionEl.dataset.canvasPageId;
+        if (stackId && pageId) {
+          activeCanvasStore.dispatch({
+            type: "selectPage",
+            pageStackId: stackId,
+            pageId,
+          });
+        }
+        break;
+      }
     }
   };
 

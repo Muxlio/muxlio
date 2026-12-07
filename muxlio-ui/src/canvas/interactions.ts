@@ -8,6 +8,10 @@ class CanvasInteractionStore {
   tablePages = new Map<string, number>();
   selectedPoints = new Map<string, string>();
   collapsedSections = new Set<string>();
+  activePages = new Map<string, string>();
+  pageHistory = new Map<string, string[]>();
+  private tabIdsByComponent = new Map<string, Set<string>>();
+  private pageIdsByStack = new Map<string, Set<string>>();
   listeners: Array<() => void> = [];
 
   constructor(doc?: CanvasDocument) {
@@ -24,6 +28,10 @@ class CanvasInteractionStore {
     this.tablePages.clear();
     this.selectedPoints.clear();
     this.collapsedSections.clear();
+    this.activePages.clear();
+    this.pageHistory.clear();
+    this.tabIdsByComponent.clear();
+    this.pageIdsByStack.clear();
 
     // A select without `initial` displays its first option, so filters must
     // start from that option too.
@@ -46,13 +54,35 @@ class CanvasInteractionStore {
       } else if (node.type === "tabs") {
         const tn = node as CanvasTabsNode;
         const tabs = tn.tabs || [];
+        this.tabIdsByComponent.set(
+          node.id,
+          new Set(tabs.map((tab) => tab.id)),
+        );
         const initial = tabs.find((tab) => tab.id === tn.initial) || tabs[0];
         if (initial) this.activeTabs.set(node.id, initial.id);
+      } else if (
+        node.type === "barChart" ||
+        node.type === "lineChart"
+      ) {
+        const chart = node as CanvasBarChartNode | CanvasLineChartNode;
+        if (chart.selectedKey) {
+          this.selectedPoints.set(node.id, chart.selectedKey);
+        }
       } else if (node.type === "section") {
         const sn = node as CanvasSectionNode;
         if (sn.collapsed) {
           this.collapsedSections.add(node.id);
         }
+      } else if (node.type === "pageStack") {
+        const ps = node as CanvasPageStackNode;
+        const pages = ps.pages || [];
+        this.pageIdsByStack.set(
+          node.id,
+          new Set(pages.map((page) => page.id)),
+        );
+        const initial =
+          pages.find((p) => p.id === ps.initial)?.id || pages[0]?.id;
+        if (initial) this.activePages.set(node.id, initial);
       }
 
       if ("children" in node && Array.isArray((node as any).children)) {
@@ -64,6 +94,15 @@ class CanvasInteractionStore {
         for (const tab of (node as any).tabs) {
           if (Array.isArray(tab.children)) {
             for (const child of tab.children) {
+              walk(child);
+            }
+          }
+        }
+      }
+      if ("pages" in node && Array.isArray((node as any).pages)) {
+        for (const page of (node as any).pages) {
+          if (Array.isArray(page.children)) {
+            for (const child of page.children) {
               walk(child);
             }
           }
@@ -97,10 +136,16 @@ class CanvasInteractionStore {
         this.notify();
         break;
 
-      case "selectTab":
-        this.activeTabs.set(event.componentId, event.tabId);
+      case "selectTab": {
+        let tabId = event.tabId;
+        const allowed = this.tabIdsByComponent.get(event.componentId);
+        if (allowed && allowed.size > 0 && !allowed.has(tabId)) {
+          tabId = [...allowed][0];
+        }
+        this.activeTabs.set(event.componentId, tabId);
         this.notify();
         break;
+      }
 
       case "sortTable": {
         const current = this.tableSort.get(event.componentId);
@@ -147,6 +192,40 @@ class CanvasInteractionStore {
         this.notify();
         break;
       }
+
+      case "selectPage": {
+        let pageId = event.pageId;
+        const allowed = this.pageIdsByStack.get(event.pageStackId);
+        if (allowed && allowed.size > 0 && !allowed.has(pageId)) {
+          pageId = [...allowed][0];
+        }
+        const current = this.activePages.get(event.pageStackId);
+        const push = event.pushHistory !== false;
+        const currentOk =
+          !allowed || allowed.size === 0 || allowed.has(current);
+        if (push && current && currentOk && current !== pageId) {
+          const hist = this.pageHistory.get(event.pageStackId) || [];
+          this.pageHistory.set(event.pageStackId, [...hist, current]);
+        }
+        this.activePages.set(event.pageStackId, pageId);
+        this.notify();
+        break;
+      }
+
+      case "backPage": {
+        const hist = this.pageHistory.get(event.pageStackId) || [];
+        if (hist.length === 0) break;
+        const prev = hist[hist.length - 1];
+        this.pageHistory.set(event.pageStackId, hist.slice(0, -1));
+        this.activePages.set(event.pageStackId, prev);
+        this.notify();
+        break;
+      }
+
+      case "clearChartSelection":
+        this.selectedPoints.delete(event.componentId);
+        this.notify();
+        break;
     }
   }
 }

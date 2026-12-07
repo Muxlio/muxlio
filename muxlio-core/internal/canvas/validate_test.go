@@ -106,9 +106,81 @@ func TestValidateAllCatalogExamples(t *testing.T) {
 			"content": spec.Example,
 		}
 		// If example uses data source, declare it
-		if spec.Type == "table" || spec.Type == "barChart" || spec.Type == "json" {
+		if spec.Type == "table" || spec.Type == "barChart" || spec.Type == "lineChart" || spec.Type == "json" {
 			doc["sources"] = map[string]any{
 				"observations": map[string]any{"artifactPort": "metrics"},
+			}
+		}
+		if spec.Type == "pageAction" {
+			doc["content"] = map[string]any{
+				"type": "stack",
+				"id":   "root",
+				"children": []any{
+					map[string]any{
+						"type":    "pageStack",
+						"id":      "mainPages",
+						"initial": "overview",
+						"pages": []any{
+							map[string]any{"id": "overview", "label": "Overview", "children": []any{}},
+							map[string]any{"id": "detail", "label": "Detail", "children": []any{}},
+						},
+					},
+					spec.Example,
+				},
+			}
+		}
+		if spec.Type == "when" || spec.Type == "whenAll" || spec.Type == "whenAny" || spec.Type == "action" || spec.Type == "buttonGroup" {
+			doc["controls"] = map[string]any{
+				"searchFilter": map[string]any{
+					"type":  "search",
+					"id":    "searchFilter",
+					"label": "Search",
+				},
+				"periodFilter": map[string]any{
+					"type":    "select",
+					"id":      "periodFilter",
+					"label":   "Period",
+					"initial": "7d",
+					"options": []any{
+						map[string]any{"value": "7d", "label": "7d"},
+						map[string]any{"value": "30d", "label": "30d"},
+					},
+				},
+			}
+		}
+		if spec.Type == "whenAny" {
+			doc["content"] = map[string]any{
+				"type": "stack",
+				"id":   "root",
+				"children": []any{
+					map[string]any{
+						"type":          "barChart",
+						"id":            "volume",
+						"title":         "Volume",
+						"categoryField": "day",
+						"valueField":    "runs",
+						"data":          []any{map[string]any{"day": "Mon", "runs": 1}},
+					},
+					spec.Example,
+				},
+			}
+		}
+		if spec.Type == "tabAction" {
+			doc["content"] = map[string]any{
+				"type": "stack",
+				"id":   "root",
+				"children": []any{
+					map[string]any{
+						"type":    "tabs",
+						"id":      "mainTabs",
+						"initial": "overview",
+						"tabs": []any{
+							map[string]any{"id": "overview", "label": "Overview", "children": []any{}},
+							map[string]any{"id": "details", "label": "Details", "children": []any{}},
+						},
+					},
+					spec.Example,
+				},
 			}
 		}
 		bytes, err := json.Marshal(doc)
@@ -189,6 +261,39 @@ func TestValidateRejectsExcessiveJSONNesting(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsEmptyWhenPredicate(t *testing.T) {
+	doc := `{"version":1,"title":"When","controls":{"q":{"type":"search","id":"q","label":"Q"}},"content":{"type":"when","id":"w","when":{},"children":[{"type":"text","id":"t","text":"x"}]}}`
+	_, err := Validate([]byte(doc))
+	if err == nil {
+		t.Fatal("expected error for empty when predicate, got nil")
+	}
+	if !strings.Contains(err.Error(), "when predicate must include") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+func TestValidateRejectsFilterWithoutField(t *testing.T) {
+	doc := `{"version":1,"title":"F","sources":{"rows":{"value":[{"x":"a"}]}},"content":{"type":"table","id":"t","columns":[{"field":"x","label":"X"}],"data":{"source":"rows","filter":{"field":"","equals":"a"}}}}`
+	_, err := Validate([]byte(doc))
+	if err == nil {
+		t.Fatal("expected error for empty filter field, got nil")
+	}
+	if !strings.Contains(err.Error(), "filter field is required") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+func TestValidateRejectsCompoundWhenPredicate(t *testing.T) {
+	doc := `{"version":1,"title":"When","controls":{"q":{"type":"search","id":"q","label":"Q"}},"content":{"type":"stack","id":"root","children":[{"type":"barChart","id":"chart","categoryField":"k","valueField":"v","data":[{"k":"a","v":1}]},{"type":"when","id":"w","when":{"stateId":"q","chartSelected":"chart"},"children":[{"type":"text","id":"t","text":"x"}]}]}}`
+	_, err := Validate([]byte(doc))
+	if err == nil {
+		t.Fatal("expected error for compound when predicate, got nil")
+	}
+	if !strings.Contains(err.Error(), "only one of stateId, chartSelected, or tabActive") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
 func TestValidateRejectsUndeclaredEqualsState(t *testing.T) {
 	doc := strings.Replace(illustrativeDocument, `"equalsState": "period"`, `"equalsState": "nonexistent"`, 1)
 	_, err := Validate([]byte(doc))
@@ -261,10 +366,26 @@ func TestValidateRejectsExcessiveDepth(t *testing.T) {
 	}
 }
 
+func schemaCanvasNodeTypeCount(t *testing.T) int {
+	t.Helper()
+	var schema struct {
+		Defs struct {
+			Node struct {
+				AnyOf []json.RawMessage `json:"anyOf"`
+			} `json:"node"`
+		} `json:"$defs"`
+	}
+	if err := json.Unmarshal(schemaV1Bytes, &schema); err != nil {
+		t.Fatalf("schema: %v", err)
+	}
+	return len(schema.Defs.Node.AnyOf)
+}
+
 func TestCatalogAndGetComponent(t *testing.T) {
 	cat := Catalog()
-	if len(cat) != 23 {
-		t.Fatalf("expected 23 components in catalog, got %d", len(cat))
+	schemaTypes := schemaCanvasNodeTypeCount(t)
+	if len(cat) != schemaTypes {
+		t.Fatalf("catalog has %d components, schema defines %d node types", len(cat), schemaTypes)
 	}
 	spec, err := GetComponent("table")
 	if err != nil {

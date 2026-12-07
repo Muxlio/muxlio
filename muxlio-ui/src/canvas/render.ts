@@ -55,6 +55,40 @@ function renderCanvasNode(
       return renderCanvasSection(node as CanvasSectionNode, context, renderChild);
     case "tabs":
       return renderCanvasTabs(node as CanvasTabsNode, context, renderChild);
+    case "tabAction":
+      return renderCanvasTabAction(node as CanvasTabActionNode);
+    case "when":
+      return renderCanvasWhen(node as CanvasWhenNode, context, renderChild);
+    case "whenAll":
+      return renderCanvasWhenCombinator(
+        node as CanvasWhenCombinatorNode,
+        "all",
+        context,
+        renderChild,
+      );
+    case "whenAny":
+      return renderCanvasWhenCombinator(
+        node as CanvasWhenCombinatorNode,
+        "any",
+        context,
+        renderChild,
+      );
+    case "action":
+      return renderCanvasAction(node as CanvasActionNode);
+    case "buttonGroup":
+      return renderCanvasButtonGroup(node as CanvasButtonGroupNode);
+    case "itemList":
+      return renderCanvasItemList(node as CanvasItemListNode, context);
+    case "progress":
+      return renderCanvasProgress(node as CanvasProgressNode);
+    case "pageStack":
+      return renderCanvasPageStack(
+        node as CanvasPageStackNode,
+        context,
+        renderChild,
+      );
+    case "pageAction":
+      return renderCanvasPageAction(node as CanvasPageActionNode);
     case "divider":
       return renderCanvasDivider(node as CanvasDividerNode);
     case "heading":
@@ -83,6 +117,8 @@ function renderCanvasNode(
       return renderCanvasBarChart(node as CanvasBarChartNode, context);
     case "sparkline":
       return renderCanvasSparkline(node as CanvasSparklineNode, context);
+    case "lineChart":
+      return renderCanvasLineChart(node as CanvasLineChartNode, context);
     case "select":
       return renderCanvasSelect(node as CanvasControlSelect, context);
     case "toggle":
@@ -91,6 +127,10 @@ function renderCanvasNode(
       return renderCanvasSearch(node as CanvasControlSearch, context);
     case "artifactLink":
       return renderCanvasArtifactLink(node as CanvasArtifactLinkNode, context);
+    case "link":
+      return renderCanvasLink(node as CanvasLinkNode);
+    case "image":
+      return renderCanvasImage(node as CanvasImageNode, context);
     default: {
       const anyNode = node as any;
       return componentBody(

@@ -271,6 +271,8 @@ test("Canvas viewer loads real API shapes and preserves working interactions", a
           "source",
           "validate",
           "interactions",
+          "conditions",
+          "effects",
           "registry",
           "render",
           "export",
@@ -333,6 +335,104 @@ test("Canvas viewer loads real API shapes and preserves working interactions", a
         await search.evaluate((el: HTMLInputElement) => el.selectionStart),
         5,
       );
+    },
+  );
+
+  await t.test(
+    "app tabs, buttonGroup setState, and filtered table update locally",
+    async () => {
+      const spaDocument = {
+        version: 1,
+        title: "SPA filters",
+        sources: {
+          metrics: {
+            value: {
+              rows: [
+                { period: "7d", label: "Alpha" },
+                { period: "30d", label: "Beta" },
+              ],
+            },
+          },
+        },
+        content: {
+          type: "stack",
+          id: "root",
+          children: [
+            {
+              type: "select",
+              id: "period",
+              label: "Period",
+              initial: "7d",
+              options: [
+                { value: "7d", label: "7 days" },
+                { value: "30d", label: "30 days" },
+              ],
+            },
+            {
+              type: "buttonGroup",
+              id: "quick",
+              actions: [
+                {
+                  label: "30 days",
+                  effect: {
+                    type: "setState",
+                    stateId: "period",
+                    value: "30d",
+                  },
+                },
+              ],
+            },
+            {
+              type: "tabs",
+              id: "mainTabs",
+              variant: "app",
+              sticky: true,
+              initial: "data",
+              tabs: [
+                {
+                  id: "data",
+                  label: "Data",
+                  children: [
+                    {
+                      type: "table",
+                      id: "rows",
+                      data: {
+                        source: "metrics",
+                        pointer: "/rows",
+                        filter: { field: "period", equalsState: "period" },
+                      },
+                      columns: [{ field: "label", label: "Label" }],
+                    },
+                  ],
+                },
+                {
+                  id: "other",
+                  label: "Other",
+                  children: [
+                    { type: "text", id: "note", text: "Other tab panel" },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      };
+      const page = await makePage({ document: spaDocument });
+      await page.evaluate("loadCanvasPage('run','act','canvas')");
+      assert.match(await page.locator("#rows").innerText(), /Alpha/);
+      assert.doesNotMatch(await page.locator("#rows").innerText(), /Beta/);
+      assert.equal(
+        await page.locator(".canvas-tabs--app").count(),
+        1,
+      );
+      await page.locator("#quick button").click();
+      await page.locator("#rows").waitFor();
+      assert.match(await page.locator("#rows").innerText(), /Beta/);
+      assert.doesNotMatch(await page.locator("#rows").innerText(), /Alpha/);
+      await page.locator("#btn-mainTabs-other").click();
+      assert.match(await page.locator("#canvasRoot").innerText(), /Other tab panel/);
+      await page.locator("#btn-mainTabs-data").click();
+      assert.match(await page.locator("#rows").innerText(), /Beta/);
     },
   );
 

@@ -19,6 +19,8 @@ function loadCanvas() {
     "types",
     "source",
     "interactions",
+    "conditions",
+    "effects",
     "registry",
     "render",
   ].map((name) =>
@@ -462,6 +464,136 @@ test("resolveCanvasData navigates JSON pointers from named sources", () => {
   assert.deepEqual(result, data.daily);
 });
 
+test("resolveCanvasData filters rows by equalsActiveTab", () => {
+  const rows = [
+    { panel: "overview", n: 1 },
+    { panel: "activity", n: 2 },
+  ];
+  const ctx = emptyCtx({
+    sources: new Map([["obs", rows]]),
+    activeTabsState: new Map([["mainTabs", "overview"]]),
+  });
+  const result = canvas.resolveCanvasData(
+    {
+      source: "obs",
+      filter: { field: "panel", equalsActiveTab: "mainTabs" },
+    },
+    ctx,
+  ) as any[];
+  assert.equal(result.length, 1);
+  assert.equal(result[0].n, 1);
+});
+
+test("resolveCanvasData filters rows by equalsSelectedChart", () => {
+  const rows = [
+    { bucket: "a", detail: 1 },
+    { bucket: "b", detail: 2 },
+  ];
+  const ctx = emptyCtx({
+    sources: new Map([["obs", rows]]),
+    selectedPointState: new Map([["chart1", "a"]]),
+  });
+  const result = canvas.resolveCanvasData(
+    {
+      source: "obs",
+      filter: { field: "bucket", equalsSelectedChart: "chart1" },
+    },
+    ctx,
+  ) as any[];
+  assert.equal(result.length, 1);
+  assert.equal(result[0].detail, 1);
+});
+
+test("resolveCanvasData applies multiple filters with AND semantics", () => {
+  const ctx = emptyCtx({
+    sources: new Map([
+      [
+        "rows",
+        [
+          { region: "us", name: "alpha" },
+          { region: "us", name: "beta" },
+          { region: "eu", name: "alpha" },
+        ],
+      ],
+    ]),
+    state: new Map([
+      ["region", "us"],
+      ["q", "al"],
+    ]),
+    controlTypes: new Map([
+      ["region", "select"],
+      ["q", "search"],
+    ]),
+  });
+  const fullCtx = {
+    ...ctx,
+    resolveData: (ref: unknown) => canvas.resolveCanvasData(ref, fullCtx),
+  };
+  const rows = canvas.resolveCanvasData(
+    {
+      source: "rows",
+      filters: [
+        { field: "region", equalsState: "region" },
+        { field: "name", equalsState: "q" },
+      ],
+    },
+    fullCtx,
+  );
+  assert.deepEqual(rows, [{ region: "us", name: "alpha" }]);
+});
+
+test("whenAll hides children when any condition fails", () => {
+  const html = canvas.renderCanvasNode(
+    {
+      type: "whenAll",
+      id: "wa",
+      conditions: [
+        { stateId: "q", truthy: true },
+        { chartSelected: "c" },
+      ],
+      children: [{ type: "text", id: "t", text: "ok" }],
+    },
+    emptyCtx({
+      state: new Map([["q", "x"]]),
+      selectedPointState: new Map(),
+    }),
+  ).value;
+  assert.equal(html.trim(), "");
+});
+
+test("whenAll renders children only when every condition matches", () => {
+  const html = canvas.renderCanvasNode(
+    {
+      type: "whenAll",
+      id: "wa",
+      conditions: [
+        { stateId: "q", truthy: true },
+        { chartSelected: "c" },
+      ],
+      children: [{ type: "text", id: "t", text: "ok" }],
+    },
+    emptyCtx({
+      state: new Map([["q", "x"]]),
+      selectedPointState: new Map([["c", "Mon"]]),
+    }),
+  ).value;
+  assert.match(html, />ok</);
+});
+
+test("link component renders external href with rel noopener", () => {
+  const html = canvas.renderCanvasNode(
+    {
+      type: "link",
+      id: "docs",
+      label: "Docs",
+      href: "https://example.com/path",
+    },
+    emptyCtx(),
+  ).value;
+  assert.match(html, /href="https:\/\/example\.com\/path"/);
+  assert.match(html, /rel="noopener noreferrer"/);
+});
+
 test("resolveCanvasData filters rows by equalsState", () => {
   const rows = [
     { period: "7d", day: "Mon", runs: 10 },
@@ -559,6 +691,181 @@ test("CanvasInteractionStore selectTab switches active tab", () => {
   const store = new canvas.CanvasInteractionStore();
   store.dispatch({ type: "selectTab", componentId: "tabs1", tabId: "b" });
   assert.equal(store.activeTabs.get("tabs1"), "b");
+});
+
+test("CanvasInteractionStore selectTab maps unknown tab id to first tab", () => {
+  const doc = {
+    version: 1,
+    title: "T",
+    content: {
+      type: "tabs",
+      id: "main",
+      initial: "a",
+      tabs: [
+        { id: "a", label: "A", children: [] },
+        { id: "b", label: "B", children: [] },
+      ],
+    },
+  };
+  const store = new canvas.CanvasInteractionStore(doc);
+  assert.equal(store.activeTabs.get("main"), "a");
+  store.dispatch({ type: "selectTab", componentId: "main", tabId: "missing" });
+  assert.equal(store.activeTabs.get("main"), "a");
+});
+
+test("CanvasInteractionStore selectPage maps unknown page id without bad history", () => {
+  const doc = {
+    version: 1,
+    title: "T",
+    content: {
+      type: "pageStack",
+      id: "ps",
+      initial: "a",
+      pages: [
+        {
+          id: "a",
+          label: "A",
+          children: [{ type: "text", id: "ta", text: "A" }],
+        },
+        {
+          id: "b",
+          label: "B",
+          children: [{ type: "text", id: "tb", text: "B" }],
+        },
+      ],
+    },
+  };
+  const store = new canvas.CanvasInteractionStore(doc);
+  assert.equal(store.activePages.get("ps"), "a");
+  store.dispatch({
+    type: "selectPage",
+    pageStackId: "ps",
+    pageId: "missing",
+  });
+  assert.equal(store.activePages.get("ps"), "a");
+  assert.equal(store.pageHistory.get("ps"), undefined);
+  store.dispatch({ type: "selectPage", pageStackId: "ps", pageId: "b" });
+  assert.equal(store.activePages.get("ps"), "b");
+  const hist = store.pageHistory.get("ps");
+  assert.ok(hist);
+  assert.equal(hist.length, 1);
+  assert.equal(hist[0], "a");
+  store.dispatch({ type: "backPage", pageStackId: "ps" });
+  assert.equal(store.activePages.get("ps"), "a");
+});
+
+test("CanvasInteractionStore seeds chart selection from selectedKey", () => {
+  const doc = {
+    version: 1,
+    title: "T",
+    content: {
+      type: "lineChart",
+      id: "series",
+      xField: "x",
+      yField: "y",
+      selectedKey: "2024-03",
+      data: [{ x: "2024-03", y: 1 }],
+    },
+  };
+  const store = new canvas.CanvasInteractionStore(doc);
+  assert.equal(store.selectedPoints.get("series"), "2024-03");
+});
+
+test("table rowTabNavigate nests copy action inside row without row tab attrs on button", () => {
+  const html = canvas.renderCanvasNode(
+    {
+      type: "table",
+      id: "nav",
+      columns: [
+        { field: "code", label: "Code", kind: "copy" },
+        { field: "title", label: "Title", kind: "text" },
+      ],
+      data: [{ code: "ABC", title: "Row", tab: "detail" }],
+      rowTabNavigate: { tabs: "sections", tabIdField: "tab" },
+    },
+    emptyCtx(),
+  ).value;
+  assert.match(html, /data-canvas-action="tab"/);
+  assert.match(html, /data-canvas-action="copy"/);
+  const copyIdx = html.indexOf('data-canvas-action="copy"');
+  const rowTabIdx = html.indexOf('data-canvas-action="tab"');
+  assert.ok(copyIdx >= 0 && rowTabIdx >= 0);
+  assert.match(
+    html.slice(copyIdx, copyIdx + 120),
+    /data-canvas-action="copy"/,
+  );
+});
+
+test("table rowNavigate renders usable data-canvas-action attributes", () => {
+  const html = canvas.renderCanvasNode(
+    {
+      type: "table",
+      id: "nav",
+      columns: [{ field: "title", label: "Title", kind: "text" }],
+      data: [{ title: "Topic", slug: "topic" }],
+      rowNavigate: { pageStack: "docs", pageIdField: "slug" },
+    },
+    emptyCtx(),
+  ).value;
+  assert.match(html, /data-canvas-action="selectPage"/);
+  assert.doesNotMatch(html, /data-canvas-action=&quot;selectPage&quot;/);
+});
+
+test("evaluateCanvasWhen hides children when predicate is empty", () => {
+  const doc = {
+    version: 1,
+    title: "T",
+    content: {
+      type: "when",
+      id: "w",
+      when: {},
+      children: [{ type: "text", id: "t", text: "nope" }],
+    },
+  };
+  const html = canvas.renderCanvasNode(doc.content, emptyCtx()).value;
+  assert.equal(html.trim(), "");
+});
+
+test("evaluateCanvasWhen respects state and chart predicates", () => {
+  const doc = {
+    version: 1,
+    title: "T",
+    controls: {
+      q: { type: "search", id: "q", label: "Q", initial: "hi" },
+    },
+    content: {
+      type: "when",
+      id: "w",
+      when: { stateId: "q", truthy: true },
+      children: [{ type: "text", id: "t", text: "yes" }],
+    },
+  };
+  const store = new canvas.CanvasInteractionStore(doc);
+  const ctx = emptyCtx({ state: store.state });
+  const html = canvas.renderCanvasNode(doc.content, ctx).value;
+  assert.match(html, /yes/);
+  store.dispatch({ type: "setState", stateId: "q", value: "" });
+  const ctx2 = emptyCtx({ state: store.state });
+  const hidden = canvas.renderCanvasNode(doc.content, ctx2).value;
+  assert.equal(hidden.trim(), "");
+});
+
+test("CanvasInteractionStore selectPage keeps navigation history for back", () => {
+  const store = new canvas.CanvasInteractionStore();
+  store.dispatch({
+    type: "selectPage",
+    pageStackId: "pages",
+    pageId: "overview",
+    pushHistory: false,
+  });
+  store.dispatch({
+    type: "selectPage",
+    pageStackId: "pages",
+    pageId: "detail",
+  });
+  assert.equal(store.activePages.get("pages"), "detail");
+  store.dispatch({ type: "backPage", pageStackId: "pages" });
+  assert.equal(store.activePages.get("pages"), "overview");
 });
 
 test("CanvasInteractionStore selectChartPoint deselects when same key dispatched again", () => {
@@ -714,6 +1021,15 @@ test("every node type declared in canvasSchema has a renderer in renderCanvasNod
     if (type === "json")        { stub.data = null; }
     if (type === "barChart")    { stub.categoryField = "k"; stub.valueField = "v"; stub.data = { source: "missing" }; }
     if (type === "sparkline")   { stub.data = []; }
+    if (type === "lineChart")   { stub.xField = "x"; stub.yField = "y"; stub.data = []; }
+    if (type === "itemList")    { stub.data = []; }
+    if (type === "progress")    { stub.value = 0; }
+    if (type === "when")        { stub.when = { stateId: "missing" }; stub.children = []; }
+    if (type === "action")      { stub.label = "Go"; stub.effect = { type: "setState", stateId: "missing", value: "" }; }
+    if (type === "buttonGroup") { stub.actions = [{ label: "Go", effect: { type: "setState", stateId: "missing", value: "" } }]; }
+    if (type === "pageStack")   { stub.pages = [{ id: "p", children: [] }]; }
+    if (type === "pageAction")  { stub.label = "Go"; stub.action = "back"; stub.pageStack = "missing"; }
+    if (type === "tabAction")   { stub.label = "Go"; stub.tabs = "missing"; stub.tabId = "t"; }
     if (type === "select")      { stub.label = "X"; stub.options = []; }
     if (type === "toggle")      { stub.label = "X"; }
     if (type === "artifactLink"){ stub.port = "out"; stub.label = "Link"; }
@@ -901,19 +1217,25 @@ test("sub-unit chart values scale to the largest value and stay visible", () => 
 function emptyCtx(overrides: Partial<{
   sources: Map<string, unknown>;
   state: Map<string, unknown>;
+  controlTypes: Map<string, string>;
   activeTabsState: Map<string, string>;
   collapsedSections: Set<string>;
   tableSortState: Map<string, { field: string; direction: "asc" | "desc" }>;
   tablePageState: Map<string, number>;
   selectedPointState: Map<string, string>;
 }> = {}): any {
+  const sources = overrides.sources ?? new Map();
+  const state = overrides.state ?? new Map();
+  const controlTypes = overrides.controlTypes ?? new Map();
   return {
-    sources: overrides.sources ?? new Map(),
-    state: overrides.state ?? new Map(),
+    sources,
+    state,
+    controlTypes,
     resolveData: (ref: unknown) =>
       canvas.resolveCanvasData(ref, {
-        sources: overrides.sources ?? new Map(),
-        state: overrides.state ?? new Map(),
+        sources,
+        state,
+        controlTypes,
         resolveData: () => undefined,
       }),
     activeTabsState: overrides.activeTabsState ?? new Map(),

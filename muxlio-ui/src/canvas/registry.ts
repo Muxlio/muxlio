@@ -1,5 +1,42 @@
 // Canvas component registry mapping public vocabulary types to trusted renderers.
 
+function formatCanvasAxisValue(
+  val: unknown,
+  format?: string,
+): string {
+  if (val === null || val === undefined) return "";
+  if (format === "date" || format === "datetime") {
+    const d = new Date(String(val));
+    if (!Number.isNaN(d.getTime())) {
+      if (format === "date") return d.toLocaleDateString();
+      return d.toLocaleString(undefined, {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    }
+  }
+  if (format === "number" && typeof val === "number") {
+    return val.toLocaleString();
+  }
+  return String(val);
+}
+
+function formatCanvasYValue(val: unknown, format?: string): string {
+  const num = Number(val);
+  if (format === "percent" && Number.isFinite(num)) {
+    return (num * 100).toFixed(1) + "%";
+  }
+  if (Number.isFinite(num)) return num.toLocaleString();
+  return String(val ?? "");
+}
+
+function chartRowPointKey(row: Record<string, unknown>, field: string): string {
+  const raw = row[field];
+  return raw === null || raw === undefined ? "" : String(raw);
+}
+
 function renderCanvasStack(
   node: CanvasStackNode,
   context: CanvasRendererContext,
@@ -142,11 +179,302 @@ function renderCanvasTabs(
     })
     .join("");
 
+  const variant = node.variant === "app" ? "canvas-tabs--app" : "canvas-tabs--inline";
+  const sticky =
+    node.variant === "app" && node.sticky !== false
+      ? "canvas-tabs--sticky"
+      : node.sticky
+        ? "canvas-tabs--sticky"
+        : "";
+
   return componentBody(
     renderComponent("canvas-tabs", {
       id: node.id,
+      variantClass: variant,
+      stickyClass: sticky,
       tabButtons: componentBody(renderedButtons),
       tabPanels: componentBody(renderedPanels),
+    }),
+  );
+}
+
+function renderCanvasWhen(
+  node: CanvasWhenNode,
+  context: CanvasRendererContext,
+  renderChild: (n: CanvasNode) => ComponentHTML,
+): ComponentHTML {
+  if (!evaluateCanvasWhen(node.when, context)) {
+    return componentBody("");
+  }
+  const html = (node.children || []).map((c) => renderChild(c).value).join("");
+  return componentBody(html);
+}
+
+function renderCanvasWhenCombinator(
+  node: CanvasWhenCombinatorNode,
+  mode: "all" | "any",
+  context: CanvasRendererContext,
+  renderChild: (n: CanvasNode) => ComponentHTML,
+): ComponentHTML {
+  if (!evaluateCanvasWhenList(node.conditions, context, mode)) {
+    return componentBody("");
+  }
+  const html = (node.children || []).map((c) => renderChild(c).value).join("");
+  return componentBody(html);
+}
+
+const CANVAS_COPY_CELL_MAX = 512;
+
+function canvasCopyCellText(raw: string): string {
+  if (raw.length <= CANVAS_COPY_CELL_MAX) return raw;
+  return raw.slice(0, CANVAS_COPY_CELL_MAX);
+}
+
+function renderMiniSparkBars(values: readonly number[]): string {
+  if (!values.length) return "";
+  const maxVal = Math.max(0, ...values);
+  return values
+    .map((v) => {
+      const h = maxVal > 0 ? (v / maxVal) * 28 : 0;
+      return renderComponent("canvas-spark-bar", {
+        colStyle: "height:" + Math.max(2, Math.round(h)) + "px",
+        title: String(v),
+      });
+    })
+    .join("");
+}
+
+function sparklineNumbersFromCell(
+  val: unknown,
+  valueField?: string,
+): number[] {
+  if (!Array.isArray(val)) return [];
+  return val
+    .map((it) => {
+      if (typeof it === "number") return it;
+      if (it && typeof it === "object" && valueField) {
+        const n = Number((it as Record<string, unknown>)[valueField]);
+        return Number.isFinite(n) ? n : 0;
+      }
+      return 0;
+    })
+    .filter((n) => Number.isFinite(n));
+}
+
+function renderCanvasAction(node: CanvasActionNode): ComponentHTML {
+  const variant =
+    node.variant === "primary"
+      ? "primary"
+      : node.variant === "secondary"
+        ? "secondary"
+        : "ghost";
+  return componentBody(
+    renderComponent("canvas-action-btn", {
+      id: node.id,
+      label: node.label,
+      variantClass: variant,
+      effectAttrs: componentBody(renderEffectButtonAttrs(node.effect, node.id)),
+    }),
+  );
+}
+
+function renderCanvasButtonGroup(node: CanvasButtonGroupNode): ComponentHTML {
+  const buttons = (node.actions || [])
+    .map((act, i) => {
+      const variant =
+        act.variant === "primary"
+          ? "primary"
+          : act.variant === "secondary"
+            ? "secondary"
+            : "ghost";
+      return renderComponent("canvas-action-btn", {
+        id: node.id + "-btn-" + i,
+        label: act.label,
+        variantClass: variant,
+        effectAttrs: componentBody(
+          renderEffectButtonAttrs(act.effect, node.id + "-btn-" + i),
+        ),
+      });
+    })
+    .join("");
+  return componentBody(
+    renderComponent("canvas-button-group", {
+      id: node.id,
+      buttons: componentBody(buttons),
+    }),
+  );
+}
+
+function renderCanvasItemList(
+  node: CanvasItemListNode,
+  context: CanvasRendererContext,
+): ComponentHTML {
+  const raw = context.resolveData(node.data);
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return componentBody(
+      renderEmptyState(node.title || "List", "No items to display"),
+    );
+  }
+  const bounded = raw.slice(0, 100);
+  const cards = bounded
+    .map((row: any, idx) => {
+      const title =
+        node.titleField && row && typeof row === "object"
+          ? String(row[node.titleField] ?? "")
+          : "Item " + (idx + 1);
+      const subtitle =
+        node.subtitleField && row && typeof row === "object"
+          ? String(row[node.subtitleField] ?? "")
+          : "";
+      const fields = (node.fields || [])
+        .map((f) => {
+          const val =
+            row && typeof row === "object" ? row[f.field] : undefined;
+          let text = val === null || val === undefined ? "—" : String(val);
+          if (f.kind === "percent" && typeof val === "number") {
+            text = (val * 100).toFixed(1) + "%";
+          }
+          if (f.kind === "badge") {
+            const badgeLabel =
+              val === null || val === undefined ? "—" : String(val);
+            return renderComponent("canvas-item-field", {
+              label: f.label,
+              value: componentBody(
+                renderComponent("status-badge", {
+                  label: badgeLabel,
+                  tone: "unknown",
+                }),
+              ),
+            });
+          }
+          return renderComponent("canvas-item-field", {
+            label: f.label,
+            value: text,
+          });
+        })
+        .join("");
+      return renderComponent("canvas-item-list-card", {
+        title: componentEscape(title),
+        subtitle: componentEscape(subtitle),
+        fields: componentBody(fields),
+      });
+    })
+    .join("");
+  const titleBlock = node.title
+    ? renderComponent("canvas-item-list-title", { title: node.title })
+    : "";
+  return componentBody(
+    renderComponent("canvas-item-list", {
+      id: node.id,
+      titleBlock: componentBody(titleBlock),
+      items: componentBody(cards),
+    }),
+  );
+}
+
+function renderCanvasProgress(node: CanvasProgressNode): ComponentHTML {
+  const max = Math.max(1, node.max ?? 100);
+  const value = Math.max(0, Math.min(max, Number(node.value) || 0));
+  const pct = (value / max) * 100;
+  const display =
+    node.format === "percent"
+      ? pct.toFixed(0) + "%"
+      : value.toLocaleString() + " / " + max.toLocaleString();
+  return componentBody(
+    renderComponent("canvas-progress", {
+      id: node.id,
+      label: node.label || "",
+      display,
+      max: String(max),
+      value: String(value),
+      pct: pct.toFixed(1),
+    }),
+  );
+}
+
+function renderCanvasTabAction(node: CanvasTabActionNode): ComponentHTML {
+  const variant =
+    node.variant === "primary"
+      ? "primary"
+      : node.variant === "secondary"
+        ? "secondary"
+        : "ghost";
+  return componentBody(
+    renderComponent("canvas-tab-action", {
+      id: node.id,
+      label: node.label,
+      tabsId: node.tabs,
+      tabId: node.tabId,
+      variantClass: variant,
+    }),
+  );
+}
+
+function renderCanvasPageStack(
+  node: CanvasPageStackNode,
+  context: CanvasRendererContext,
+  renderChild: (n: CanvasNode) => ComponentHTML,
+): ComponentHTML {
+  const pages = node.pages || [];
+  const requested =
+    (context.activePagesState && context.activePagesState.get(node.id)) ||
+    node.initial;
+  const activePageId = pages.some((p) => p.id === requested)
+    ? requested
+    : pages[0]?.id;
+  const activePage = pages.find((p) => p.id === activePageId);
+
+  let headerHtml = "";
+  if (node.showBack) {
+    const hist = context.pageHistoryState?.get(node.id) || [];
+    if (hist.length > 0) {
+      headerHtml = renderComponent("canvas-page-action", {
+        id: "back-" + node.id,
+        label: "Back",
+        action: "backPage",
+        pageStack: node.id,
+        variantClass: "ghost",
+        pageId: "",
+      });
+    }
+  }
+  if (activePage?.label) {
+    headerHtml += renderComponent("canvas-page-stack-title", {
+      title: activePage.label,
+    });
+  }
+
+  const bodyHtml = activePage
+    ? (activePage.children || []).map((c) => renderChild(c).value).join("")
+    : renderEmptyState("Pages", "No page content");
+
+  return componentBody(
+    renderComponent("canvas-page-stack", {
+      id: node.id,
+      header: componentBody(headerHtml),
+      body: componentBody(bodyHtml),
+    }),
+  );
+}
+
+function renderCanvasPageAction(node: CanvasPageActionNode): ComponentHTML {
+  const variant =
+    node.variant === "primary"
+      ? "primary"
+      : node.variant === "secondary"
+        ? "secondary"
+        : "ghost";
+  const action = node.action === "back" ? "backPage" : "selectPage";
+  const pageId =
+    node.action === "selectPage" && node.pageId ? node.pageId : "";
+  return componentBody(
+    renderComponent("canvas-page-action", {
+      id: node.id,
+      label: node.label,
+      action,
+      pageStack: node.pageStack,
+      variantClass: variant,
+      pageId,
     }),
   );
 }
@@ -311,14 +639,99 @@ function renderCanvasTable(
           if (col.kind === "percent" && typeof val === "number") {
             formatted = (val * 100).toFixed(1) + "%";
           }
+          if (col.kind === "navigate" && col.navigate) {
+            const nav = col.navigate;
+            const pageId =
+              nav.pageIdField && row && typeof row === "object"
+                ? String(row[nav.pageIdField] ?? "")
+                : nav.pageId || "";
+            const label =
+              val === null || val === undefined ? "Open" : String(val);
+            formatted = renderComponent("canvas-nav-cell-page", {
+              pageStack: nav.pageStack,
+              pageId,
+              label,
+            });
+          }
+          if (col.kind === "tabNavigate" && col.tabNavigate) {
+            const nav = col.tabNavigate;
+            const tabId =
+              nav.tabIdField && row && typeof row === "object"
+                ? String(row[nav.tabIdField] ?? "")
+                : nav.tabId || "";
+            const label =
+              val === null || val === undefined ? "Open" : String(val);
+            formatted = renderComponent("canvas-nav-cell-tab", {
+              tabsId: nav.tabs,
+              tabId,
+              label,
+            });
+          }
+          if (col.kind === "badge") {
+            const label =
+              val === null || val === undefined ? "—" : String(val);
+            formatted = renderComponent("status-badge", {
+              label,
+              tone: "unknown",
+            });
+          }
+          if (col.kind === "copy") {
+            const copyText = canvasCopyCellText(
+              val === null || val === undefined ? "" : String(val),
+            );
+            formatted = renderComponent("canvas-copy-btn", {
+              label: copyText ? "Copy" : "—",
+              copyText,
+            });
+          }
+          if (col.kind === "sparkline") {
+            const nums = sparklineNumbersFromCell(
+              val,
+              col.sparkline?.valueField,
+            ).slice(0, 32);
+            formatted = renderComponent("canvas-table-spark", {
+              bars: componentBody(renderMiniSparkBars(nums)),
+            });
+          }
+          const cellContent =
+            col.kind === "navigate" ||
+            col.kind === "tabNavigate" ||
+            col.kind === "badge" ||
+            col.kind === "copy" ||
+            col.kind === "sparkline"
+              ? componentBody(formatted)
+              : formatted;
           return renderComponent("canvas-table-cell", {
             cellClass: col.kind ? "canvas-cell--" + col.kind : "",
-            content: formatted,
+            content: cellContent,
           });
         })
         .join("");
+      let rowNavAttrs = "";
+      let rowNavClass = "";
+      if (node.rowNavigate && row && typeof row === "object") {
+        const pageId = String(row[node.rowNavigate.pageIdField] ?? "");
+        if (pageId) {
+          rowNavClass = "canvas-row-tr--navigate";
+          rowNavAttrs = renderComponent("canvas-attrs-row-page", {
+            pageStack: node.rowNavigate.pageStack,
+            pageId,
+          });
+        }
+      } else if (node.rowTabNavigate && row && typeof row === "object") {
+        const tabId = String(row[node.rowTabNavigate.tabIdField] ?? "");
+        if (tabId) {
+          rowNavClass = "canvas-row-tr--navigate";
+          rowNavAttrs = renderComponent("canvas-attrs-row-tab", {
+            tabsId: node.rowTabNavigate.tabs,
+            tabId,
+          });
+        }
+      }
       return renderComponent("canvas-table-row", {
         rowIndex: start + rIdx,
+        rowNavClass,
+        rowNavAttrs: componentBody(rowNavAttrs),
         cells: componentBody(renderedCells),
       });
     })
@@ -461,7 +874,12 @@ function renderCanvasSparkline(
     );
   }
 
-  const bounded = rawData.slice(0, 200);
+  const capped = rawData.slice(0, 200);
+  const stride = capped.length > 64 ? Math.ceil(capped.length / 64) : 1;
+  const bounded: unknown[] = [];
+  for (let i = 0; i < capped.length; i += stride) {
+    bounded.push(capped[i]);
+  }
   const values = bounded.map((it: any) => {
     if (typeof it === "number") return it;
     if (it && typeof it === "object" && node.valueField) {
@@ -485,13 +903,150 @@ function renderCanvasSparkline(
     })
     .join("");
 
+  let labelsHtml = "";
+  if (node.labelField && bounded.length > 1) {
+    const step = Math.max(1, Math.floor(bounded.length / 8));
+    const parts: string[] = [];
+    for (let i = 0; i < bounded.length; i += step) {
+      const raw = (bounded[i] as any)?.[node.labelField];
+      parts.push(
+        renderComponent("canvas-spark-xlabel", {
+          text: formatCanvasAxisValue(raw, "datetime"),
+        }),
+      );
+    }
+    labelsHtml = parts.join("");
+  }
+
   return componentBody(
     renderComponent("canvas-sparkline", {
       id: node.id,
       title: node.title || "",
       ariaLabel: node.title || "Trend",
       bars: componentBody(renderedBars),
-      labels: "",
+      labels: componentBody(labelsHtml),
+    }),
+  );
+}
+
+function renderCanvasLineChart(
+  node: CanvasLineChartNode,
+  context: CanvasRendererContext,
+): ComponentHTML {
+  const rawData = context.resolveData(node.data);
+  if (!Array.isArray(rawData) || rawData.length === 0) {
+    return componentBody(
+      renderEmptyState(node.title || "Chart", "No chart data available"),
+    );
+  }
+
+  const bounded = rawData.slice(0, 2000);
+  const selectedKey = context.selectedPointState
+    ? context.selectedPointState.get(node.id)
+    : node.selectedKey;
+
+  const points = bounded
+    .map((it: any) => {
+      if (!it || typeof it !== "object") return null;
+      const y = Number(it[node.yField]);
+      if (!Number.isFinite(y)) return null;
+      const xKey = chartRowPointKey(it, node.xField);
+      return { xKey, y, row: it };
+    })
+    .filter(Boolean) as Array<{ xKey: string; y: number; row: any }>;
+
+  if (points.length === 0) {
+    return componentBody(
+      renderEmptyState(node.title || "Chart", "No numeric series data"),
+    );
+  }
+
+  const width = 640;
+  const height = 220;
+  const padL = 52;
+  const padR = 16;
+  const padT = 16;
+  const padB = 28;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+  const minY = Math.min(...points.map((p) => p.y));
+  const maxY = Math.max(...points.map((p) => p.y));
+  const ySpan = maxY - minY || 1;
+
+  const coords = points.map((p, i) => {
+    const x =
+      points.length === 1
+        ? padL + plotW / 2
+        : padL + (i / (points.length - 1)) * plotW;
+    const y = padT + plotH - ((p.y - minY) / ySpan) * plotH;
+    return { ...p, x, y };
+  });
+
+  const polyline = coords.map((p) => p.x.toFixed(1) + "," + p.y.toFixed(1)).join(" ");
+
+  const yTickCount = 5;
+  const yTicks: string[] = [];
+  for (let i = 0; i < yTickCount; i++) {
+    const frac = i / (yTickCount - 1);
+    const yVal = maxY - frac * ySpan;
+    const yPx = padT + frac * plotH;
+    yTicks.push(
+      renderComponent("canvas-line-ytick", {
+        x: String(padL - 6),
+        y: (yPx + 4).toFixed(1),
+        text: formatCanvasYValue(yVal, node.yFormat),
+      }),
+    );
+  }
+
+  const dots = coords
+    .map((p) => {
+      const xLabel = formatCanvasAxisValue(p.row[node.xField], node.xFormat);
+      const yLabel = formatCanvasYValue(p.row[node.yField], node.yFormat);
+      const selectedClass =
+        selectedKey === p.xKey
+          ? renderComponent("canvas-line-point-selected-class", {})
+          : "";
+      return renderComponent("canvas-line-point", {
+        cx: p.x.toFixed(1),
+        cy: p.y.toFixed(1),
+        selectedClass,
+        ownerId: node.id,
+        pointKey: p.xKey,
+        title: xLabel + ": " + yLabel,
+      });
+    })
+    .join("");
+
+  const svg = renderComponent("canvas-line-svg", {
+    viewBox: "0 0 " + width + " " + height,
+    yTicks: componentBody(yTicks.join("")),
+    points: polyline,
+    dots: componentBody(dots),
+  });
+
+  const labelCount = Math.min(6, coords.length);
+  const xLabels: string[] = [];
+  for (let i = 0; i < labelCount; i++) {
+    const idx =
+      labelCount === 1
+        ? 0
+        : Math.round((i / (labelCount - 1)) * (coords.length - 1));
+    const p = coords[idx];
+    xLabels.push(
+      renderComponent("canvas-line-xlabel", {
+        text: formatCanvasAxisValue(p.row[node.xField], node.xFormat),
+      }),
+    );
+  }
+
+  return componentBody(
+    renderComponent("canvas-line-chart", {
+      id: node.id,
+      title: node.title || "",
+      ariaLabel: node.title || "Line chart",
+      svg: componentBody(svg),
+      xLabels: componentBody(xLabels.join("")),
     }),
   );
 }
@@ -563,6 +1118,59 @@ function renderCanvasSearch(
       placeholder: node.placeholder || "Search...",
       stateId: node.id,
       value: currentVal,
+    }),
+  );
+}
+
+function renderCanvasLink(node: CanvasLinkNode): ComponentHTML {
+  const desc = node.description
+    ? renderComponent("canvas-external-link-desc", {
+        description: node.description,
+      })
+    : "";
+  const linkClass =
+    node.variant === "button"
+      ? "btn canvas-external-link-btn"
+      : "canvas-external-link";
+  return componentBody(
+    renderComponent("canvas-external-link", {
+      id: node.id,
+      linkClass,
+      href: node.href,
+      label: node.label,
+      descriptionBlock: componentBody(desc),
+    }),
+  );
+}
+
+const CANVAS_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/gif",
+]);
+
+function renderCanvasImage(
+  node: CanvasImageNode,
+  context: CanvasRendererContext,
+): ComponentHTML {
+  const sibling = context.siblingOutputs?.[node.port];
+  const mime = sibling?.mime?.split(";")[0]?.toLowerCase() || "";
+  if (!sibling?.digest || !CANVAS_IMAGE_MIMES.has(mime)) {
+    return componentBody(
+      renderEmptyState(node.alt || "Image", "Image artifact is not available"),
+    );
+  }
+  const styles: string[] = [];
+  if (node.maxWidth) styles.push("max-width:" + node.maxWidth + "px");
+  if (node.maxHeight) styles.push("max-height:" + node.maxHeight + "px");
+  return componentBody(
+    renderComponent("canvas-image", {
+      id: node.id,
+      digest: sibling.digest,
+      alt: node.alt,
+      imgStyle: styles.join(";"),
     }),
   );
 }

@@ -5,6 +5,8 @@ type CanvasStateValue = string | number | boolean;
 interface CanvasDataFilter {
   field: string;
   equalsState?: string;
+  equalsSelectedChart?: string;
+  equalsActiveTab?: string;
   equals?: unknown;
 }
 
@@ -12,6 +14,7 @@ interface CanvasDataRef {
   source: string;
   pointer?: string;
   filter?: CanvasDataFilter;
+  filters?: readonly CanvasDataFilter[];
 }
 
 interface CanvasSourceValue {
@@ -57,10 +60,49 @@ type CanvasControl =
   | CanvasControlToggle
   | CanvasControlSearch;
 
+interface CanvasTableColumnNavigate {
+  pageStack: string;
+  pageId?: string;
+  pageIdField?: string;
+}
+
+interface CanvasTableColumnTabNavigate {
+  tabs: string;
+  tabId?: string;
+  tabIdField?: string;
+}
+
+interface CanvasTableColumnSparkline {
+  valueField?: string;
+}
+
 interface CanvasTableColumn {
   field: string;
   label: string;
-  kind?: "text" | "integer" | "number" | "percent" | "date" | "badge";
+  kind?:
+    | "text"
+    | "integer"
+    | "number"
+    | "percent"
+    | "date"
+    | "badge"
+    | "copy"
+    | "sparkline"
+    | "navigate"
+    | "tabNavigate";
+  sparkline?: CanvasTableColumnSparkline;
+  navigate?: CanvasTableColumnNavigate;
+  tabNavigate?: CanvasTableColumnTabNavigate;
+}
+
+interface CanvasTableRowNavigate {
+  pageStack: string;
+  pageIdField: string;
+}
+
+interface CanvasTableRowTabNavigate {
+  tabs: string;
+  tabIdField: string;
 }
 
 interface CanvasSummaryItem {
@@ -115,7 +157,126 @@ interface CanvasSectionNode extends CanvasNodeBase {
 interface CanvasTabsNode extends CanvasNodeBase {
   type: "tabs";
   initial?: string;
+  variant?: "inline" | "app";
+  sticky?: boolean;
   tabs: readonly CanvasTabItem[];
+}
+
+interface CanvasTabActionNode extends CanvasNodeBase {
+  type: "tabAction";
+  label: string;
+  tabs: string;
+  tabId: string;
+  variant?: "primary" | "secondary" | "ghost";
+}
+
+interface CanvasWhenMatch {
+  stateId?: string;
+  equals?: CanvasStateValue;
+  notEquals?: CanvasStateValue;
+  truthy?: boolean;
+  chartSelected?: string;
+  tabActive?: { tabs: string; tabId: string };
+}
+
+type CanvasEffect =
+  | { type: "setState"; stateId: string; value: CanvasStateValue }
+  | { type: "selectTab"; tabs: string; tabId: string }
+  | { type: "selectPage"; pageStack: string; pageId: string }
+  | { type: "backPage"; pageStack: string }
+  | { type: "clearChartSelection"; chartId: string }
+  | { type: "scrollTo"; targetId: string }
+  | { type: "focusTab"; tabs: string; tabId: string; scrollToId?: string };
+
+interface CanvasWhenNode extends CanvasNodeBase {
+  type: "when";
+  when: CanvasWhenMatch;
+  children: readonly CanvasNode[];
+}
+
+interface CanvasWhenCombinatorNode extends CanvasNodeBase {
+  type: "whenAll" | "whenAny";
+  conditions: readonly CanvasWhenMatch[];
+  children: readonly CanvasNode[];
+}
+
+interface CanvasLinkNode extends CanvasNodeBase {
+  type: "link";
+  label: string;
+  href: string;
+  description?: string;
+  variant?: "inline" | "button";
+}
+
+interface CanvasImageNode extends CanvasNodeBase {
+  type: "image";
+  port: string;
+  alt: string;
+  maxWidth?: number;
+  maxHeight?: number;
+}
+
+interface CanvasActionNode extends CanvasNodeBase {
+  type: "action";
+  label: string;
+  variant?: "primary" | "secondary" | "ghost";
+  effect: CanvasEffect;
+}
+
+interface CanvasButtonGroupItem {
+  label: string;
+  variant?: "primary" | "secondary" | "ghost";
+  effect: CanvasEffect;
+}
+
+interface CanvasButtonGroupNode extends CanvasNodeBase {
+  type: "buttonGroup";
+  actions: readonly CanvasButtonGroupItem[];
+}
+
+interface CanvasItemListField {
+  field: string;
+  label: string;
+  kind?: "text" | "integer" | "number" | "percent" | "date" | "badge";
+}
+
+interface CanvasItemListNode extends CanvasNodeBase {
+  type: "itemList";
+  title?: string;
+  data: CanvasDataRef | readonly Record<string, unknown>[];
+  titleField?: string;
+  subtitleField?: string;
+  fields?: readonly CanvasItemListField[];
+}
+
+interface CanvasProgressNode extends CanvasNodeBase {
+  type: "progress";
+  label?: string;
+  value: number;
+  max?: number;
+  format?: "number" | "percent";
+}
+
+interface CanvasPageItem {
+  id: string;
+  label?: string;
+  children: readonly CanvasNode[];
+}
+
+interface CanvasPageStackNode extends CanvasNodeBase {
+  type: "pageStack";
+  initial?: string;
+  showBack?: boolean;
+  pages: readonly CanvasPageItem[];
+}
+
+interface CanvasPageActionNode extends CanvasNodeBase {
+  type: "pageAction";
+  label: string;
+  action: "selectPage" | "back";
+  pageStack: string;
+  pageId?: string;
+  variant?: "primary" | "secondary" | "ghost";
 }
 
 interface CanvasDividerNode extends CanvasNodeBase {
@@ -185,6 +346,8 @@ interface CanvasTableNode extends CanvasNodeBase {
   title?: string;
   data: CanvasDataRef | readonly Record<string, unknown>[];
   columns: readonly CanvasTableColumn[];
+  rowNavigate?: CanvasTableRowNavigate;
+  rowTabNavigate?: CanvasTableRowTabNavigate;
   sortable?: boolean;
   pageSize?: number;
 }
@@ -214,6 +377,17 @@ interface CanvasSparklineNode extends CanvasNodeBase {
   labelField?: string;
 }
 
+interface CanvasLineChartNode extends CanvasNodeBase {
+  type: "lineChart";
+  title?: string;
+  data: CanvasDataRef | readonly Record<string, unknown>[];
+  xField: string;
+  yField: string;
+  xFormat?: "text" | "number" | "date" | "datetime";
+  yFormat?: "number" | "percent" | "bytes" | "duration";
+  selectedKey?: string;
+}
+
 interface CanvasArtifactLinkNode extends CanvasNodeBase {
   type: "artifactLink";
   port: string;
@@ -241,10 +415,22 @@ type CanvasNode =
   | CanvasJsonNode
   | CanvasBarChartNode
   | CanvasSparklineNode
+  | CanvasLineChartNode
+  | CanvasPageStackNode
+  | CanvasPageActionNode
+  | CanvasTabActionNode
+  | CanvasWhenNode
+  | CanvasWhenCombinatorNode
+  | CanvasActionNode
+  | CanvasButtonGroupNode
+  | CanvasItemListNode
+  | CanvasProgressNode
   | CanvasControlSelect
   | CanvasControlToggle
   | CanvasControlSearch
-  | CanvasArtifactLinkNode;
+  | CanvasArtifactLinkNode
+  | CanvasLinkNode
+  | CanvasImageNode;
 
 interface CanvasDocument {
   version: 1;
@@ -278,6 +464,8 @@ interface CanvasRendererContext {
   activeTabsState?: ReadonlyMap<string, string>;
   selectedPointState?: ReadonlyMap<string, string>;
   collapsedSections?: ReadonlySet<string>;
+  activePagesState?: ReadonlyMap<string, string>;
+  pageHistoryState?: ReadonlyMap<string, readonly string[]>;
 }
 
 type CanvasRenderer = (
@@ -291,4 +479,7 @@ type CanvasEvent =
   | { type: "sortTable"; componentId: string; field: string }
   | { type: "setPage"; componentId: string; page: number }
   | { type: "selectChartPoint"; componentId: string; key: string }
+  | { type: "selectPage"; pageStackId: string; pageId: string; pushHistory?: boolean }
+  | { type: "backPage"; pageStackId: string }
+  | { type: "clearChartSelection"; componentId: string }
   | { type: "toggleSection"; componentId: string };

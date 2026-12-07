@@ -64,7 +64,7 @@ function loadCanvasPdfLibrary(): Promise<void> {
   return canvasPdfLibrary;
 }
 
-function canvasPdfHTML(root: HTMLElement): string {
+async function canvasPdfHTML(root: HTMLElement): Promise<string> {
   const copy = root.cloneNode(true) as HTMLElement;
   copy.hidden = false;
   copy
@@ -126,6 +126,7 @@ function canvasPdfHTML(root: HTMLElement): string {
     section.append(...details.childNodes);
     details.replaceWith(section);
   }
+  await canvasPdfInlineArtifactImages(copy);
   return copy.innerHTML;
 }
 
@@ -134,7 +135,8 @@ async function downloadCanvasPdf(): Promise<void> {
   if (!root) throw new Error("Output is not ready to download.");
   const title =
     activeCanvasDoc?.title || activeCanvasInfo.path || "Canvas report";
-  const html = canvasPdfHTML(root);
+  await hydrateCanvasArtifactImages(root);
+  const html = await canvasPdfHTML(root);
   await loadCanvasPdfLibrary();
   const logoResponse = await uiFetch("/logo.png");
   if (!logoResponse.ok)

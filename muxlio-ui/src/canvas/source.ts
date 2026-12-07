@@ -43,6 +43,8 @@ function filterDataRows(
   filter?: CanvasDataFilter,
   state?: ReadonlyMap<string, CanvasStateValue>,
   controlTypes?: ReadonlyMap<string, CanvasControl["type"]>,
+  selectedPoints?: ReadonlyMap<string, string>,
+  activeTabs?: ReadonlyMap<string, string>,
 ): readonly unknown[] {
   if (!filter || !filter.field || !Array.isArray(rows)) {
     return rows;
@@ -52,6 +54,20 @@ function filterDataRows(
       ? (row as Record<string, unknown>)[filter.field]
       : undefined;
   const isRow = (row: unknown) => row !== null && typeof row === "object";
+  if (filter.equalsSelectedChart) {
+    const key = selectedPoints?.get(filter.equalsSelectedChart);
+    if (key === undefined) return rows;
+    return rows.filter(
+      (row) => isRow(row) && String(fieldOf(row)) === String(key),
+    );
+  }
+  if (filter.equalsActiveTab) {
+    const tabId = activeTabs?.get(filter.equalsActiveTab);
+    if (tabId === undefined) return rows;
+    return rows.filter(
+      (row) => isRow(row) && String(fieldOf(row)) === String(tabId),
+    );
+  }
   if (filter.equalsState) {
     const target = state?.get(filter.equalsState);
     const kind = controlTypes?.get(filter.equalsState);
@@ -121,13 +137,26 @@ function resolveCanvasData(
       rawSource,
       typeof obj.pointer === "string" ? obj.pointer : undefined,
     );
-    if (Array.isArray(extracted) && obj.filter) {
-      return filterDataRows(
-        extracted,
-        obj.filter as CanvasDataFilter,
-        context.state,
-        context.controlTypes,
-      );
+    if (Array.isArray(extracted)) {
+      let rows: readonly unknown[] = extracted;
+      const filters: CanvasDataFilter[] = [];
+      if (obj.filter) filters.push(obj.filter as CanvasDataFilter);
+      if (Array.isArray(obj.filters)) {
+        for (const f of obj.filters) {
+          if (f && typeof f === "object") filters.push(f as CanvasDataFilter);
+        }
+      }
+      for (const f of filters) {
+        rows = filterDataRows(
+          rows,
+          f,
+          context.state,
+          context.controlTypes,
+          context.selectedPointState,
+          context.activeTabsState,
+        );
+      }
+      return rows;
     }
     return extracted;
   }

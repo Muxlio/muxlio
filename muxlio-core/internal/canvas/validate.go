@@ -34,6 +34,13 @@ var (
 
 // componentDataIsRef reports whether the schema allows a dataRef in the
 // component's data property. Other components (json) carry arbitrary data.
+func isSafeCanvasHref(href string) bool {
+	lower := strings.ToLower(strings.TrimSpace(href))
+	return strings.HasPrefix(lower, "https:") ||
+		strings.HasPrefix(lower, "http:") ||
+		strings.HasPrefix(lower, "mailto:")
+}
+
 func componentDataIsRef(nodeType string) bool {
 	dataRefTypesOnce.Do(func() {
 		dataRefTypes = map[string]bool{}
@@ -213,6 +220,9 @@ func Validate(data []byte) (*ValidationResult, error) {
 
 	componentCount := 0
 	maxDepthFound := 0
+	chartIDs := map[string]string{}
+	tabsIDs := map[string]map[string]struct{}{}
+	pageStackPages := map[string]map[string]struct{}{}
 
 	var walkNode func(node map[string]any, currentDepth int, currentPath string) *ValidationError
 	walkNode = func(node map[string]any, currentDepth int, currentPath string) *ValidationError {
@@ -252,7 +262,39 @@ func Validate(data []byte) (*ValidationResult, error) {
 		if nodeType == "select" || nodeType == "toggle" || nodeType == "search" {
 			stateIDs[id] = struct{}{}
 		}
-
+		if nodeType == "barChart" || nodeType == "lineChart" {
+			chartIDs[id] = nodeType
+		}
+		if nodeType == "tabs" {
+			if tabsIDs[id] == nil {
+				tabsIDs[id] = map[string]struct{}{}
+			}
+			if tabItems, ok := node["tabs"].([]any); ok {
+				for i, t := range tabItems {
+					if tObj, ok := t.(map[string]any); ok {
+						tID, _ := tObj["id"].(string)
+						if tID == "" {
+							return &ValidationError{
+								Path:    fmt.Sprintf("%s/tabs/%d/id", currentPath, i),
+								Message: "tab id is required",
+							}
+						}
+						tabsIDs[id][tID] = struct{}{}
+					}
+				}
+			}
+		}
+		if nodeType == "pageAction" {
+			action, _ := node["action"].(string)
+			if action == "selectPage" {
+				if pageID, _ := node["pageId"].(string); pageID == "" {
+					return &ValidationError{
+						Path:    currentPath + "/pageId",
+						Message: "pageId is required when pageAction action is selectPage",
+					}
+				}
+			}
+		}
 		if dataProp, ok := node["data"]; ok && componentDataIsRef(nodeType) {
 			if dataRef, ok := dataProp.(map[string]any); ok {
 				if src, ok := dataRef["source"].(string); ok {
@@ -323,6 +365,43 @@ func Validate(data []byte) (*ValidationResult, error) {
 			}
 		}
 
+		if nodeType == "pageStack" {
+			if pages, ok := node["pages"].([]any); ok {
+				if pageStackPages[id] == nil {
+					pageStackPages[id] = map[string]struct{}{}
+				}
+				for i, p := range pages {
+					if pObj, ok := p.(map[string]any); ok {
+						pID, _ := pObj["id"].(string)
+						pPath := fmt.Sprintf("%s/pages/%d", currentPath, i)
+						if pID == "" {
+							return &ValidationError{
+								Path:    pPath + "/id",
+								Message: "page id is required",
+							}
+						}
+						if prev, exists := idSet[pID]; exists {
+							return &ValidationError{
+								Path:    pPath + "/id",
+								Message: fmt.Sprintf("duplicate page id %q (already defined at %s)", pID, prev),
+							}
+						}
+						idSet[pID] = pPath
+						pageStackPages[id][pID] = struct{}{}
+						if pageChildren, ok := pObj["children"].([]any); ok {
+							for j, ch := range pageChildren {
+								if chObj, ok := ch.(map[string]any); ok {
+									if err := walkNode(chObj, currentDepth+1, fmt.Sprintf("%s/children/%d", pPath, j)); err != nil {
+										return err
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
 		return nil
 	}
 
@@ -342,19 +421,196 @@ func Validate(data []byte) (*ValidationResult, error) {
 		return res, verr
 	}
 
-	// Second pass: check filter.equalsState references
+	// Second pass: cross-reference filters, effects, and navigation targets.
+	validateEffect := func(effect map[string]any, pfx string) *ValidationError {
+		if effect == nil {
+			return &ValidationError{Path: pfx, Message: "effect is required"}
+		}
+		kind, _ := effect["type"].(string)
+		switch kind {
+		case "setState":
+			sid, _ := effect["stateId"].(string)
+			if sid == "" {
+				return &ValidationError{Path: pfx + "/stateId", Message: "stateId is required"}
+			}
+			if _, ok := stateIDs[sid]; !ok {
+				return &ValidationError{Path: pfx + "/stateId", Message: fmt.Sprintf("state variable %q does not exist as a control id", sid)}
+			}
+		case "selectTab":
+			tabsID, _ := effect["tabs"].(string)
+			tabID, _ := effect["tabId"].(string)
+			if _, ok := tabsIDs[tabsID]; !ok {
+				return &ValidationError{Path: pfx + "/tabs", Message: fmt.Sprintf("tabs component %q does not exist", tabsID)}
+			}
+			if _, ok := tabsIDs[tabsID][tabID]; !ok {
+				return &ValidationError{Path: pfx + "/tabId", Message: fmt.Sprintf("tab id %q is not defined in tabs %q", tabID, tabsID)}
+			}
+		case "selectPage":
+			stackID, _ := effect["pageStack"].(string)
+			pageID, _ := effect["pageId"].(string)
+			if _, ok := pageStackPages[stackID]; !ok {
+				return &ValidationError{Path: pfx + "/pageStack", Message: fmt.Sprintf("pageStack %q does not exist", stackID)}
+			}
+			if _, ok := pageStackPages[stackID][pageID]; !ok {
+				return &ValidationError{Path: pfx + "/pageId", Message: fmt.Sprintf("page id %q is not defined in pageStack %q", pageID, stackID)}
+			}
+		case "backPage":
+			stackID, _ := effect["pageStack"].(string)
+			if _, ok := pageStackPages[stackID]; !ok {
+				return &ValidationError{Path: pfx + "/pageStack", Message: fmt.Sprintf("pageStack %q does not exist", stackID)}
+			}
+		case "clearChartSelection":
+			chartID, _ := effect["chartId"].(string)
+			if _, ok := chartIDs[chartID]; !ok {
+				return &ValidationError{Path: pfx + "/chartId", Message: fmt.Sprintf("chart %q does not exist", chartID)}
+			}
+		case "scrollTo":
+			targetID, _ := effect["targetId"].(string)
+			if targetID == "" {
+				return &ValidationError{Path: pfx + "/targetId", Message: "targetId is required"}
+			}
+			if _, ok := idSet[targetID]; !ok {
+				return &ValidationError{Path: pfx + "/targetId", Message: fmt.Sprintf("component %q does not exist", targetID)}
+			}
+		case "focusTab":
+			tabsID, _ := effect["tabs"].(string)
+			tabID, _ := effect["tabId"].(string)
+			if _, ok := tabsIDs[tabsID]; !ok {
+				return &ValidationError{Path: pfx + "/tabs", Message: fmt.Sprintf("tabs component %q does not exist", tabsID)}
+			}
+			if _, ok := tabsIDs[tabsID][tabID]; !ok {
+				return &ValidationError{Path: pfx + "/tabId", Message: fmt.Sprintf("tab id %q is not defined in tabs %q", tabID, tabsID)}
+			}
+			if scrollID, _ := effect["scrollToId"].(string); scrollID != "" {
+				if _, ok := idSet[scrollID]; !ok {
+					return &ValidationError{Path: pfx + "/scrollToId", Message: fmt.Sprintf("component %q does not exist", scrollID)}
+				}
+			}
+		default:
+			return &ValidationError{Path: pfx + "/type", Message: fmt.Sprintf("unknown effect type %q", kind)}
+		}
+		return nil
+	}
+	validateWhen := func(when map[string]any, pfx string) *ValidationError {
+		if when == nil {
+			return &ValidationError{Path: pfx, Message: "when predicate is required"}
+		}
+		selectorCount := 0
+		if tab, tabOk := when["tabActive"].(map[string]any); tabOk {
+			selectorCount++
+			tabsID, _ := tab["tabs"].(string)
+			tabID, _ := tab["tabId"].(string)
+			if _, exists := tabsIDs[tabsID]; !exists {
+				return &ValidationError{Path: pfx + "/tabActive/tabs", Message: fmt.Sprintf("tabs component %q does not exist", tabsID)}
+			}
+			if _, exists := tabsIDs[tabsID][tabID]; !exists {
+				return &ValidationError{Path: pfx + "/tabActive/tabId", Message: fmt.Sprintf("tab id %q is not defined", tabID)}
+			}
+		}
+		if chartID, _ := when["chartSelected"].(string); chartID != "" {
+			selectorCount++
+			if _, exists := chartIDs[chartID]; !exists {
+				return &ValidationError{Path: pfx + "/chartSelected", Message: fmt.Sprintf("chart %q does not exist", chartID)}
+			}
+		}
+		if sid, _ := when["stateId"].(string); sid != "" {
+			selectorCount++
+			if _, exists := stateIDs[sid]; !exists {
+				return &ValidationError{Path: pfx + "/stateId", Message: fmt.Sprintf("state variable %q does not exist", sid)}
+			}
+			if _, hasEq := when["equals"]; hasEq {
+				if _, hasNot := when["notEquals"]; hasNot {
+					return &ValidationError{Path: pfx, Message: "when cannot set both equals and notEquals"}
+				}
+			}
+		}
+		if selectorCount == 0 {
+			return &ValidationError{Path: pfx, Message: "when predicate must include stateId, chartSelected, or tabActive"}
+		}
+		if selectorCount > 1 {
+			return &ValidationError{Path: pfx, Message: "when predicate must use only one of stateId, chartSelected, or tabActive"}
+		}
+		return nil
+	}
+
+	validateDataFilter := func(filterObj map[string]any, pfx string) *ValidationError {
+		if filterObj == nil {
+			return nil
+		}
+		field, _ := filterObj["field"].(string)
+		if field == "" {
+			return &ValidationError{Path: pfx + "/field", Message: "filter field is required"}
+		}
+		if eqState, ok := filterObj["equalsState"].(string); ok && eqState != "" {
+			if _, exists := stateIDs[eqState]; !exists {
+				return &ValidationError{
+					Path:    pfx + "/equalsState",
+					Message: fmt.Sprintf("state variable %q referenced in equalsState does not exist as a control id", eqState),
+				}
+			}
+		}
+		if eqChart, ok := filterObj["equalsSelectedChart"].(string); ok && eqChart != "" {
+			if _, exists := chartIDs[eqChart]; !exists {
+				return &ValidationError{
+					Path:    pfx + "/equalsSelectedChart",
+					Message: fmt.Sprintf("chart component %q referenced in equalsSelectedChart does not exist as a barChart or lineChart id", eqChart),
+				}
+			}
+		}
+		if eqTab, ok := filterObj["equalsActiveTab"].(string); ok && eqTab != "" {
+			if _, exists := tabsIDs[eqTab]; !exists {
+				return &ValidationError{
+					Path:    pfx + "/equalsActiveTab",
+					Message: fmt.Sprintf("tabs component %q referenced in equalsActiveTab does not exist", eqTab),
+				}
+			}
+		}
+		return nil
+	}
+
 	var checkFilters func(node map[string]any, path string) *ValidationError
 	checkFilters = func(node map[string]any, path string) *ValidationError {
 		nodeType, _ := node["type"].(string)
+		if nodeType == "link" {
+			href, _ := node["href"].(string)
+			if !isSafeCanvasHref(href) {
+				return &ValidationError{
+					Path:    path + "/href",
+					Message: "href must use http:, https:, or mailto: scheme",
+				}
+			}
+		}
 		if dataProp, ok := node["data"]; ok && componentDataIsRef(nodeType) {
 			if dataRef, ok := dataProp.(map[string]any); ok {
 				if filterObj, ok := dataRef["filter"].(map[string]any); ok {
-					if eqState, ok := filterObj["equalsState"].(string); ok && eqState != "" {
-						if _, exists := stateIDs[eqState]; !exists {
-							return &ValidationError{
-								Path:    path + "/data/filter/equalsState",
-								Message: fmt.Sprintf("state variable %q referenced in equalsState does not exist as a control id", eqState),
+					if err := validateDataFilter(filterObj, path+"/data/filter"); err != nil {
+						return err
+					}
+				}
+				if filtersRaw, ok := dataRef["filters"].([]any); ok {
+					for i, f := range filtersRaw {
+						if fObj, ok := f.(map[string]any); ok {
+							if err := validateDataFilter(fObj, fmt.Sprintf("%s/data/filters/%d", path, i)); err != nil {
+								return err
 							}
+						}
+					}
+				}
+			}
+		}
+		if nodeType == "when" {
+			if wObj, ok := node["when"].(map[string]any); ok {
+				if err := validateWhen(wObj, path+"/when"); err != nil {
+					return err
+				}
+			}
+		}
+		if nodeType == "whenAll" || nodeType == "whenAny" {
+			if conds, ok := node["conditions"].([]any); ok {
+				for i, c := range conds {
+					if cObj, ok := c.(map[string]any); ok {
+						if err := validateWhen(cObj, fmt.Sprintf("%s/conditions/%d", path, i)); err != nil {
+							return err
 						}
 					}
 				}
@@ -378,6 +634,188 @@ func Validate(data []byte) (*ValidationResult, error) {
 							if chObj, ok := ch.(map[string]any); ok {
 								if err := checkFilters(chObj, fmt.Sprintf("%s/children/%d", tPath, j)); err != nil {
 									return err
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if pages, ok := node["pages"].([]any); ok {
+			for i, p := range pages {
+				if pObj, ok := p.(map[string]any); ok {
+					pPath := fmt.Sprintf("%s/pages/%d", path, i)
+					if pageChildren, ok := pObj["children"].([]any); ok {
+						for j, ch := range pageChildren {
+							if chObj, ok := ch.(map[string]any); ok {
+								if err := checkFilters(chObj, fmt.Sprintf("%s/children/%d", pPath, j)); err != nil {
+									return err
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if nodeType == "pageAction" {
+			stackID, _ := node["pageStack"].(string)
+			if stackID == "" {
+				return &ValidationError{
+					Path:    path + "/pageStack",
+					Message: "pageStack must reference a pageStack component id",
+				}
+			}
+			if _, exists := pageStackPages[stackID]; !exists {
+				return &ValidationError{
+					Path:    path + "/pageStack",
+					Message: fmt.Sprintf("pageStack %q does not match any pageStack component id", stackID),
+				}
+			}
+			if action, _ := node["action"].(string); action == "selectPage" {
+				pageID, _ := node["pageId"].(string)
+				if _, ok := pageStackPages[stackID][pageID]; !ok {
+					return &ValidationError{
+						Path:    path + "/pageId",
+						Message: fmt.Sprintf("page id %q is not defined in pageStack %q", pageID, stackID),
+					}
+				}
+			}
+		}
+		if nodeType == "when" {
+			if wObj, ok := node["when"].(map[string]any); ok {
+				if err := validateWhen(wObj, path+"/when"); err != nil {
+					return err
+				}
+			}
+		}
+		if nodeType == "action" {
+			if eff, ok := node["effect"].(map[string]any); ok {
+				if err := validateEffect(eff, path+"/effect"); err != nil {
+					return err
+				}
+			}
+		}
+		if nodeType == "buttonGroup" {
+			if actions, ok := node["actions"].([]any); ok {
+				for i, a := range actions {
+					if aObj, ok := a.(map[string]any); ok {
+						if eff, ok := aObj["effect"].(map[string]any); ok {
+							if err := validateEffect(eff, fmt.Sprintf("%s/actions/%d/effect", path, i)); err != nil {
+								return err
+							}
+						}
+					}
+				}
+			}
+		}
+		if nodeType == "tabAction" {
+			stackID, _ := node["tabs"].(string)
+			tabID, _ := node["tabId"].(string)
+			if stackID == "" {
+				return &ValidationError{Path: path + "/tabs", Message: "tabs must reference a tabs component id"}
+			}
+			if _, exists := tabsIDs[stackID]; !exists {
+				return &ValidationError{
+					Path:    path + "/tabs",
+					Message: fmt.Sprintf("tabs component %q does not exist", stackID),
+				}
+			}
+			if tabID == "" {
+				return &ValidationError{Path: path + "/tabId", Message: "tabId is required"}
+			}
+			if _, ok := tabsIDs[stackID][tabID]; !ok {
+				return &ValidationError{
+					Path:    path + "/tabId",
+					Message: fmt.Sprintf("tab id %q is not defined in tabs component %q", tabID, stackID),
+				}
+			}
+		}
+		if nodeType == "table" {
+			if rowTabNav, ok := node["rowTabNavigate"].(map[string]any); ok {
+				tabsID, _ := rowTabNav["tabs"].(string)
+				if _, exists := tabsIDs[tabsID]; !exists {
+					return &ValidationError{
+						Path:    path + "/rowTabNavigate/tabs",
+						Message: fmt.Sprintf("tabs component %q does not exist", tabsID),
+					}
+				}
+			}
+			if rowNav, ok := node["rowNavigate"].(map[string]any); ok {
+				stackID, _ := rowNav["pageStack"].(string)
+				if _, exists := pageStackPages[stackID]; !exists {
+					return &ValidationError{
+						Path:    path + "/rowNavigate/pageStack",
+						Message: fmt.Sprintf("pageStack %q does not match any pageStack component id", stackID),
+					}
+				}
+			}
+			if cols, ok := node["columns"].([]any); ok {
+				for i, col := range cols {
+					if colObj, ok := col.(map[string]any); ok {
+						kind, _ := colObj["kind"].(string)
+						if kind == "tabNavigate" {
+							nav, ok := colObj["tabNavigate"].(map[string]any)
+							if !ok {
+								return &ValidationError{
+									Path:    fmt.Sprintf("%s/columns/%d/tabNavigate", path, i),
+									Message: "tabNavigate column kind requires a tabNavigate object",
+								}
+							}
+							tabsID, _ := nav["tabs"].(string)
+							if _, exists := tabsIDs[tabsID]; !exists {
+								return &ValidationError{
+									Path:    fmt.Sprintf("%s/columns/%d/tabNavigate/tabs", path, i),
+									Message: fmt.Sprintf("tabs component %q does not exist", tabsID),
+								}
+							}
+							tabID, _ := nav["tabId"].(string)
+							tabField, _ := nav["tabIdField"].(string)
+							if tabID == "" && tabField == "" {
+								return &ValidationError{
+									Path:    fmt.Sprintf("%s/columns/%d/tabNavigate", path, i),
+									Message: "tabNavigate column requires tabId or tabIdField",
+								}
+							}
+							if tabID != "" {
+								if _, ok := tabsIDs[tabsID][tabID]; !ok {
+									return &ValidationError{
+										Path:    fmt.Sprintf("%s/columns/%d/tabNavigate/tabId", path, i),
+										Message: fmt.Sprintf("tab id %q is not defined in tabs component %q", tabID, tabsID),
+									}
+								}
+							}
+							continue
+						}
+						if kind != "navigate" {
+							continue
+						}
+						nav, ok := colObj["navigate"].(map[string]any)
+						if !ok {
+							return &ValidationError{
+								Path:    fmt.Sprintf("%s/columns/%d/navigate", path, i),
+								Message: "navigate column kind requires a navigate object",
+							}
+						}
+						stackID, _ := nav["pageStack"].(string)
+						if _, exists := pageStackPages[stackID]; !exists {
+							return &ValidationError{
+								Path:    fmt.Sprintf("%s/columns/%d/navigate/pageStack", path, i),
+								Message: fmt.Sprintf("pageStack %q does not match any pageStack component id", stackID),
+							}
+						}
+						pageID, _ := nav["pageId"].(string)
+						pageField, _ := nav["pageIdField"].(string)
+						if pageID == "" && pageField == "" {
+							return &ValidationError{
+								Path:    fmt.Sprintf("%s/columns/%d/navigate", path, i),
+								Message: "navigate column requires pageId or pageIdField",
+							}
+						}
+						if pageID != "" {
+							if _, ok := pageStackPages[stackID][pageID]; !ok {
+								return &ValidationError{
+									Path:    fmt.Sprintf("%s/columns/%d/navigate/pageId", path, i),
+									Message: fmt.Sprintf("page id %q is not defined in pageStack %q", pageID, stackID),
 								}
 							}
 						}
