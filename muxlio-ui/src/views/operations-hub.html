@@ -83,11 +83,54 @@
 </template>
 
 <template data-view="create-operational-automation-label">
-<label>Schedule<select name="kind"><option value="once">One time</option><option value="interval">Recurring interval</option><option value="cron">Cron</option></select></label>
+<label>Repeat<select name="kind">
+  <option value="once">One time</option>
+  <option value="interval">At a fixed interval</option>
+  <option value="weekly">Weekly on selected days</option>
+  <option value="monthly-weekday">Monthly by weekday occurrence</option>
+  <option value="monthly-date">Monthly on a specific date</option>
+  <option value="monthly-step">Every few days within each month</option>
+  <option value="monthly-end">On the last day of each month</option>
+  <option value="cron">Custom cron</option>
+</select></label>
 </template>
 
 <template data-view="create-operational-automation-div">
-<div data-interval-fields>{{value0}}<label>Unit<select name="unit"><option value="minutes">Minutes</option><option value="hours">Hours</option><option value="days">Days</option><option value="seconds">Seconds</option></select></label></div><div data-cron-fields>{{value1}}{{value2}}</div><label>When executions overlap<select name="overlap"><option value="skip">Skip overlapping execution</option><option value="queue">Queue it</option><option value="allow">Allow overlap</option></select></label>
+<fieldset class="schedule-fields" data-schedule-modes="interval" hidden disabled>
+  {{value0}}<label>Unit<select name="unit"><option value="minutes">Minutes</option><option value="hours">Hours</option><option value="days">Days</option><option value="seconds">Seconds</option></select></label>
+</fieldset>
+<fieldset class="schedule-fields" data-schedule-modes="weekly" hidden disabled>
+  <legend>Days of the week</legend>
+  <div class="schedule-weekdays">{{value1}}</div>
+</fieldset>
+<fieldset class="schedule-fields" data-schedule-modes="monthly-weekday" hidden disabled>
+  <label>Day of the week<select name="monthWeekday" required><option value="">Choose a day</option>{{value2}}</select></label>
+  <fieldset class="schedule-fields">
+    <legend>Occurrences</legend>
+    <div class="schedule-weekdays">{{value6}}</div>
+  </fieldset>
+  <p class="subtle">Months without the selected occurrence are skipped.</p>
+</fieldset>
+<fieldset class="schedule-fields" data-schedule-modes="monthly-date" hidden disabled>
+  {{value7}}
+  <p class="subtle">Months without this date are skipped.</p>
+</fieldset>
+<fieldset class="schedule-fields" data-schedule-modes="monthly-step" hidden disabled>
+  {{value8}}{{value9}}
+  <p class="subtle">The count restarts on the chosen day each month.</p>
+</fieldset>
+<fieldset class="schedule-fields" data-schedule-modes="weekly monthly-weekday monthly-date monthly-step monthly-end" hidden disabled>{{value3}}</fieldset>
+<fieldset class="schedule-fields" data-schedule-modes="cron" hidden disabled>{{value4}}</fieldset>
+<fieldset class="schedule-fields" data-schedule-modes="weekly monthly-weekday monthly-date monthly-step monthly-end cron" hidden disabled>{{value5}}</fieldset>
+<label>When executions overlap<select name="overlap"><option value="skip">Skip overlapping execution</option><option value="queue">Queue it</option><option value="allow">Allow overlap</option></select></label>
+</template>
+
+<template data-view="month-day-bounds">
+required min="1" max="31"
+</template>
+
+<template data-view="schedule-day-choice">
+<label class="ops-check"><input type="checkbox" name="{{value0}}" value="{{value1}}">{{value2}}</label>
 </template>
 
 <template data-view="comparison-markup-ops-comparison-side">

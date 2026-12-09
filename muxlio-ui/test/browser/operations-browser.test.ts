@@ -83,7 +83,7 @@ const coordinator = createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost"),
     path = url.pathname,
     body = raw ? JSON.parse(raw) : null;
-  requests.push({ method: req.method, path, body });
+  requests.push({ method: req.method, path, body, raw });
   const send = (value, status = 200) => {
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(value));
@@ -406,7 +406,10 @@ const browser = await chromium.launch({
   headless: true,
   channel: process.env.MUXLIO_BROWSER_CHANNEL || "chrome",
 });
-const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+const page = await browser.newPage({
+  viewport: { width: 1440, height: 1000 },
+  timezoneId: "Europe/Dublin",
+});
 page.on("pageerror", (error) => errors.push(error.message));
 const goto = async (hash) => {
   await page.goto(`http://127.0.0.1:${port(ui)}${hash}`);
@@ -486,6 +489,109 @@ try {
     .locator('#automationList [data-ops-action="automation-history"]')
     .click();
   await waitText("#automationHistory", "started");
+  await page.clock.setFixedTime(new Date("2026-10-25T01:14:00Z"));
+  await page.locator("#createAutomation").click();
+  const dstForm = page.getByRole("dialog", { name: "Create schedule" });
+  await dstForm.getByLabel("Name").fill("clock-change");
+  const startAt = dstForm.locator('[name="startAt"]');
+  assert.equal(await startAt.inputValue(), "2026-10-25T01:15");
+  await startAt.fill("2026-03-29T01:30");
+  const create = dstForm.getByRole("button", { name: "Create", exact: true });
+  await create.click();
+  await dstForm.getByText("Choose a valid start time in your local timezone.").waitFor();
+  await startAt.fill("2026-10-25T01:15");
+  const exactInput = '{"value":9007199254740993,"ratio":0.1234567890123456789}';
+  await dstForm.locator('[name="input"]').fill(exactInput);
+  await create.click();
+  await waitText("#automationList", "clock-change");
+  const dstRequest = requests.find(
+    (r) => r.method === "POST" && r.path === "/v1/schedules" && r.body.id === "clock-change",
+  );
+  assert.equal(dstRequest.body.startAt, "2026-10-25T01:15:00.000Z");
+  assert.ok(dstRequest.raw.includes(`"input":${exactInput}`));
+  await page.clock.setFixedTime(new Date());
+
+  for (const [id, mode, expression, summary] of [
+    [
+      "weekly-days",
+      "weekly",
+      "15 9 * * 2,4",
+      "Every Tuesday and Thursday at 09:15 (Europe/Dublin)",
+    ],
+    [
+      "first-friday",
+      "monthly-weekday",
+      "15 9 * * 5#1",
+      "First Friday of each month at 09:15 (Europe/Dublin)",
+    ],
+    [
+      "last-friday",
+      "monthly-weekday",
+      "15 9 * * 5L",
+      "Last Friday of each month at 09:15 (Europe/Dublin)",
+    ],
+    [
+      "first-and-last-friday",
+      "monthly-weekday",
+      "15 9 * * 5#1,5L",
+      "First and last Friday of each month at 09:15 (Europe/Dublin)",
+    ],
+    [
+      "every-third-day",
+      "monthly-step",
+      "15 9 3/3 * *",
+      "Every 3 days from day 3 of each month at 09:15 (Europe/Dublin)",
+    ],
+    [
+      "month-date",
+      "monthly-date",
+      "15 9 31 * *",
+      "Day 31 of each month at 09:15 (Europe/Dublin)",
+    ],
+    [
+      "last-calendar-day",
+      "monthly-end",
+      "15 9 L * *",
+      "Last day of each month at 09:15 (Europe/Dublin)",
+    ],
+  ]) {
+    await page.locator("#createAutomation").click();
+    const form = page.getByRole("dialog", { name: "Create schedule" });
+    await form.getByLabel("Name").fill(id);
+    await form.locator('select[name="kind"]').selectOption(mode);
+    await form.getByLabel("Time of day").fill("09:15");
+    await form.getByLabel("Timezone").fill("Europe/Dublin");
+    if (mode === "weekly") {
+      await form.getByRole("button", { name: "Create", exact: true }).click();
+      await form.getByText("Choose at least one weekday.").waitFor();
+      await form.getByRole("checkbox", { name: "Tuesday" }).check();
+      await form.getByRole("checkbox", { name: "Thursday" }).check();
+    } else if (mode === "monthly-weekday") {
+      if (id !== "last-friday") {
+        await form.getByRole("checkbox", { name: "First", exact: true }).check();
+      }
+      if (id !== "first-friday") {
+        await form.getByRole("checkbox", { name: "Last", exact: true }).check();
+      }
+      await form
+        .locator('select[name="monthWeekday"]')
+        .selectOption({ label: "Friday" });
+    } else if (mode === "monthly-date") {
+      await form.getByLabel("Day of the month", { exact: true }).fill("31");
+    } else if (mode === "monthly-step") {
+      await form.getByLabel("Repeat every (days)").fill("3");
+      await form.getByLabel("First day of the month to run").fill("3");
+    }
+    await form.getByRole("button", { name: "Create", exact: true }).click();
+    await waitText("#automationList", summary);
+    const { body } = requests.find(
+      (r) =>
+        r.method === "POST" && r.path === "/v1/schedules" && r.body.id === id,
+    );
+    assert.equal(body.kind, "cron");
+    assert.equal(body.cron, expression);
+    assert.equal(body.timezone, "Europe/Dublin");
+  }
   await page.getByRole("button", { name: "Webhooks", exact: true }).click();
   await page.locator("#createAutomation").click();
   assert.equal(await workflowPicker.inputValue(), digest);

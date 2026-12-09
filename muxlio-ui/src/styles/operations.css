@@ -6,6 +6,9 @@
 .ops-form input:not([type=checkbox]),.ops-form select,.ops-form textarea,.ops-toolbar select{min-width:0;width:100%;border:1px solid var(--border2);border-radius:8px;padding:9px 11px;background:var(--bg);color:var(--ink);font-size:13px}
 .ops-form textarea{resize:vertical;min-height:100px;font-family:var(--mono);font-size:12px;line-height:1.6}.ops-form select,.ops-toolbar select{appearance:auto}.ops-form input[type=file]{padding:12px}.ops-form [role=status]{margin:0;font-size:12px;color:var(--amber);overflow-wrap:anywhere}
 .ops-check,.ops-form .ops-check{display:flex;align-items:flex-start;gap:10px;font-weight:400;line-height:1.6}.ops-check input{margin-top:3px;accent-color:var(--teal)}
+.schedule-fields{display:grid;gap:8px;min-width:0;border:0}
+.schedule-fields legend{margin-bottom:6px;color:var(--muted);font-size:12px}
+.schedule-weekdays{display:flex;flex-wrap:wrap;gap:8px 16px}
 .ops-compare-form{grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:end;padding:18px;border:1px solid var(--border);border-radius:12px;margin:20px 0}
 .ops-import-form{grid-template-columns:1fr 1fr;align-items:start;padding:18px;border:1px solid var(--border);border-radius:12px;margin:20px 0}.ops-import-form>p{grid-column:1/-1;margin:0;font-size:12px;line-height:1.6}.ops-import-form>button{justify-self:start}
 .ops-table td{max-width:420px;vertical-align:top;overflow-wrap:anywhere}.ops-table td>small{display:block;font-size:11px;color:var(--muted);margin-top:6px;line-height:1.5}.ops-table .btn{font-size:11px;padding:5px 8px}.ops-table details{margin:5px 0}.ops-table summary{cursor:pointer;font-size:12px}.ops-table details p,.ops-table li{font-size:11px;line-height:1.6;overflow-wrap:anywhere}.ops-table meter{display:block;max-width:140px;margin-top:7px;width:100%}

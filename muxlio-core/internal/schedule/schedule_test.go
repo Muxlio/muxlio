@@ -21,6 +21,19 @@ func TestCronDSTAndTimezone(t *testing.T) {
 		{"quarter hour zone", "0 0 * * *", "Asia/Kathmandu", "2026-01-01T00:00:00Z", "2026-01-01T18:15:00Z", "2026-01-02T18:15:00Z"},
 		{"inclusive start", "*/15 9-10 * * 1-5", "UTC", "2026-11-06T09:00:00Z", "2026-11-06T09:00:00Z", "2026-11-06T09:15:00Z"},
 		{"day OR weekday", "0 0 1 * 0", "UTC", "2026-11-02T00:00:00Z", "2026-11-08T00:00:00Z", "2026-11-15T00:00:00Z"},
+		{"Tuesday and Thursday", "15 9 * * 2,4", "Europe/Dublin", "2026-03-26T09:15:00Z", "2026-03-26T09:15:00Z", "2026-03-31T08:15:00Z"},
+		{"last Friday", "0 9 * * 5L", "Europe/Dublin", "2026-02-01T00:00:00Z", "2026-02-27T09:00:00Z", "2026-03-27T09:00:00Z"},
+		{"last weekday is local", "30 23 * * 5L", "America/New_York", "2026-03-27T00:00:00Z", "2026-03-28T03:30:00Z", "2026-04-25T03:30:00Z"},
+		{"last Sunday and leap day", "0 0 * * 7L", "UTC", "2032-02-01T00:00:00Z", "2032-02-29T00:00:00Z", "2032-03-28T00:00:00Z"},
+		{"last weekday in a list", "0 0 * * 2,5L", "UTC", "2026-02-24T00:00:00Z", "2026-02-24T00:00:00Z", "2026-02-27T00:00:00Z"},
+		{"first Friday", "0 9 * * 5#1", "UTC", "2026-02-01T00:00:00Z", "2026-02-06T09:00:00Z", "2026-03-06T09:00:00Z"},
+		{"first and last Friday", "0 9 * * 5#1,5L", "UTC", "2026-02-01T00:00:00Z", "2026-02-06T09:00:00Z", "2026-02-27T09:00:00Z"},
+		{"skip months without a fifth Friday", "0 9 * * 5#5", "UTC", "2026-01-01T00:00:00Z", "2026-01-30T09:00:00Z", "2026-05-29T09:00:00Z"},
+		{"day step resets each month", "0 0 3/3 * *", "UTC", "2026-02-26T00:00:00Z", "2026-02-27T00:00:00Z", "2026-03-03T00:00:00Z"},
+		{"skip months without day 31", "0 0 31 * *", "UTC", "2026-01-01T00:00:00Z", "2026-01-31T00:00:00Z", "2026-03-31T00:00:00Z"},
+		{"last calendar day", "0 0 L * *", "UTC", "2032-02-01T00:00:00Z", "2032-02-29T00:00:00Z", "2032-03-31T00:00:00Z"},
+		{"last calendar day OR first Friday", "0 0 L * 5#1", "UTC", "2026-04-01T00:00:00Z", "2026-04-03T00:00:00Z", "2026-04-30T00:00:00Z"},
+		{"fall repeat crosses back into previous month", "30 23 L 10 *", "America/Goose_Bay", "2009-11-01T02:00:00Z", "2009-11-01T02:30:00Z", "2009-11-01T03:30:00Z"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := Definition{Kind: "cron", Cron: tc.expression, Timezone: tc.zone, StartAt: instant(t, tc.start)}
@@ -36,8 +49,26 @@ func TestCronDSTAndTimezone(t *testing.T) {
 	}
 }
 
+func TestCronStopsAtTimestampLimit(t *testing.T) {
+	d := Definition{Kind: "cron", Cron: "0 9 L 12 *", Timezone: "UTC", StartAt: instant(t, "9990-01-01T00:00:00Z")}
+	last := instant(t, "9999-12-31T09:00:00Z")
+	occurrences, err := d.NextOccurrences(last, 5)
+	if err != nil || len(occurrences) != 1 || !occurrences[0].Equal(last) {
+		t.Fatalf("occurrences=%v err=%v", occurrences, err)
+	}
+	next, err := d.Next(last)
+	if err != nil || next != nil {
+		t.Fatalf("next=%v err=%v", next, err)
+	}
+}
+
 func TestInvalidCron(t *testing.T) {
-	for _, expr := range []string{"", "@daily", "* * * * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *", "* * * * 8", "*/0 * * * *", "1-0 * * * *", "1,,2 * * * *", "a * * * *", "* * * * -1"} {
+	for _, expr := range []string{
+		"", "@daily", "* * * * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *",
+		"* * * * 8", "*/0 * * * *", "1-0 * * * *", "1,,2 * * * *", "a * * * *", "* * * * -1",
+		"* * * * L", "* * * * 8L", "* * * * 2-5L", "* * * * 5L/2", "* * 5L * *", "* * L/2 * *",
+		"* * * * 5#0", "* * * * 5#6", "* * * * 9#1", "* * * * 5#1/2", "* * 5#1 * *",
+	} {
 		if _, err := parseCron(expr); err == nil {
 			t.Errorf("accepted %q", expr)
 		}

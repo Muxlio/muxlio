@@ -10,14 +10,19 @@ import (
 type cron struct {
 	fields          [5]map[int]bool
 	dayAny, weekAny bool
+	lastDayOfMonth  bool
+	lastWeekdays    [7]bool
+	ordinalWeekdays [7][5]bool
 }
 
-// Five numeric fields support *, lists, inclusive ranges, and /steps.
+// Five fields support *, lists, inclusive ranges, and /steps. L selects the
+// last calendar day or the last occurrence of a weekday. weekday#n matches
+// the nth occurrence of that weekday in the month.
 // Restricted day-of-month and day-of-week fields are combined with OR.
 func parseCron(expression string) (*cron, error) {
 	parts := strings.Fields(expression)
 	if len(parts) != 5 {
-		return nil, fmt.Errorf("cron requires five numeric fields")
+		return nil, fmt.Errorf("cron requires five fields: minute, hour, day of month, month, weekday")
 	}
 	c := &cron{dayAny: parts[2] == "*", weekAny: parts[4] == "*"}
 	mins := [5]int{0, 0, 1, 1, 0}
@@ -25,6 +30,25 @@ func parseCron(expression string) (*cron, error) {
 	for i, part := range parts {
 		c.fields[i] = map[int]bool{}
 		for _, item := range strings.Split(part, ",") {
+			if i == 2 && item == "L" {
+				c.lastDayOfMonth = true
+				continue
+			}
+			if i == 4 && strings.HasSuffix(item, "L") {
+				if len(item) != 2 || item[0] < '0' || item[0] > '7' {
+					return nil, fmt.Errorf("invalid last weekday %q", item)
+				}
+				c.lastWeekdays[int(item[0]-'0')%7] = true
+				continue
+			}
+			if weekday, ordinal, ok := strings.Cut(item, "#"); i == 4 && ok {
+				if len(weekday) != 1 || weekday[0] < '0' || weekday[0] > '7' ||
+					len(ordinal) != 1 || ordinal[0] < '1' || ordinal[0] > '5' {
+					return nil, fmt.Errorf("invalid ordinal weekday %q", item)
+				}
+				c.ordinalWeekdays[int(weekday[0]-'0')%7][ordinal[0]-'1'] = true
+				continue
+			}
 			stepParts := strings.Split(item, "/")
 			if len(stepParts) > 2 {
 				return nil, fmt.Errorf("invalid cron field %q", part)
@@ -74,14 +98,24 @@ func parseCron(expression string) (*cron, error) {
 }
 
 func (c *cron) dateMatches(t time.Time) bool {
-	day, week := c.fields[2][t.Day()], c.fields[4][int(t.Weekday())]
+	if !c.fields[3][int(t.Month())] {
+		return false
+	}
+	date, weekday := t.Day(), t.Weekday()
+	day := c.fields[2][date]
+	week := c.fields[4][int(weekday)] || c.ordinalWeekdays[weekday][(date-1)/7]
+	if c.lastDayOfMonth || c.lastWeekdays[weekday] {
+		lastDay := time.Date(t.Year(), t.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
+		day = day || c.lastDayOfMonth && date == lastDay
+		week = week || c.lastWeekdays[weekday] && date+7 > lastDay
+	}
 	match := day || week
 	if c.dayAny || c.weekAny {
 		match = day && week
 	}
-	return c.fields[3][int(t.Month())] && match
+	return match
 }
 
-func (c *cron) matches(t time.Time) bool {
-	return c.fields[0][t.Minute()] && c.fields[1][t.Hour()] && c.dateMatches(t)
+func (c *cron) timeMatches(t time.Time) bool {
+	return c.fields[0][t.Minute()] && c.fields[1][t.Hour()]
 }

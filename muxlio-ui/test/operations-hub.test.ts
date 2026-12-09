@@ -92,7 +92,7 @@ test("the schedule picker distinguishes versions and submits the selected digest
       overlap: { value: "skip" },
       maxCatchUp: { value: "1" },
     },
-    querySelector: () => ({ hidden: false }),
+    querySelectorAll: () => [],
   };
   let markup = "";
   let submit: (value: typeof form) => Promise<void> = async () => {};

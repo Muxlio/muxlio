@@ -11,7 +11,12 @@ function hubMetric(label,value,note=''){return renderMetricCard(label,value,note
 function hubPager(key,offset,more){return renderPagination({label:key+' pages',summary:`Page ${Math.floor(offset/50)+1}`,previous:{attributes:{'data-hub-page':key,'data-offset':Math.max(0,offset-50)},disabled:offset===0},next:{attributes:{'data-hub-page':key,'data-offset':offset+50},disabled:!more}})}
 function hubClientPage(key,items,render,offset=0){hubPages.set(key,{items,render,offset});return renderViewTemplate("operations-hub/hub-client-page-div", [viewValue(esc(key)), viewValue(render(items.slice(offset,offset+50))+hubPager(key,offset,offset+50<items.length))])}
 function hubStatus(value){return renderStatusBadge(stateClass(value)||'queued', value||'Unavailable')}
-async function hubPost(path,body){return api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})}
+function hubPostJSON(path: string, body: string) {
+  return api(path, {method: "POST", headers: {"Content-Type": "application/json"}, body});
+}
+function hubPost(path, body) {
+  return hubPostJSON(path, JSON.stringify(body));
+}
 async function hubRead(id,work){const n=(hubRequests.get(id)||0)+1;hubRequests.set(id,n);const isCurrent=()=>hubRequests.get(id)===n;try{const html=await work(isCurrent);if(isCurrent())hubSet(id,html)}catch(err){if(isCurrent()&&err.name!=='AbortError')hubSet(id,renderNotice(err.message, {error:true}))}}
 function hubJSON(value,label){try{return JSON.parse(value)}catch{throw Error(`${label} must be valid JSON.`)}}
 function hubField(label,name,type='text',value='',extra=''){return renderInputField(label,name,type,value,componentBody(extra))}
@@ -96,6 +101,53 @@ async function loadWorkerCapabilityPage(workerID,name,version=''){
 }
 
 const automationNames={schedules:'Schedules',triggers:'Webhooks',subscriptions:'Subscriptions',deadletters:'Dead letters'};
+const scheduleWeekdays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const scheduleOrdinals = { "1": "First", "2": "Second", "3": "Third", "4": "Fourth", "5": "Fifth", L: "Last" };
+
+function describeSchedule(item: {
+  kind: string;
+  startAt?: string;
+  intervalSeconds?: number;
+  cron?: string;
+  timezone?: string;
+}) {
+  if (item.kind === "once") return `One time · ${date(item.startAt)}`;
+  if (item.kind === "interval") return `Every ${MuxlioFormat.duration(item.intervalSeconds, "seconds")}`;
+
+  const [minute, hour, day, month, weekdays] = item.cron?.trim().split(/\s+/) ?? [];
+  const custom = `Cron · ${item.cron} (${item.timezone})`;
+  if (month !== "*" || !/^\d{1,2}$/.test(minute) || !/^\d{1,2}$/.test(hour)) return custom;
+  const time = `${hour.padStart(2, "0")}:${minute.padStart(2, "0")} (${item.timezone})`;
+  if (day === "*") {
+    const occurrences = (weekdays ?? "").split(",").map(token =>
+      /^([0-7])(?:#([1-5])|L)$/.exec(token)
+    );
+    const first = occurrences[0];
+    if (first && occurrences.every(match => match?.[1] === first[1])) {
+      const labels = [...new Set(occurrences.map(match => scheduleOrdinals[match[2] ?? "L"]))];
+      const ordinals = new Intl.ListFormat("en").format(
+        labels.map((label, index) => index ? label.toLowerCase() : label),
+      );
+      const weekday = scheduleWeekdays[Number(first[1]) % 7];
+      return `${ordinals} ${weekday} of each month at ${time}`;
+    }
+    if (/^[0-7](?:,[0-7])*$/.test(weekdays)) {
+      const names = [...new Set(weekdays.split(",").map(value => scheduleWeekdays[Number(value) % 7]))];
+      return `Every ${new Intl.ListFormat("en").format(names)} at ${time}`;
+    }
+  }
+  if (weekdays === "*") {
+    if (day === "L") return `Last day of each month at ${time}`;
+    if (/^\d{1,2}$/.test(day)) return `Day ${Number(day)} of each month at ${time}`;
+    const step = /^(\d{1,2})\/(\d{1,2})$/.exec(day);
+    if (step) {
+      const every = Number(step[2]) === 1 ? "Every day" : `Every ${Number(step[2])} days`;
+      return `${every} from day ${Number(step[1])} of each month at ${time}`;
+    }
+  }
+  return custom;
+}
+
 async function loadAutomation(){
  const kind=hubState.automation;
  const title=(document.getElementById('automationTitle') as UIElement),create=(document.getElementById('createAutomation') as UIElement);if(title)title.textContent=automationNames[kind];if(create){create.hidden=kind==='deadletters';create.textContent=`Create ${kind==='schedules'?'schedule':kind==='triggers'?'webhook':'subscription'}`;}
@@ -106,7 +158,7 @@ async function loadAutomation(){
   const render=rows=>kind==='deadletters'?hubTable(['Subscription','Run','Attempts','Last failure',''],rows.map(d=>renderViewTemplate("operations-hub/render-tr", [viewValue(esc(d.subscriptionId)), viewValue(hubRun(d.runId)), viewValue(esc(d.attempts)), viewValue(esc(d.maxRetries)), viewValue(esc(d.lastError||'Unavailable')), viewValue(hubButton('requeue','Review redelivery',renderViewTemplate("operations-hub/render-fragment", [viewValue(esc(d.id))])))])),'No dead letters'):hubTable(['Name','Status',kind==='schedules'?'Next occurrence':'Target','Configuration',''],rows.map(item=>{
    const enabled=kind==='schedules'?!item.paused:item.enabled;
    const rev=`r${item.revision||1}`;
-   const config=kind==='schedules'?`${rev} · ${item.kind} · ${item.kind==='interval'?MuxlioFormat.duration(item.intervalSeconds,'seconds'):item.cron||date(item.startAt)} · ${item.overlap}`:kind==='triggers'?`${rev} · Signature: ${item.signatureScheme} · deduplication ${MuxlioFormat.duration(item.deduplicationSeconds,'seconds')}`:`${rev} · ${(item.eventTypes||[]).join(', ')}`;
+   const config=kind==='schedules'?`${rev} · ${describeSchedule(item)} · ${item.overlap}`:kind==='triggers'?`${rev} · Signature: ${item.signatureScheme} · deduplication ${MuxlioFormat.duration(item.deduplicationSeconds,'seconds')}`:`${rev} · ${(item.eventTypes||[]).join(', ')}`;
    return renderViewTemplate("operations-hub/render-tr-2", [viewValue(esc(item.id)), viewValue(''), viewValue(hubStatus(item.archived?'archived':kind==='schedules'&&enabled&&!item.nextFire?'finished':enabled?'enabled':'paused')), viewValue(kind==='schedules'?esc(item.nextFire?date(item.nextFire):'No further occurrences'):kind==='triggers'?renderViewTemplate("operations-hub/render-code", [viewValue(esc(item.id))]):esc(item.target)), viewValue(esc(config)), viewValue(hubButton('automation-history','History',renderViewTemplate("operations-hub/render-fragment-2", [viewValue(kind), viewValue(esc(item.id))]))), viewValue(item.archived?'':hubButton('automation-toggle',enabled?'Pause':'Enable',renderViewTemplate("operations-hub/render-fragment-3", [viewValue(kind), viewValue(esc(item.id)), viewValue(!enabled)])))]);
   }),`No ${automationNames[kind].toLowerCase()} configured`);
   return kind==='deadletters'?render(items)+hubPager('deadletters',offset,page.hasMore):hubClientPage(`automation-list-${kind}`,items,render);
@@ -122,24 +174,119 @@ async function showAutomationHistory(kind,id,offset=0){
  });
 }
 
+function renderScheduleFields() {
+  const weekdays = [1, 2, 3, 4, 5, 6, 0];
+  const monthDayBounds = renderViewTemplate("operations-hub/month-day-bounds");
+  return hubText("Run input JSON", "input", "{}", "required") +
+    renderViewTemplate("operations-hub/create-operational-automation-label") +
+    hubField("Starts no earlier than (your local time)", "startAt", "datetime-local", "", "required") +
+    renderViewTemplate("operations-hub/create-operational-automation-div", [
+      hubField("Repeat every", "interval", "number", "1", renderViewTemplate("operations-hub/create-operational-automation-fragment")),
+      weekdays.map(day => renderViewTemplate("operations-hub/schedule-day-choice", ["weekday", String(day), scheduleWeekdays[day]])).join(""),
+      weekdays.map(day => renderViewTemplate("shared/select-option", [String(day), scheduleWeekdays[day]])).join(""),
+      hubField("Time of day", "calendarTime", "time", "09:00", "required"),
+      hubField("Cron expression", "cron", "text", "0 * * * *", "required"),
+      hubField("Timezone", "timezone", "text", Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC", "required"),
+      Object.entries(scheduleOrdinals).map(([ordinal, label]) =>
+        renderViewTemplate("operations-hub/schedule-day-choice", ["monthOrdinal", ordinal, label])
+      ).join(""),
+      hubField("Day of the month", "monthDate", "number", "1", monthDayBounds),
+      hubField("Repeat every (days)", "monthStep", "number", "3", monthDayBounds),
+      hubField("First day of the month to run", "monthStart", "number", "3", monthDayBounds),
+    ]) +
+    hubField("Maximum catch-up executions", "maxCatchUp", "number", "1", renderViewTemplate("operations-hub/create-operational-automation-fragment-2"));
+}
+
+function scheduleLocalMinute(instant: Date) {
+  return new Date(instant.getTime() - instant.getTimezoneOffset() * 60_000)
+    .toISOString().slice(0, 16);
+}
+
+function scheduleRequest(form: ReturnType<typeof hubDialog>, defaultStart: Date) {
+  const v = form.elements;
+  const mode = v.kind.value;
+  const start = v.startAt.value === scheduleLocalMinute(defaultStart)
+    ? defaultStart
+    : new Date(v.startAt.value);
+  if (!Number.isFinite(start.getTime()) || scheduleLocalMinute(start) !== v.startAt.value.slice(0, 16)) {
+    throw Error("Choose a valid start time in your local timezone.");
+  }
+  const schedule = {
+    workflowDigest: v.workflowDigest.value,
+    startAt: start.toISOString(),
+    overlap: v.overlap.value,
+    maxCatchUp: Number(v.maxCatchUp.value),
+  };
+  if (mode === "once") return {...schedule, kind: "once"};
+  if (mode === "interval") {
+    const seconds = {seconds: 1, minutes: 60, hours: 3600, days: 86400};
+    return {...schedule, kind: "interval", intervalSeconds: Number(v.interval.value) * seconds[v.unit.value]};
+  }
+  const timezone = v.timezone.value.trim();
+  if (mode === "cron") return {...schedule, kind: "cron", cron: v.cron.value.trim(), timezone};
+
+  const [hour, minute] = v.calendarTime.value.split(":").map(Number);
+  let day = "*";
+  let weekdays = "*";
+  switch (mode) {
+    case "weekly":
+      weekdays = new FormData(form).getAll("weekday").join(",");
+      if (!weekdays) throw Error("Choose at least one weekday.");
+      break;
+    case "monthly-weekday":
+      weekdays = new FormData(form).getAll("monthOrdinal")
+        .map(ordinal => `${v.monthWeekday.value}${ordinal === "L" ? "L" : "#" + ordinal}`)
+        .join(",");
+      if (!weekdays) throw Error("Choose at least one weekday occurrence.");
+      break;
+    case "monthly-date":
+      day = String(Number(v.monthDate.value));
+      break;
+    case "monthly-step":
+      day = `${Number(v.monthStart.value)}/${Number(v.monthStep.value)}`;
+      break;
+    case "monthly-end":
+      day = "L";
+      break;
+  }
+  return {...schedule, kind: "cron", cron: `${minute} ${hour} ${day} * ${weekdays}`, timezone};
+}
+
 async function createOperationalAutomation(){
  const kind=hubState.automation;if(kind==='deadletters')return;
  const workflow=kind==='subscriptions'?'':renderWorkflowVersionPicker((await api('/v1/workflow-versions')).workflowVersions||[]);
  if(kind!=='subscriptions'&&!workflow)throw Error('Register a workflow version before creating automation.');
  let fields=hubField('Name','id','text','',renderViewTemplate("operations-hub/fields-fragment"));
- if(kind==='schedules')fields+=workflow+hubText('Run input JSON','input','{}','required')+renderViewTemplate("operations-hub/create-operational-automation-label")+hubField('Start at','startAt','datetime-local','','required')+renderViewTemplate("operations-hub/create-operational-automation-div", [viewValue(hubField('Repeat every','interval','number','1',renderViewTemplate("operations-hub/create-operational-automation-fragment"))), viewValue(hubField('Cron expression','cron','text','0 * * * *')), viewValue(hubField('Timezone','timezone','text',Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC'))])+hubField('Maximum catch-up executions','maxCatchUp','number','1',renderViewTemplate("operations-hub/create-operational-automation-fragment-2"))+renderPlaceholder("Creating the schedule enables execution at its start time.", "subtle");
+ if(kind==='schedules')fields+=workflow+renderScheduleFields();
  if(kind==='triggers')fields+=workflow+hubField('Signing secret','secret','password','',renderViewTemplate("operations-hub/create-operational-automation-fragment-3"))+hubText('Input mapping JSON (optional; empty uses the event payload)','mapping')+hubField('Deduplication window, seconds','dedup','number','86400',renderViewTemplate("operations-hub/create-operational-automation-fragment-4"))+renderPlaceholder("Incoming payloads must use the configured HMAC signature. Secrets are write-only.", "subtle");
  if(kind==='subscriptions')fields+=hubField('Destination URL','target','url','',renderViewTemplate("operations-hub/create-operational-automation-fragment-5"))+hubField('Signing secret','secret','password','',renderViewTemplate("operations-hub/create-operational-automation-fragment-3"))+hubField('Event types, comma separated','events','text','run.succeeded,run.failed','required')+hubField('Maximum retries','retries','number','5',renderViewTemplate("operations-hub/create-operational-automation-fragment-6"))+hubField('Payload fields to redact, comma separated','redact')+renderPlaceholder("Creating a subscription enables signed deliveries to this destination.", "subtle");
+ const defaultStart = new Date(Date.now() + 60_000);
+ defaultStart.setUTCSeconds(0, 0);
  const form=hubDialog(`Create ${kind==='schedules'?'schedule':kind==='triggers'?'webhook':'subscription'}`,fields,async f=>{
   const v=f.elements,body: Record<string, any>={id:v.id.value};
-  if(kind==='schedules'){Object.assign(body,{workflowDigest:v.workflowDigest.value,input:hubJSON(v.input.value,'Run input'),kind:v.kind.value,startAt:new Date(v.startAt.value).toISOString(),overlap:v.overlap.value,maxCatchUp:Number(v.maxCatchUp.value)});if(body.kind==='interval')body.intervalSeconds=Number(v.interval.value)*{seconds:1,minutes:60,hours:3600,days:86400}[v.unit.value];if(body.kind==='cron')Object.assign(body,{cron:v.cron.value,timezone:v.timezone.value});}
-  if(kind==='triggers'){Object.assign(body,{workflowDigest:v.workflowDigest.value,secret:v.secret.value,deduplicationSeconds:Number(v.dedup.value),enabled:true});if(v.mapping.value.trim())body.inputMapping=hubJSON(v.mapping.value,'Input mapping');}
-  if(kind==='subscriptions')Object.assign(body,{target:v.target.value,secret:v.secret.value,eventTypes:v.events.value.split(',').map(s=>s.trim()).filter(Boolean),redactFields:v.redact.value.split(',').map(s=>s.trim()).filter(Boolean),maxRetries:Number(v.retries.value),enabled:true});
-  await hubPost(`/v1/${kind}`,body);if(v.secret)v.secret.value='';await loadAutomation();
+  if (kind === 'schedules') {
+    const input = v.input.value.trim();
+    hubJSON(input, "Run input");
+    const definition = JSON.stringify({...body, ...scheduleRequest(f, defaultStart)});
+    // Send the original JSON so numeric literals reach the coordinator intact.
+    await hubPostJSON("/v1/schedules", `{"input":${input},${definition.slice(1)}`);
+  } else {
+    if(kind==='triggers'){Object.assign(body,{workflowDigest:v.workflowDigest.value,secret:v.secret.value,deduplicationSeconds:Number(v.dedup.value),enabled:true});if(v.mapping.value.trim())body.inputMapping=hubJSON(v.mapping.value,'Input mapping');}
+    if(kind==='subscriptions')Object.assign(body,{target:v.target.value,secret:v.secret.value,eventTypes:v.events.value.split(',').map(s=>s.trim()).filter(Boolean),redactFields:v.redact.value.split(',').map(s=>s.trim()).filter(Boolean),maxRetries:Number(v.retries.value),enabled:true});
+    await hubPost(`/v1/${kind}`,body);
+    if(v.secret)v.secret.value='';
+  }
+  await loadAutomation();
  },'Create');
  if(kind==='schedules'){
-  const local=new Date(Date.now()+60000);local.setMinutes(local.getMinutes()-local.getTimezoneOffset());form.elements.startAt.value=local.toISOString().slice(0,16);
-  const update=()=>{form.querySelector<UIElement>('[data-interval-fields]').hidden=form.elements.kind.value!=='interval';form.querySelector<UIElement>('[data-cron-fields]').hidden=form.elements.kind.value!=='cron'};form.elements.kind.onchange=update;update();
+  form.elements.startAt.value = scheduleLocalMinute(defaultStart);
+  const update = () => {
+    for (const fields of form.querySelectorAll<HTMLFieldSetElement>("[data-schedule-modes]")) {
+      const visible = fields.dataset.scheduleModes!.split(" ").includes(form.elements.kind.value);
+      fields.hidden = fields.disabled = !visible;
+    }
+  };
+  form.elements.kind.onchange=update;update();
  }
 }
 

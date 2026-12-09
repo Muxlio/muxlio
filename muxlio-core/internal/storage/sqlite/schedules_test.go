@@ -29,6 +29,42 @@ func scheduleFixture(t *testing.T, s *Store) schedule.Definition {
 	return schedule.Definition{ID: "clock", WorkflowDigest: digest, Input: json.RawMessage(`42`), Kind: "interval", StartAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), IntervalSeconds: 60, Overlap: "allow", MaxCatchUp: 3}
 }
 
+func TestSparseMonthlyScheduleKeepsOtherSchedulesRunning(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	regular := scheduleFixture(t, s)
+	regular.ID = "a-regular"
+	regular.Kind = "once"
+	regular.IntervalSeconds = 0
+	regular.StartAt = time.Date(2044, time.February, 29, 9, 0, 0, 0, time.UTC)
+	if err := s.CreateSchedule(regular); err != nil {
+		t.Fatal(err)
+	}
+
+	sparse := regular
+	sparse.ID = "z-sparse"
+	sparse.Kind = "cron"
+	sparse.Cron = "0 9 * 2 1#5"
+	sparse.Timezone = "UTC"
+	if err := s.CreateSchedule(sparse); err != nil {
+		t.Fatal(err)
+	}
+
+	ids, err := s.TickSchedules(regular.StartAt)
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("created runs=%v err=%v", ids, err)
+	}
+	got, err := s.GetSchedule(sparse.ID)
+	want := time.Date(2072, time.February, 29, 9, 0, 0, 0, time.UTC)
+	if err != nil || got.NextFire == nil || !got.NextFire.Equal(want) {
+		t.Fatalf("next=%v err=%v want=%v", got.NextFire, err, want)
+	}
+}
+
 func TestScheduleRestartPolicies(t *testing.T) {
 	for _, mode := range []string{"allow", "skip", "queue"} {
 		t.Run(mode, func(t *testing.T) {

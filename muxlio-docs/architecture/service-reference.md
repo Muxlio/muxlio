@@ -467,13 +467,23 @@ cannot be edited. Registering a newer workflow version never changes a schedule.
 `kind` is `once`, `interval` or `cron`. `startAt` is an inclusive absolute
 timestamp. A one-time schedule fires at that timestamp. An interval additionally
 requires `intervalSeconds` (1–315360000), anchored to `startAt` in elapsed UTC
-time, without clock drift. A cron schedule requires five numeric fields
+time, without clock drift. A cron schedule requires five fields
 (minute, hour, day of month, month, weekday), supporting `*`, comma lists,
 inclusive ranges and `/steps`, plus an explicit IANA `timezone` (not `Local`).
-Sunday is 0 or 7. Restricted day-of-month and weekday fields use OR; when
-either starts with `*`, both fields must match. Cron starts at the first
-matching minute at or after `startAt`. Impossible expressions without a match
-within eight years are rejected. Timezone data is bundled with the binary.
+Sunday is 0 or 7. For example, `15 9 * * 2,4` runs every Tuesday and Thursday
+at 09:15 local time. The weekday field supports `5#1` for the first Friday and
+`5L` for the last Friday of each month. The ordinal may be 1 through 5, and
+`5#1,5L` selects both the first and last Friday. The
+day-of-month field supports `L` for the last calendar day and `3/3` for days
+3, 6, 9, and so on through the end of each month. Dates and weekday occurrences
+beyond the end of a month are skipped.
+
+Restricted day-of-month and weekday fields use OR. When either field is a bare
+`*`, both fields must match. Cron starts at the first matching minute at or
+after `startAt`. The scheduler searches one 400-year calendar cycle, bounded
+by the largest year representable in JSON timestamps. A schedule needs a
+first occurrence to be created. With no further occurrence it is finished.
+Timezone data is bundled with the binary.
 
 Cron uses local wall time with fixed DST policy: nonexistent times during a
 spring jump are skipped; a repeated minute during a fall-back fires twice,

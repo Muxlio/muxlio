@@ -131,13 +131,17 @@ func (d Definition) Validate() error {
 func (d Definition) First() (*time.Time, error) {
 	t := d.StartAt.UTC()
 	if d.Kind == "cron" {
-		return d.Next(t.Add(-time.Nanosecond))
+		first, err := d.Next(t.Add(-time.Nanosecond))
+		if err == nil && first == nil {
+			return nil, fmt.Errorf("cron has no representable occurrence within a 400-year calendar cycle")
+		}
+		return first, err
 	}
 	return &t, nil
 }
 
-// Next returns the first occurrence strictly after t. Cron walks UTC minutes:
-// nonexistent local times never match; both instances of a repeated time match.
+// Next returns the first occurrence strictly after t, or nil if exhausted.
+// Nonexistent cron minutes never match; both instances of a repeated minute match.
 func (d Definition) Next(t time.Time) (*time.Time, error) {
 	switch d.Kind {
 	case "once":
@@ -162,15 +166,33 @@ func (d Definition) Next(t time.Time) (*time.Time, error) {
 			return nil, err
 		}
 		candidate := t.UTC().Truncate(time.Minute).Add(time.Minute)
-		limit := candidate.AddDate(8, 0, 0)
+		// Weekdays and leap days repeat over a 400-year Gregorian cycle.
+		limit := candidate.AddDate(400, 0, 0)
+		jsonLimit := time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+		if jsonLimit.Before(limit) {
+			limit = jsonLimit
+		}
 		for candidate.Before(limit) {
 			local := candidate.In(loc)
-			if c.matches(local) {
-				return &candidate, nil
+			if c.dateMatches(local) {
+				if c.timeMatches(local) {
+					return &candidate, nil
+				}
+				candidate = candidate.Add(time.Minute)
+				continue
 			}
-			candidate = candidate.Add(time.Minute)
+			// Skip this local date without jumping over an offset change.
+			minutesLeft := 24*60 - 60*local.Hour() - local.Minute()
+			next := candidate.Add(time.Duration(minutesLeft) * time.Minute)
+			if _, zoneEnd := local.ZoneBounds(); zoneEnd.After(candidate) && zoneEnd.Before(next) {
+				next = zoneEnd.UTC().Truncate(time.Minute)
+				if next.Before(zoneEnd) {
+					next = next.Add(time.Minute)
+				}
+			}
+			candidate = next
 		}
-		return nil, fmt.Errorf("cron has no occurrence within eight years")
+		return nil, nil
 	}
 	return nil, fmt.Errorf("invalid schedule kind")
 }
