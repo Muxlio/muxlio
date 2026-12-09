@@ -80,8 +80,8 @@
 <option value="{{value0}}"{{value1}}>{{value2}}</option>
 </template>
 
-<template data-view="chips-analytics-filter-chip">
-<span class="analytics-filter-chip">{{value0}}</span>
+<template data-view="state-checkbox">
+<label><input type="checkbox" name="state" value="{{value0}}"{{value1}}><span>{{value2}}</span></label>
 </template>
 
 <template data-view="previous-btn">
@@ -98,23 +98,34 @@
 
 <template data-view="analytics-filter-bar-markup-analytics-panel">
 <section class="analytics-panel analytics-filters" aria-label="Analytics filters">
-    <form id="analyticsFiltersForm" class="analytics-filter-form">
-      <div class="analytics-filter-row">
-        <label>Range <select name="preset" aria-label="Time range preset">{{value0}}</select></label>
-        <label class="analytics-custom-range"{{value1}}>From <input name="from" type="datetime-local" value="{{value2}}"></label>
-        <label class="analytics-custom-range"{{value3}}>To <input name="to" type="datetime-local" value="{{value4}}"></label>
-        <details class="analytics-advanced"><summary>More filters</summary><div class="analytics-advanced-fields"><label>State <select name="state" multiple size="3" aria-label="Run states">{{value5}}</select></label>
-
-        <label>Executor <input name="executor" value="{{value6}}" placeholder="executor filter"></label>
-        <label>Label timezone <select name="tz" aria-label="Chart label timezone"><option value="UTC"{{value7}}>UTC</option><option value="{{value8}}"{{value9}}>Local</option></select></label>
-        </div></details><label>Workflow <input name="workflow" value="{{value10}}" placeholder="All workflows"></label><button type="submit" class="btn">Apply filters</button>
+  <form id="analyticsFiltersForm" class="analytics-filter-form">
+    <div class="analytics-filter-row">
+      <label>Range <select name="preset" aria-label="Time range preset">{{value0}}</select></label>
+      <label class="analytics-workflow-filter">Workflow <input name="workflow" value="{{value1}}" placeholder="All workflows"></label>
+      <div class="analytics-filter-actions">
+        <button type="button" class="btn" aria-expanded="false" aria-controls="analyticsAdvancedFilters" id="analyticsMoreFilters">{{value2}}<span aria-hidden="true" class="analytics-filter-chevron"></span></button>
         <button type="button" class="btn ghost" id="analyticsResetFilters">Reset</button>
+        <button type="submit" class="btn primary">Apply filters</button>
       </div>
-    </form>
-    <div class="analytics-filter-chips" aria-live="polite">{{value11}}</div>
-    {{value12}}
-    {{value13}}
-  </section>
+    </div>
+    <div class="analytics-secondary-filters" id="analyticsCustomRange"{{value3}}>
+      <label>From <input name="from" type="datetime-local" value="{{value4}}"></label>
+      <label>To <input name="to" type="datetime-local" value="{{value5}}"></label>
+    </div>
+    <div class="analytics-secondary-filters" id="analyticsAdvancedFilters" hidden>
+      <fieldset class="analytics-state-filter">
+        <legend>Run state</legend>
+        <div>{{value6}}</div>
+      </fieldset>
+      <label>Executor <input name="executor" value="{{value7}}" placeholder="All executors"></label>
+      <label>Chart label timezone
+        <select name="tz">{{value8}}</select>
+      </label>
+      <p class="analytics-filter-note">Buckets use UTC. Runs are counted by creation time and usage by attempt time.</p>
+    </div>
+  </form>
+  {{value9}}
+</section>
 </template>
 
 <template data-view="rows-analytics-run-link">

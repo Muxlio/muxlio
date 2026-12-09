@@ -62,6 +62,91 @@ test("cancelled attempts with unresolved effects can be resolved", () => {
   );
 });
 
+test("the schedule picker distinguishes versions and submits the selected digest", async () => {
+  const launch = readFileSync(
+    new URL("./.generated/workflow-launch.js", import.meta.url),
+    "utf8",
+  );
+  const digest = (character: string) => "sha256:" + character.repeat(64);
+  const version = (character: string, current: boolean, retired = false) => ({
+    digest: digest(character),
+    name: "Example workflow",
+    createdAt: "2026-01-01T00:00:00Z",
+    workflows: [{ workflowId: "example", current }],
+    retired,
+  });
+  const sharedVersion = version("a", true);
+  sharedVersion.workflows.push({ workflowId: "archive", current: false });
+  const archiveVersion = {
+    ...version("d", true),
+    createdAt: "2026-01-02T00:00:00Z",
+    workflows: [{ workflowId: "archive", current: true }],
+  };
+  const form = {
+    elements: {
+      id: { value: "example-schedule" },
+      workflowDigest: { value: digest("b") },
+      input: { value: "{}" },
+      kind: { value: "once", onchange() {} },
+      startAt: { value: "" },
+      overlap: { value: "skip" },
+      maxCatchUp: { value: "1" },
+    },
+    querySelector: () => ({ hidden: false }),
+  };
+  let markup = "";
+  let submit: (value: typeof form) => Promise<void> = async () => {};
+  const context = vm.createContext({
+    document: {
+      addEventListener() {},
+      getElementById: () => null,
+      querySelector: () => ({
+        addEventListener() {},
+        querySelector: () => ({ addEventListener() {} }),
+        querySelectorAll: () => [],
+      }),
+    },
+    esc: String,
+    date: String,
+    loadWorkers() {},
+    showWbTab() {},
+    async api(path: string, init?: RequestInit) {
+      if (path === "/v1/workflow-versions") {
+        return {
+          workflowVersions: [
+            version("b", false),
+            sharedVersion,
+            version("c", false, true),
+            archiveVersion,
+          ],
+        };
+      }
+      assert.equal(path, "/v1/schedules");
+      assert.equal(init?.method, "POST");
+      assert.equal(JSON.parse(String(init?.body)).workflowDigest, digest("b"));
+    },
+    captureDialog(_title: string, fields: string, handler: typeof submit) {
+      markup = fields;
+      submit = handler;
+      return form;
+    },
+  });
+  vm.runInContext(
+    `${launch}\n${operations}\n${hub}\nhubDialog = captureDialog;
+     loadAutomation = async () => {};
+     hubState.automation = "schedules";`,
+    context,
+  );
+  await vm.runInContext("createOperationalAutomation()", context);
+  assert.match(
+    markup,
+    /<optgroup label="Default versions">.*Example workflow · example · 2026-01-01T00:00:00Z · a{12}<\/option><\/optgroup><optgroup label="Other versions">.*Example workflow · example · 2026-01-01T00:00:00Z · b{12}<\/option><\/optgroup>/,
+  );
+  assert.ok(!markup.includes(digest("c")));
+  assert.equal(markup.split(digest("a")).length, 2);
+  await submit(form);
+});
+
 test("worker operations show configured slots and zero capacity as draining", async () => {
   const elements = Object.fromEntries(
     ["workerRoster", "workerCapacitySummary", "workerList"].map((id) => [

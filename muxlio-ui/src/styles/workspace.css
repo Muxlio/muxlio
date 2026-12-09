@@ -285,3 +285,49 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}
     min-height: 44px;
   }
 }
+.workflow-input-guide {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  font-size: 13px;
+}
+
+.workflow-input-guide li {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
+.workflow-input-guide li > span {
+  margin-inline-start: 6px;
+}
+
+.workflow-input-guide li > p {
+  margin-top: 4px;
+}
+
+.workflow-input-guide code {
+  white-space: pre-wrap;
+}
+.workflow-input-fields {
+  min-width: 0;
+  border: 0;
+}
+
+.workflow-input-fields legend {
+  margin-bottom: 8px;
+}
+
+.workflow-input-fields > div {
+  display: grid;
+  gap: 12px;
+}
+
+#runWorkflowInputJSON > summary {
+  cursor: pointer;
+}
+
+#runWorkflowInputJSON > textarea {
+  margin-top: 8px;
+}

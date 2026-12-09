@@ -283,27 +283,36 @@ function analyticsAttemptLink(runId, attempt) {
 
 function analyticsFilterBarMarkup(model) {
   const f = model.filters || analyticsDefaultFilters();
-  const range = model.range || analyticsResolveRange(f);
-  const labels = analyticsActiveFilterLabels(f, range);
-  const stateOptions = ANALYTICS_RUN_STATES.map(st =>
-    renderViewTemplate("analytics/state-options-option", [viewValue(esc(st)), viewValue(f.states?.includes(st) ? ' selected' : ''), viewValue(esc(st))])
+  const states = ANALYTICS_RUN_STATES.map(state =>
+    renderViewTemplate("analytics/state-checkbox", [esc(state), f.states?.includes(state) ? ' checked' : '', esc(state)])
   ).join('');
   const rangeOptions = ['24h', '7d', '30d', '90d', 'custom'].map(p =>
     renderViewTemplate("analytics/state-options-option", [viewValue(esc(p)), viewValue(f.preset === p ? ' selected' : ''), viewValue(esc({'24h':'Last 24 hours','7d':'Last 7 days','30d':'Last 30 days','90d':'Last 90 days',custom:'Custom range'}[p]))])
   ).join('');
-  const chips = labels.map(l => renderViewTemplate("analytics/chips-analytics-filter-chip", [viewValue(esc(l.text))])).join('');
-  const compare = model.comparison;
-  const compareNote = compare && compare.priorRunCount > 0
-    ? renderPlaceholder(`${compare.priorLabel}: ${compare.priorRunCount} runs vs ${compare.currentRunCount} in current window (identical filters).`, "subtle analytics-compare")
-    : '';
+  const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const zones = [...new Set(['UTC', localZone, f.tz])].filter(Boolean).map(zone =>
+    renderViewTemplate("analytics/state-options-option", [esc(zone), f.tz === zone ? ' selected' : '', esc(zone === localZone && zone !== 'UTC' ? `Local (${zone})` : zone)])
+  ).join('');
+  const advancedCount = Number(!!f.states?.length) + Number(!!f.executor) + Number(f.tz !== 'UTC');
+  const moreLabel = advancedCount ? `More filters (${advancedCount})` : 'More filters';
   const total = model.totalRuns ?? model.runs.length;
   const loaded = model.runs.length;
   const offset = model.offset || 0;
-  const scopeNote = `Runs ${loaded ? offset + 1 : 0}–${offset + loaded} of ${total} · charts and accounting show this page`;
+  const scopeNote = offset || model.hasMore
+    ? `Runs ${loaded ? offset + 1 : 0}–${offset + loaded} of ${total} · charts and accounting show this page`
+    : `${total} ${total === 1 ? 'run' : 'runs'}`;
+  const compare = model.comparison;
+  const comparisonNote = compare?.priorRunCount > 0
+    ? ` · ${compare.priorRunCount} in the previous period`
+    : '';
   const previous = (f.page || 1) > 1 ? renderViewTemplate("analytics/previous-btn", [viewValue(f.page - 1)]) : '';
   const next = model.hasMore ? renderViewTemplate("analytics/next-btn", [viewValue((f.page || 1) + 1)]) : '';
-  const paging = renderViewTemplate("analytics/paging-analytics-pager", [viewValue(esc(scopeNote)), viewValue(previous), viewValue(next)]);
-  return renderViewTemplate("analytics/analytics-filter-bar-markup-analytics-panel", [viewValue(rangeOptions), viewValue(f.preset === 'custom' ? '' : ' hidden'), viewValue(esc(analyticsDateTimeLocalValue(f.from))), viewValue(f.preset === 'custom' ? '' : ' hidden'), viewValue(esc(analyticsDateTimeLocalValue(f.to))), viewValue(stateOptions), viewValue(esc(f.executor)), viewValue(f.tz === 'UTC' ? ' selected' : ''), viewValue(esc(Intl.DateTimeFormat().resolvedOptions().timeZone)), viewValue(f.tz !== 'UTC' ? ' selected' : ''), viewValue(esc(f.workflow)), viewValue(chips), viewValue(compareNote), viewValue(paging)]);
+  const paging = renderViewTemplate("analytics/paging-analytics-pager", [esc(scopeNote + comparisonNote), previous, next]);
+  return renderViewTemplate("analytics/analytics-filter-bar-markup-analytics-panel", [
+    rangeOptions, esc(f.workflow), moreLabel, f.preset === 'custom' ? '' : ' hidden',
+    esc(analyticsDateTimeLocalValue(f.from)), esc(analyticsDateTimeLocalValue(f.to)),
+    states, esc(f.executor), zones, paging,
+  ]);
 }
 
 function analyticsDrillRecords(model, drill, measureId) {
@@ -404,12 +413,19 @@ function analyticsWireInteractiveUI(container, model, options: Record<string, an
   };
   const form = container.querySelector('#analyticsFiltersForm');
   if (form) {
+    const customRange = form.querySelector('#analyticsCustomRange');
+    const moreFilters = form.querySelector('#analyticsMoreFilters');
+    const advancedFilters = form.querySelector('#analyticsAdvancedFilters');
+    moreFilters.onclick = () => {
+      advancedFilters.hidden = !advancedFilters.hidden;
+      moreFilters.setAttribute('aria-expanded', String(!advancedFilters.hidden));
+    };
     form.elements.preset.onchange = () => {
-      container.querySelectorAll('.analytics-custom-range').forEach(el => { el.hidden = form.elements.preset.value !== 'custom'; });
+      customRange.hidden = form.elements.preset.value !== 'custom';
     };
     form.onsubmit = event => {
       event.preventDefault();
-      const states = [...form.elements.state.selectedOptions].map(o => o.value);
+      const states = new FormData(form).getAll('state');
       const filters = {
         ...analyticsDefaultFilters(),
         preset: form.elements.preset.value,

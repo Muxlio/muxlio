@@ -19,6 +19,7 @@
     "src/components/run-table.ts",
     "src/components/accounting-card.ts",
     "src/components/fields.ts",
+    "src/components/workflow-version-picker.ts",
     "src/components/form-dialog.ts",
     "src/markdown.ts",
     "src/json.ts",

@@ -175,6 +175,7 @@ if (!releaseDestination) {
     "run-table",
     "accounting-card",
     "fields",
+    "workflow-version-picker",
     "form-dialog",
   ];
   const componentExports = [
@@ -199,6 +200,7 @@ if (!releaseDestination) {
     "renderAccountingCard",
     "renderInputField",
     "renderTextField",
+    "renderWorkflowVersionPicker",
     "openFormDialog",
   ];
   const componentFixture =

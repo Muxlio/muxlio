@@ -35,12 +35,40 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
       irVersion: "2.0",
       createdAt: "2026-01-03",
       workflows: [{ workflowId: "fixture", current: false }],
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          date: { type: "string", format: "date", title: "Report date" },
+        },
+      },
     },
     {
       digest: legacyDigest,
       name: "Second workflow",
       irVersion: "1.0",
       createdAt: "2026-01-01",
+      inputSchema: {
+        type: "object",
+        required: ["message"],
+        properties: {
+          message: { type: "string" },
+          asOf: { type: "string", pattern: String.raw`^\d{4}-\d{2}-\d{2}$` },
+          threshold: { type: "number", default: "exact-fixture-value" },
+          options: {
+            type: "object",
+            properties: { retries: { type: "integer", default: 0 } },
+          },
+          advanced: {
+            type: "object",
+            required: ["mode"],
+            properties: {
+              mode: { type: "string" },
+              enabled: { type: "boolean", default: true },
+            },
+          },
+        },
+      },
     },
     {
       digest: legacyPreviousDigest,
@@ -88,8 +116,16 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
     if (req.headers.authorization !== `Bearer ${fixtureToken}`)
       return send({}, 401);
     if (path === paths.versions) return send({ workflowVersions: versions });
-    if (path === paths.versions + "/" + encodeURIComponent(previousDigest))
-      return send(versions[1]);
+    if (path.startsWith(paths.versions + "/")) {
+      const version = versions.find(({ digest }) =>
+        path.endsWith(encodeURIComponent(digest)),
+      );
+      if (!version) return send({}, 404);
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(
+        JSON.stringify(version).replace('"exact-fixture-value"', "0.1234567890123456789"),
+      );
+    }
     if (path === paths.catalog) {
       if (catalog === "denied")
         return send({ message: "Private workspace identity" }, 403);
@@ -182,6 +218,7 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
     exact: true,
   });
   const start = dialog.locator("#runWorkflowSubmitBtn");
+  const ready = () => dialog.locator("#runWorkflowSubmitBtn:enabled").waitFor();
   const posts = () =>
     calls.filter(
       ({ method, url }) => method === "POST" && url.pathname === paths.runs,
@@ -213,6 +250,13 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
   await previousRow.getByRole("button", { name: "Run", exact: true }).click();
   await dialog.waitFor();
   assert.equal(await version.inputValue(), previousDigest);
+  await ready();
+  assert.equal(await editor.isVisible(), false);
+  const dateField = dialog.getByLabel("Report date (optional)");
+  await dateField.fill("2026-01-16");
+  assert.deepEqual(JSON.parse(await editor.inputValue()), { date: "2026-01-16" });
+  await dateField.fill("");
+  assert.equal(await editor.inputValue(), "{}");
   await page.keyboard.press("Escape");
   await history.click();
   assert.equal(await history.getAttribute("aria-expanded"), "false");
@@ -244,6 +288,19 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
   );
   assert.equal(await workspace.inputValue(), "default");
   assert.doesNotMatch(await dialog.innerText(), /private\/fixture checkout/);
+  await ready();
+  const seededInput = await editor.inputValue();
+  assert.deepEqual(Object.keys(JSON.parse(seededInput)), ["threshold", "options"]);
+  assert.deepEqual(JSON.parse(seededInput).options, { retries: 0 });
+  assert.match(seededInput, /"threshold": 0\.1234567890123456789/);
+  const dateGuide = dialog.getByRole("listitem").filter({ hasText: "asOf" });
+  assert.match(await dateGuide.innerText(), /Optional · date \(YYYY-MM-DD\)/);
+  assert.match(
+    await dialog.getByRole("listitem").filter({ hasText: "message" }).innerText(),
+    /Required · string/,
+  );
+  await dialog.getByText("Technical input schema", { exact: true }).click();
+  await dialog.getByText('"message"', { exact: false }).waitFor();
   assert.equal(await preflight.isDisabled(), false);
   assert.equal(await start.isEnabled(), true);
   for (let i = 0; i < 9; i++) {
@@ -265,9 +322,22 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
     .locator("option")
     .filter({ hasText: "advertised" })
     .waitFor({ state: "attached" });
+  await ready();
+  await version.selectOption(legacyDigest);
+  await ready();
+  assert.match(await editor.inputValue(), /"threshold": 0\.1234567890123456789/);
+  await editor.fill('{"message":"draft"}');
+  await version.selectOption(digest);
+  await ready();
+  assert.equal(await editor.inputValue(), "{}");
+  await version.selectOption(legacyDigest);
+  await ready();
+  assert.equal(await editor.inputValue(), '{"message":"draft"}');
+  await version.selectOption(digest);
+  await ready();
   await workspace.selectOption("offline");
   assert.equal(await editor.inputValue(), "{}");
-  for (const invalid of [" ", "{", "01", "1e"]) {
+  for (const invalid of [" ", "{", "01", "1e", "01" + "0".repeat(16)]) {
     await editor.fill(invalid);
     assert.equal(await editor.getAttribute("aria-invalid"), "true");
     assert.equal(await preflight.isDisabled(), true);
@@ -330,6 +400,7 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
   await header.click();
   const manualWorkspace = dialog.getByLabel("Workspace ID (optional)");
   await manualWorkspace.waitFor();
+  await ready();
   assert.equal(await workspace.isVisible(), false);
   assert.equal(await preflight.isEnabled(), true);
   assert.equal(await start.isEnabled(), true);
@@ -350,6 +421,7 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
   await workspace
     .getByText("Use workflow or server default")
     .waitFor({ state: "attached" });
+  await ready();
   assert.equal(await start.isEnabled(), true);
   await page.keyboard.press("Escape");
 

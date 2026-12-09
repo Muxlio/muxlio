@@ -14,6 +14,7 @@
   --teal-soft: #143c36;
   --nav-w: 240px;
   --top-h: 64px;
+  --button-min-height: 38px;
   --radius: 14px;
   --shadow: 0 16px 48px #0005;
   --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -102,8 +103,12 @@ body {
 .section-head h2 {
   font-size: 17px;
 }
+.automation-section-head {
+  min-height: var(--button-min-height);
+  align-items: center;
+}
 .btn {
-  min-height: 38px;
+  min-height: var(--button-min-height);
   padding: 8px 14px;
   border-radius: 9px;
   gap: 8px;
@@ -132,7 +137,7 @@ body {
 .ops-form select,
 .ops-form textarea,
 .ops-toolbar select,
-.analytics-filter-form :is(select, input) {
+.analytics-filter-form :is(select, input:not([type="checkbox"])) {
   min-height: 40px;
   border-radius: 9px;
   background-color: var(--surface);

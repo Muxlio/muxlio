@@ -30,7 +30,7 @@
     return typeof value;
   }
 
-  function transformBigIntLiterals(text, marker = BIGINT_MARK) {
+  function transformNumberLiterals(text, marker: string, preserveAll = false) {
     let out = '';
     let i = 0;
     let inString = false;
@@ -56,21 +56,20 @@
         if (text[i] === '-') i++;
         while (i < text.length && text[i] >= '0' && text[i] <= '9') i++;
         const intPart = text.slice(start, i);
-        if (i < text.length && text[i] === '.') {
-          while (i < text.length && ((text[i] >= '0' && text[i] <= '9') || text[i] === '.' || text[i] === 'e' || text[i] === 'E' || text[i] === '+' || text[i] === '-')) i++;
-          out += text.slice(start, i);
-          continue;
+        if (text[i] === '.') {
+          i++;
+          while (i < text.length && text[i] >= '0' && text[i] <= '9') i++;
         }
-        if (i < text.length && (text[i] === 'e' || text[i] === 'E')) {
+        if (text[i] === 'e' || text[i] === 'E') {
           i++;
           if (text[i] === '+' || text[i] === '-') i++;
           while (i < text.length && text[i] >= '0' && text[i] <= '9') i++;
-          out += text.slice(start, i);
-          continue;
         }
+        const literal = text.slice(start, i);
         const digits = intPart.replace(/^-/, '');
-        const unsafe = digits.length > 15 || Math.abs(Number(intPart)) > Number.MAX_SAFE_INTEGER;
-        out += unsafe ? `"${marker}${intPart}"` : intPart;
+        const unsafeInteger = literal === intPart &&
+          (digits.length > 15 || Math.abs(Number(intPart)) > Number.MAX_SAFE_INTEGER);
+        out += preserveAll || unsafeInteger ? `"${marker}${literal}"` : literal;
         continue;
       }
       out += ch;
@@ -89,7 +88,7 @@
       // a valid user string that happened to start with that text.
       let marker = BIGINT_MARK;
       while (raw.includes(marker)) marker += '_';
-      const prepared = transformBigIntLiterals(trimmed, marker);
+      const prepared = transformNumberLiterals(trimmed, marker);
       const value = JSON.parse(prepared, (key, val) => {
         if (typeof val === 'string' && val.startsWith(marker)) {
           return { __muxlioJsonBigint: true, value: val.slice(marker.length) };
@@ -100,6 +99,21 @@
     } catch (error) {
       return { kind: 'error', raw, message: error.message || 'Invalid JSON' };
     }
+  }
+
+  function parseJsonForExactCopy(text: string) {
+    // Validate before quoting numbers, and choose a prefix absent even from
+    // strings and keys that used Unicode escapes in the source.
+    const decoded = JSON.stringify(JSON.parse(text));
+    let prefix = BIGINT_MARK;
+    while (decoded.includes(prefix)) prefix += '_';
+    const quotedNumber = new RegExp(`"${prefix}([^"]+)"`, 'g');
+    return {
+      value: JSON.parse(transformNumberLiterals(text, prefix, true)),
+      stringify(value: unknown, indent = 2) {
+        return JSON.stringify(value, null, indent).replace(quotedNumber, '$1');
+      },
+    };
   }
 
   function scalarText(value) {
@@ -233,6 +247,7 @@
     jsonPathLooksJson,
     jsonValueType,
     parseJsonDocument,
+    parseJsonForExactCopy,
     jsonTreeMarkup,
     jsonPanelFromText,
     jsonPanelFromValue,

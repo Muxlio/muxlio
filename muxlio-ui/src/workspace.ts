@@ -375,17 +375,6 @@ window.addEventListener('pagehide',()=>{stopRefresh();for(const c of requestCont
 // ── kick off ──────────────────────────────────────────────────────────────
 
 // ── Workflows view ────────────────────────────────────────────────────────
-type RegisteredWorkflowVersion = WorkflowCatalogEntry & {
-  irVersion?: string;
-  workflows?: { workflowId: string; current: boolean }[];
-};
-type WorkflowGroup = {
-  key: string;
-  workflowId: string;
-  current: RegisteredWorkflowVersion;
-  versions: RegisteredWorkflowVersion[];
-};
-
 let workflowGroups: WorkflowGroup[] = [];
 let workflowPlanPins = new Set<string>();
 let workflowListMarkup = '';
@@ -393,40 +382,8 @@ const expandedWorkflowHistory = new Set<string>();
 const workflowList = document.getElementById('workflowList');
 const openRunWorkflowButton = document.querySelector<HTMLButtonElement>('#openRunWorkflow')!;
 
-function groupWorkflowVersions(versions: RegisteredWorkflowVersion[]): WorkflowGroup[] {
-  // Registry timestamps are UTC. Pad the fractional part so versions registered
-  // in the same millisecond still sort in registration order.
-  const timestamp = (version: RegisteredWorkflowVersion) =>
-    (version.createdAt || '').replace(/(?:\.(\d+))?Z$/, (_, fraction = '') => '.' + fraction.padEnd(9, '0') + 'Z');
-  const newestFirst = (a: RegisteredWorkflowVersion, b: RegisteredWorkflowVersion) =>
-    timestamp(b).localeCompare(timestamp(a)) || a.digest.localeCompare(b.digest);
-  const sorted = versions.slice().sort(newestFirst);
-  const groups = new Map<string, WorkflowGroup>();
-  for (const version of sorted) {
-    const bindings = version.workflows?.length
-      ? version.workflows
-      : [{ workflowId: '', current: false }];
-    for (const { workflowId, current } of bindings) {
-      const key = workflowId ? 'id:' + workflowId
-        : version.name ? 'name:' + version.name : 'digest:' + version.digest;
-      const group = groups.get(key);
-      if (!group) {
-        groups.set(key, { key, workflowId, current: version, versions: [version] });
-        continue;
-      }
-      group.versions.push(version);
-      if (current || (!workflowId && group.current.retired && !version.retired)) {
-        group.current = version;
-      }
-    }
-  }
-  return [...groups.values()].sort((a, b) =>
-    newestFirst(a.current, b.current) || a.key.localeCompare(b.key));
-}
-
 function activeWorkflowVersions() {
-  const versions = workflowGroups.map(group => group.current).filter(version => !version.retired);
-  return [...new Map(versions.map(version => [version.digest, version])).values()];
+  return activeWorkflowVersionsFromGroups(workflowGroups);
 }
 
 openRunWorkflowButton?.addEventListener('click', () =>

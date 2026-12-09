@@ -124,10 +124,8 @@ async function showAutomationHistory(kind,id,offset=0){
 
 async function createOperationalAutomation(){
  const kind=hubState.automation;if(kind==='deadletters')return;
- const versions=(await api('/v1/workflow-versions')).workflowVersions||[];
- const choices=versions.map(v=>renderViewTemplate("shared/select-option", [viewValue(esc(v.digest)), viewValue(esc(v.name||'Unnamed workflow'))])).join('');
- if(kind!=='subscriptions'&&!versions.length)throw Error('Register a workflow version before creating automation.');
- const workflow=renderViewTemplate("operations-hub/workflow-label", [viewValue(choices)]);
+ const workflow=kind==='subscriptions'?'':renderWorkflowVersionPicker((await api('/v1/workflow-versions')).workflowVersions||[]);
+ if(kind!=='subscriptions'&&!workflow)throw Error('Register a workflow version before creating automation.');
  let fields=hubField('Name','id','text','',renderViewTemplate("operations-hub/fields-fragment"));
  if(kind==='schedules')fields+=workflow+hubText('Run input JSON','input','{}','required')+renderViewTemplate("operations-hub/create-operational-automation-label")+hubField('Start at','startAt','datetime-local','','required')+renderViewTemplate("operations-hub/create-operational-automation-div", [viewValue(hubField('Repeat every','interval','number','1',renderViewTemplate("operations-hub/create-operational-automation-fragment"))), viewValue(hubField('Cron expression','cron','text','0 * * * *')), viewValue(hubField('Timezone','timezone','text',Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC'))])+hubField('Maximum catch-up executions','maxCatchUp','number','1',renderViewTemplate("operations-hub/create-operational-automation-fragment-2"))+renderPlaceholder("Creating the schedule enables execution at its start time.", "subtle");
  if(kind==='triggers')fields+=workflow+hubField('Signing secret','secret','password','',renderViewTemplate("operations-hub/create-operational-automation-fragment-3"))+hubText('Input mapping JSON (optional; empty uses the event payload)','mapping')+hubField('Deduplication window, seconds','dedup','number','86400',renderViewTemplate("operations-hub/create-operational-automation-fragment-4"))+renderPlaceholder("Incoming payloads must use the configured HMAC signature. Secrets are write-only.", "subtle");
@@ -165,7 +163,8 @@ function comparisonMarkup(data){
 async function forkOperationalRun(id){
  const [run,graph,registry]=await Promise.all([api(`/v1/runs/${hubID(id)}`),api(`/v1/runs/${hubID(id)}/graph`),api('/v1/workflow-versions')]);
  const versions=registry.workflowVersions||[],candidates=(graph.activations||[]).filter(a=>a.state==='succeeded');
- const fields=renderViewTemplate("operations-hub/fields-subtle", [viewValue(hubRun(id)), viewValue(versions.map(v=>renderViewTemplate("shared/select-option", [viewValue(esc(v.digest)), viewValue(esc(v.name||'Unnamed workflow'))])).join('')), viewValue(hubText('Fork input JSON','input',JSON.stringify(run.input??null,null,2),'required')), viewValue(candidates.map(a=>renderViewTemplate("operations-hub/fields-ops-check", [viewValue(esc(a.id)), viewValue(esc(a.nodeId)), viewValue(esc(a.scopePath?.join(' / ')||'root'))])).join('')||renderViewTemplate("operations-hub/fields-p"))]);
+ const workflow=renderWorkflowVersionPicker(versions, {label:'Pinned workflow', name:'planDigest', fallbackLabel:'Original pinned plan'});
+ const fields=renderViewTemplate("operations-hub/fields-subtle", [viewValue(hubRun(id)), viewValue(workflow), viewValue(hubText('Fork input JSON','input',JSON.stringify(run.input??null,null,2),'required')), viewValue(candidates.map(a=>renderViewTemplate("operations-hub/fields-ops-check", [viewValue(esc(a.id)), viewValue(esc(a.nodeId)), viewValue(esc(a.scopePath?.join(' / ')||'root'))])).join('')||renderViewTemplate("operations-hub/fields-p"))]);
  hubDialog('Fork run',fields,async f=>{
   const body: Record<string, any>={input:hubJSON(f.elements.input.value,'Fork input'),reuseActivations:[...f.querySelectorAll('[name="reuse"]:checked')].map(x=>x.value),start:f.elements.start.checked};
   if(f.elements.planDigest.value)body.planDigest=f.elements.planDigest.value;

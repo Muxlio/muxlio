@@ -213,17 +213,6 @@ function analyticsFiltersQueryString(filters, range) {
   return params.toString();
 }
 
-function analyticsActiveFilterLabels(filters, range) {
-  const labels = [];
-  labels.push({ key: 'range', text: filters.preset === 'custom' ? range.label : `${filters.preset || '30d'} window` });
-  if (filters.states?.length) labels.push({ key: 'state', text: `States: ${filters.states.join(', ')}` });
-  if (filters.workflow) labels.push({ key: 'workflow', text: `Workflow: ${filters.workflow}` });
-  if (filters.executor) labels.push({ key: 'executor', text: `Executor: ${filters.executor}` });
-  labels.push({ key: 'tz', text: `UTC calendar buckets · labels ${filters.tz || 'UTC'}` });
-  labels.push({ key: 'populations', text: 'Runs by createdAt · usage by attempt time' });
-  return labels;
-}
-
 function analyticsFiltersEqual(a, b) {
   return JSON.stringify({ ...a, page: 1 }) === JSON.stringify({ ...b, page: 1 });
 }

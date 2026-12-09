@@ -69,6 +69,19 @@ regression("json output regression", async () => {
     "__muxlioJsonBigint:",
     "marker prefixes are not interpreted as integers",
   );
+  const exact = Json.parseJsonForExactCopy(
+    `{"number":0.1234567890123456789,"integer":${big},"text":"\\u005f_muxlioJsonBigint:4","zero":-0,"scale":1e999}`,
+  );
+  assert.equal(
+    exact.stringify(exact.value),
+    `{
+  "number": 0.1234567890123456789,
+  "integer": ${big},
+  "text": "__muxlioJsonBigint:4",
+  "zero": -0,
+  "scale": 1e999
+}`,
+  );
 
   const malicious = Json.jsonPanelFromText(
     '{"x":"<img src=x onerror=alert(1)>"}',

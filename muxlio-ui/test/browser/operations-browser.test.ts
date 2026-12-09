@@ -12,6 +12,7 @@ const { chromium } = await import(
 const digest = "sha256:" + "a".repeat(64),
   requests = [],
   errors = [];
+const previousWorkflowDigest = "sha256:" + "b".repeat(64);
 const usage = {
   tokens: { observed: 0, estimated: null, unknown: 1 },
   costUsd: { observed: null, estimated: null, unknown: 1 },
@@ -189,7 +190,16 @@ const coordinator = createServer(async (req, res) => {
         ],
       });
     if (path === "/v1/workflow-versions")
-      return send({ workflowVersions: [{ digest, name: "Echo workflow" }] });
+      return send({
+        workflowVersions: [
+          { digest, name: "Echo workflow", createdAt: "2026-01-02T00:00:00Z" },
+          {
+            digest: previousWorkflowDigest,
+            name: "Echo workflow",
+            createdAt: "2026-01-01T00:00:00Z",
+          },
+        ],
+      });
     if (path === "/v1/automation") {
       const rows = { schedules, triggers, subscriptions }[body.kind],
         item = rows.find((r) => r.id === body.id);
@@ -452,6 +462,11 @@ try {
   await page.locator('#workerCapabilityView a[href="/workers"]').click();
   await goto("/automation");
   await page.locator("#createAutomation").click();
+  const workflowPicker = page.getByLabel("Pinned workflow version");
+  assert.equal(await workflowPicker.inputValue(), digest);
+  const scheduleOptions = await workflowPicker
+    .locator("option")
+    .allTextContents();
   await page.locator('dialog [name="id"]').fill("daily");
   await page.locator('dialog [name="kind"]').selectOption("interval");
   await page.locator('dialog [name="interval"]').fill("2");
@@ -473,10 +488,21 @@ try {
   await waitText("#automationHistory", "started");
   await page.getByRole("button", { name: "Webhooks", exact: true }).click();
   await page.locator("#createAutomation").click();
+  assert.equal(await workflowPicker.inputValue(), digest);
+  assert.deepEqual(
+    await workflowPicker.locator("option").allTextContents(),
+    scheduleOptions,
+  );
+  await workflowPicker.selectOption(previousWorkflowDigest);
   await page.locator('dialog [name="id"]').fill("inbound");
   await page.locator('dialog [name="secret"]').fill("test-secret-only-123");
   await page.locator('dialog button[type="submit"]').click();
   await waitText("#automationList", "inbound");
+  assert.equal(
+    requests.find((r) => r.path === "/v1/triggers" && r.method === "POST").body
+      .workflowDigest,
+    previousWorkflowDigest,
+  );
   assert.doesNotMatch(
     await page.locator("#automationList").innerText(),
     /test-secret-only/,
@@ -492,7 +518,19 @@ try {
   await page.locator('dialog [name="secret"]').fill("test-secret-only-123");
   await page.locator('dialog button[type="submit"]').click();
   await waitText("#automationList", "outbound");
+  const automationLayout = () =>
+    page.evaluate(() =>
+      ["#automationTitle", "#automationList"].map((selector) => {
+        const { x, y } = document
+          .querySelector(selector)!
+          .getBoundingClientRect();
+        return { x, y };
+      }),
+    );
+  const subscriptionLayout = await automationLayout();
   await page.getByRole("button", { name: "Dead letters", exact: true }).click();
+  assert.equal(await page.locator("#createAutomation").isVisible(), false);
+  assert.deepEqual(await automationLayout(), subscriptionLayout);
   await page.getByRole("button", { name: "Review redelivery" }).click();
   await page.locator('dialog input[type="checkbox"]').check();
   await page.locator('dialog button[type="submit"]').click();
@@ -615,6 +653,33 @@ try {
         0,
         `${path}: no error state`,
       );
+      if (path === "/analytics") {
+        const more = page.getByRole("button", { name: "More filters" });
+        await more.click();
+        assert.equal(await more.getAttribute("aria-expanded"), "true");
+        await page.getByRole("checkbox", { name: "failed" }).check();
+        await page.getByRole("checkbox", { name: "waiting" }).check();
+        await page
+          .getByRole("combobox", { name: "Time range preset" })
+          .selectOption("custom");
+        await page.getByLabel("From", { exact: true }).fill("2026-01-01T10:00");
+        await page.getByLabel("To", { exact: true }).fill("2026-01-02T10:00");
+        await page.getByRole("textbox", { name: "Workflow" }).fill("fixture");
+        assert.ok(
+          await page
+            .locator("#analyticsFiltersForm")
+            .evaluate((form) => form.scrollWidth <= form.clientWidth + 1),
+        );
+        await page.getByRole("button", { name: "Apply filters" }).click();
+        await page.waitForURL(/\/analytics\?.*state=waiting%2Cfailed/);
+        await page.getByRole("button", { name: "More filters (1)" }).click();
+        assert.equal(
+          await page.getByRole("checkbox", { name: "failed" }).isChecked(),
+          true,
+        );
+        await page.getByRole("button", { name: "Reset", exact: true }).click();
+        await page.waitForURL(/\/analytics$/);
+      }
     }
   }
   assert.deepEqual(errors, []);

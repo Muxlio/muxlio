@@ -278,7 +278,7 @@
               Dead letters
             </button>
           </div>
-          <div class="section-head">
+          <div class="section-head automation-section-head">
             <h2 id="automationTitle">Schedules</h2>
             <button
               type="button"
@@ -1213,16 +1213,26 @@
             Workspace list unavailable. Enter a workspace ID if needed.
           </span>
         </label>
-        <label>
-          Run input (JSON)
+        <fieldset id="runWorkflowInputFields" class="workflow-input-fields" hidden>
+          <legend>Run input</legend>
+          <div></div>
+        </fieldset>
+        <details id="runWorkflowInputJSON" open>
+          <summary>Run input (JSON)</summary>
           <textarea
             id="runWorkflowInput"
-            rows="10"
+            aria-label="Run input (JSON)"
+            rows="6"
             spellcheck="false"
-            aria-describedby="runWorkflowInputError"
-          >
-{}</textarea>
-        </label>
+            aria-describedby="runWorkflowInputHelp runWorkflowInputGuide runWorkflowInputError"
+          >{}</textarea>
+        </details>
+        <p class="subtle" id="runWorkflowInputHelp" role="status"></p>
+        <ul id="runWorkflowInputGuide" class="workflow-input-guide" role="list" hidden></ul>
+        <details id="runWorkflowInputSchema" hidden>
+          <summary>Technical input schema</summary>
+          <pre class="output-raw"></pre>
+        </details>
         <p class="subtle" id="runWorkflowInputError" aria-live="polite"></p>
         <div id="runWorkflowPreflight" aria-live="polite"></div>
         <p class="subtle" id="runWorkflowStatus" role="status"></p>

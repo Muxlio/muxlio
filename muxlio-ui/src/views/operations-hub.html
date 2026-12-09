@@ -82,10 +82,6 @@
 <tr><td>{{value0}}</td><td>{{value1}}</td><td>{{value2}}</td><td>{{value3}}{{value4}}</td><td>{{value5}}{{value6}}</td></tr>
 </template>
 
-<template data-view="workflow-label">
-<label>Pinned workflow version<select name="workflowDigest" required>{{value0}}</select></label>
-</template>
-
 <template data-view="create-operational-automation-label">
 <label>Schedule<select name="kind"><option value="once">One time</option><option value="interval">Recurring interval</option><option value="cron">Cron</option></select></label>
 </template>
@@ -115,7 +111,7 @@
 </template>
 
 <template data-view="fields-subtle">
-<p>Create a separate run from {{value0}}. The original history remains intact.</p><label>Pinned workflow<select name="planDigest"><option value="">Original pinned plan</option>{{value1}}</select></label>{{value2}}<details><summary>Reuse outputs (optional)</summary><p class="subtle">The coordinator validates that selected outputs are pure, compatible, and reusable.</p><div class="ops-reuse-list">{{value3}}</div></details><label class="ops-check"><input type="checkbox" name="start">Start the fork after creating it</label>
+<p>Create a separate run from {{value0}}. The original history remains intact.</p>{{value1}}{{value2}}<details><summary>Reuse outputs (optional)</summary><p class="subtle">The coordinator validates that selected outputs are pure, compatible, and reusable.</p><div class="ops-reuse-list">{{value3}}</div></details><label class="ops-check"><input type="checkbox" name="start">Start the fork after creating it</label>
 </template>
 
 <template data-view="load-retention-ops-id">
