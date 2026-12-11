@@ -153,3 +153,21 @@ func TestOverdueCycleAndIdleRecovery(t *testing.T) {
 		t.Fatalf("recovered = %+v", reading)
 	}
 }
+
+func TestAdmissionReadinessCodes(t *testing.T) {
+	tr := NewTracker()
+	if readiness := tr.AdmissionReadiness(); !readiness.Ready || readiness.Code != "" || readiness.Reason != "" {
+		t.Fatalf("healthy admission = %+v", readiness)
+	}
+	for i := 0; i < StuckThreshold+1; i++ {
+		tr.RecordFailure("storage", errors.New("database is locked"), nil)
+	}
+	if readiness := tr.AdmissionReadiness(); readiness.Ready || readiness.Code != AdmissionStorageUnavailable || readiness.Reason == "" {
+		t.Fatalf("storage admission = %+v", readiness)
+	}
+	other := NewTracker()
+	other.StartDrain()
+	if readiness := other.AdmissionReadiness(); readiness.Ready || readiness.Code != AdmissionDraining || readiness.Reason == "" {
+		t.Fatalf("draining admission = %+v", readiness)
+	}
+}

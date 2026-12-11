@@ -81,6 +81,36 @@ func TestOperationalAPIsPersistEvidenceAndProtectScopes(t *testing.T) {
 	if ops.Counts["queue"] != 1 {
 		t.Fatal("queued work is missing from operational counts")
 	}
+	// Every category keeps its run and attempt references and redacts reasons.
+	if err = s.RecordExecutionAttempt(state.ExecutionAttempt{ID: "secret-held", RunID: "run", ActivationID: "activation", State: "detached", StartedAt: time.Now(), AwaitReconciliationReason: "Verify outcome token=sk-livesecret"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.AppendEvent("run", "run.recovered", "subject", map[string]any{"reason": "lease expired password=hunter2"}); err != nil {
+		t.Fatal(err)
+	}
+	var page struct {
+		Items   []state.OperationalItem
+		Counts  map[string]int
+		HasMore bool
+	}
+	for _, kind := range []string{"queue", "detached", "recovery", "attention"} {
+		raw := request("GET", "/v1/operations?kind="+kind+"&limit=2", nil, "admin", 200)
+		if strings.Contains(string(raw), "sk-livesecret") || strings.Contains(string(raw), "hunter2") {
+			t.Fatalf("%s reasons leaked credentials: %s", kind, raw)
+		}
+		if err = json.Unmarshal(raw, &page); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Items) == 0 || page.Items[0].RunID != "run" || page.Items[0].Kind != kind {
+			t.Fatalf("%s page lost references: %+v", kind, page.Items)
+		}
+		if page.Counts[kind] == 0 {
+			t.Fatalf("%s page lost counts: %+v", kind, page.Counts)
+		}
+	}
+	if raw := request("GET", "/v1/operations?kind=attention&limit=1", nil, "admin", 200); !strings.Contains(string(raw), "[REDACTED]") {
+		t.Fatalf("attention reason was not redacted: %s", raw)
+	}
 	var attempts struct{ Attempts []state.ExecutionAttempt }
 	if err = json.Unmarshal(request("GET", "/v1/runs/run/attempts?limit=1&details=false", nil, "admin", 200), &attempts); err != nil || len(attempts.Attempts) != 1 || attempts.Attempts[0].ID != "held" {
 		t.Fatalf("held attempt must appear on the first page: %+v %v", attempts, err)

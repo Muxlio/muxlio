@@ -343,6 +343,14 @@ configuring automation. A digest can be retired once no named workflow uses it
 as current. Retired versions remain visible in history and are ineligible for
 selection.
 
+## Diagnose coordinator health and stalled executions
+
+`server_health` remains a lightweight liveness check. Two read-only tools add bounded operational diagnostics; both require the administrator credential, and scoped run or worker credentials receive an authorization error rather than unrelated execution history.
+
+`coordinator_diagnostics` returns the live subsystem readings plus admission readiness from the coordinator's operational snapshot and adds a machine-readable `state`: `operational_ready`, `degraded` (with `reasonCode` `subsystem_unhealthy` or `diagnostics_partial` when admission data is missing), `draining` (`coordinator_draining`), `admission_blocked`, or `unreachable` (`coordinator_unreachable`). Admission readiness carries `ready`, a human-readable `reason`, and a stable `code` (`draining`, `storage_unavailable`). Subsystem readings keep their observation timestamps, pending counts, and redacted latest failures.
+
+`execution_diagnostics` pages one operational category at a time with `category` (`queue`, `detached`, `recovery`, or `attention`), `limit` (1..100, default 50), and `offset`. Responses preserve coordinator pagination (`nextOffset`, `hasMore`, `limit`, `offset`), per-category `counts`, and each item's run, activation, and attempt references with its redacted reason and observation time. `attention` lists attempts awaiting reconciliation; resolving them stays a privileged run control, not a diagnostic tool. Follow references with `get_run_summary`, `get_attempts`, `get_workers`, `list_executors`, and `explain_capability` to explain why an execution is not progressing.
+
 ## Manage webhook triggers and event subscriptions
 
 MCP exposes the coordinator automation contracts through `list_triggers`, `get_trigger`, `create_trigger`, `update_trigger`, `enable_trigger`, `disable_trigger`, `archive_trigger`, `test_trigger`, and `get_trigger_deliveries`. Outbound subscriptions use `list_subscriptions`, `get_subscription`, `create_subscription`, `update_subscription`, `enable_subscription`, `disable_subscription`, `archive_subscription`, `test_subscription`, and `get_subscription_deliveries`; `list_dead_letters` inspects exhausted deliveries.

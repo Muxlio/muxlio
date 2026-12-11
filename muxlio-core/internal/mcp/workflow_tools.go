@@ -54,7 +54,7 @@ func init() {
 		name := tools[i].Name
 		catalog := name == "list_workflow_templates" || name == "get_workflow_template" || name == "instantiate_workflow_template"
 		offline := catalog || name == "check_plan" || name == "workflow_template" || name == "list_canvas_components" || name == "get_canvas_component" || name == "validate_canvas"
-		readOnly := name == "list_workflows" || name == "list_executors" || name == "explain_capability" || offline || strings.HasPrefix(name, "get_") || name == "read_artifact" || name == "list_runs" || name == "list_workspaces" || name == "list_schedules" || name == "preview_schedule" || name == "server_health" || name == "list_workflow_versions" || name == "preflight_run" || name == "list_triggers" || name == "list_subscriptions" || name == "list_dead_letters" || name == "test_trigger" || name == "test_subscription"
+		readOnly := name == "list_workflows" || name == "list_executors" || name == "explain_capability" || offline || strings.HasPrefix(name, "get_") || name == "read_artifact" || name == "list_runs" || name == "list_workspaces" || name == "list_schedules" || name == "preview_schedule" || name == "server_health" || name == "coordinator_diagnostics" || name == "execution_diagnostics" || name == "list_workflow_versions" || name == "preflight_run" || name == "list_triggers" || name == "list_subscriptions" || name == "list_dead_letters" || name == "test_trigger" || name == "test_subscription"
 		tools[i].Annotations = &toolAnnotations{
 			ReadOnly: readOnly, Destructive: !readOnly, Idempotent: readOnly || name == "respond_input_request",
 			OpenWorld: !offline,

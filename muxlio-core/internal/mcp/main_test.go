@@ -614,29 +614,31 @@ func TestMCPToolsList(t *testing.T) {
 	}
 	// Verify expected tools are present.
 	expectedTools := map[string]bool{
-		"retry_run":             false,
-		"get_attempts":          false,
-		"read_artifact":         false,
-		"build":                 false,
-		"test":                  false,
-		"get_artifact_metadata": false,
-		"workflow_template":     false,
-		"check_plan":            false,
-		"start_run":             false,
-		"list_runs":             false,
-		"get_run":               false,
-		"get_graph":             false,
-		"get_events":            false,
-		"get_activations":       false,
-		"get_logs":              false,
-		"cancel_run":            false,
-		"pause_run":             false,
-		"resume_run":            false,
-		"send_signal":           false,
-		"get_workers":           false,
-		"list_executors":        false,
-		"explain_capability":    false,
-		"server_health":         false,
+		"retry_run":               false,
+		"get_attempts":            false,
+		"read_artifact":           false,
+		"build":                   false,
+		"test":                    false,
+		"get_artifact_metadata":   false,
+		"workflow_template":       false,
+		"check_plan":              false,
+		"start_run":               false,
+		"list_runs":               false,
+		"get_run":                 false,
+		"get_graph":               false,
+		"get_events":              false,
+		"get_activations":         false,
+		"get_logs":                false,
+		"cancel_run":              false,
+		"pause_run":               false,
+		"resume_run":              false,
+		"send_signal":             false,
+		"get_workers":             false,
+		"list_executors":          false,
+		"explain_capability":      false,
+		"server_health":           false,
+		"coordinator_diagnostics": false,
+		"execution_diagnostics":   false,
 	}
 	expectedTools["register_workflow_version"] = false
 	expectedGuidance := map[string][]string{
@@ -664,7 +666,8 @@ func TestMCPToolsList(t *testing.T) {
 				t.Errorf("tool %s incorrectly marked read-only or idempotent", name)
 			}
 		}
-		if name == "get_attempts" || name == "read_artifact" || name == "list_executors" || name == "explain_capability" {
+		if name == "get_attempts" || name == "read_artifact" || name == "list_executors" || name == "explain_capability" ||
+			name == "coordinator_diagnostics" || name == "execution_diagnostics" || name == "server_health" {
 			if annotations["readOnlyHint"] != true {
 				t.Errorf("tool %s not marked read-only", name)
 			}

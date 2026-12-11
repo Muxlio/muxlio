@@ -856,6 +856,26 @@ unreachable.
 
 ---
 
+### `coordinator_diagnostics`
+
+Read subsystem health and admission readiness.
+
+**Input:** (no fields required)
+
+**Output:** `{subsystems: [{name, status, consecutiveFailures, latestFailure, pendingCount, updatedAt, …}], admission: {ready, reason, code}, state, reasonCode?}` — `state` is `operational_ready`, `degraded`, `draining`, `admission_blocked`, or `unreachable`. Administrator credential required.
+
+---
+
+### `execution_diagnostics`
+
+Page queued work, detached executions, recovery records, or attempts awaiting reconciliation.
+
+**Input:** `{category: "queue" | "detached" | "recovery" | "attention", limit?: 1..100, offset?: >=0}`
+
+**Output:** `{items: [{kind, runId, activationId, attemptId, state, reason, at}], counts, offset, nextOffset, hasMore, limit}` — reasons are coordinator-redacted and references can be followed with `get_run_summary` and `get_attempts`. Administrator credential required.
+
+---
+
 ## Error shape
 
 All tool errors use `isError: true` and return a plain-text explanation in the

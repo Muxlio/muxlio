@@ -16,21 +16,33 @@ import (
 
 // stubHealthProvider is a minimal SubsystemHealthProvider for tests.
 type stubHealthProvider struct {
-	readings []subsystemhealth.SubsystemReading
+	readings  []subsystemhealth.SubsystemReading
+	admission *subsystemhealth.AdmissionReadiness
 }
 
 func (s *stubHealthProvider) All() []subsystemhealth.SubsystemReading {
 	return s.readings
 }
 
+func (s *stubHealthProvider) AdmissionReadiness() subsystemhealth.AdmissionReadiness {
+	if s.admission != nil {
+		return *s.admission
+	}
+	return subsystemhealth.AdmissionReadiness{}
+}
+
 func makeSubsystemRouter(t *testing.T, health SubsystemHealthProvider) http.Handler {
+	return makeSubsystemRouterWithGrants(t, health)
+}
+
+func makeSubsystemRouterWithGrants(t *testing.T, health SubsystemHealthProvider, grants ...AccessGrant) http.Handler {
 	t.Helper()
 	store, err := sqlite.Open(filepath.Join(t.TempDir(), "sub.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	return WithAuth(NewRouterWithArtifactsAndHealth(store, nil, nil, health), "admin", "worker")
+	return WithAuth(NewRouterWithArtifactsAndHealth(store, nil, nil, health), "admin", "worker", grants...)
 }
 
 func TestSubsystemHealthEndpointRequiresAuth(t *testing.T) {
@@ -262,5 +274,47 @@ func TestWorkerReceiptDiagnosticsAreOperatorOnlyAndInstanceScoped(t *testing.T) 
 	}
 	if response := get("/healthz", ""); response.Code != http.StatusOK || strings.Contains(response.Body.String(), "disk full") {
 		t.Fatalf("unexpected liveness response %d %s", response.Code, response.Body)
+	}
+}
+
+func TestSubsystemDiagnosticsAdmissionCodes(t *testing.T) {
+	draining := subsystemhealth.AdmissionReadiness{Reason: "Coordinator is draining", Code: subsystemhealth.AdmissionDraining}
+	storage := subsystemhealth.AdmissionReadiness{Reason: "Coordinator storage is unavailable", Code: subsystemhealth.AdmissionStorageUnavailable}
+	ready := subsystemhealth.AdmissionReadiness{Ready: true}
+	for _, admission := range []subsystemhealth.AdmissionReadiness{draining, storage, ready} {
+		stub := &stubHealthProvider{admission: &admission}
+		router := makeSubsystemRouter(t, stub)
+		r := httptest.NewRequest(http.MethodGet, "/v1/operations?kind=subsystems", nil)
+		r.Header.Set("Authorization", "Bearer admin")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
+		}
+		var body struct {
+			Admission *subsystemhealth.AdmissionReadiness `json:"admission"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Admission == nil || body.Admission.Ready != admission.Ready || body.Admission.Code != admission.Code || body.Admission.Reason != admission.Reason {
+			t.Fatalf("admission readiness was altered: %+v from %s", body.Admission, w.Body.String())
+		}
+	}
+}
+
+func TestSubsystemDiagnosticsRemainAdministratorOnly(t *testing.T) {
+	stub := &stubHealthProvider{admission: &subsystemhealth.AdmissionReadiness{Ready: true}}
+	router := makeSubsystemRouterWithGrants(t, stub, AccessGrant{Token: "scoped", RunID: "run", Permissions: []string{"read"}})
+	for _, token := range []string{"", "worker", "scoped"} {
+		r := httptest.NewRequest(http.MethodGet, "/v1/operations?kind=subsystems", nil)
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code == http.StatusOK || strings.Contains(w.Body.String(), "subsystems") {
+			t.Fatalf("token %q must not read global subsystem diagnostics: %d %s", token, w.Code, w.Body.String())
+		}
 	}
 }

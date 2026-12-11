@@ -617,6 +617,20 @@ var tools = []toolDef{
 		},
 	},
 	{
+		Name:        "coordinator_diagnostics",
+		Description: "Read subsystem health and admission readiness. Reports an overall state of operational_ready, degraded, draining, admission_blocked, or unreachable. Requires administrator access.",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	},
+	{
+		Name:        "execution_diagnostics",
+		Description: "Read bounded, paginated queued work, detached executions, recovery records, and attempts requiring reconciliation from coordinator operations. Requires administrator access; use get_run_summary, get_attempts, get_workers, list_executors, and explain_capability for affected run detail.",
+		InputSchema: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{
+			"category": map[string]any{"type": "string", "enum": []string{"queue", "detached", "recovery", "attention"}, "description": "Operational category: attention contains unresolved reconciliation attempts."},
+			"limit":    map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
+			"offset":   map[string]any{"type": "integer", "minimum": 0},
+		}, "required": []string{"category"}},
+	},
+	{
 		Name:        "list_canvas_components",
 		Description: "Discover all approved Muxlio Canvas component types, categories, and descriptions for authoring declarative UI documents.",
 		InputSchema: map[string]any{
@@ -1003,6 +1017,10 @@ func (s *server) dispatchTool(name string, args json.RawMessage) toolCallResult 
 		return s.toolCanvas(name, args)
 	case "server_health":
 		return s.toolServerHealth()
+	case "coordinator_diagnostics":
+		return s.toolCoordinatorDiagnostics()
+	case "execution_diagnostics":
+		return s.toolExecutionDiagnostics(args)
 	case "list_triggers", "get_trigger", "create_trigger", "update_trigger",
 		"enable_trigger", "disable_trigger", "archive_trigger",
 		"test_trigger", "get_trigger_deliveries":

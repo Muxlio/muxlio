@@ -232,19 +232,27 @@ func (t *Tracker) StorageAvailable() bool {
 	return !ok || r.Status == StatusOK
 }
 
+// Admission cause codes are stable identifiers for diagnostics consumers; the
+// human-readable Reason text may change without notice.
+const (
+	AdmissionDraining           = "draining"
+	AdmissionStorageUnavailable = "storage_unavailable"
+)
+
 type AdmissionReadiness struct {
 	Ready  bool   `json:"ready"`
 	Reason string `json:"reason,omitempty"`
+	Code   string `json:"code,omitempty"`
 }
 
 func (t *Tracker) AdmissionReadiness() AdmissionReadiness {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	if t.draining {
-		return AdmissionReadiness{Reason: "Coordinator is draining"}
+		return AdmissionReadiness{Reason: "Coordinator is draining", Code: AdmissionDraining}
 	}
 	if r := t.readings["storage"]; r != nil && snapshot(r).Status != StatusOK {
-		return AdmissionReadiness{Reason: "Coordinator storage is unavailable"}
+		return AdmissionReadiness{Reason: "Coordinator storage is unavailable", Code: AdmissionStorageUnavailable}
 	}
 	return AdmissionReadiness{Ready: true}
 }
