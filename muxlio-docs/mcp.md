@@ -1,5 +1,32 @@
 # Use Muxlio from your assistant
 
+## Schedule management
+
+The MCP server exposes the coordinator schedule API through `list_schedules`,
+`get_schedule`, `create_schedule`, `update_schedule`, `pause_schedule`,
+`resume_schedule`, `archive_schedule`, `preview_schedule`,
+`run_schedule_now`, and `get_schedule_history`. Read operations require
+`automations:read`; changes require `automations:admin` and the same submission
+authority as REST. Use `list_workspaces` for canonical workspace IDs and
+`register_workflow_version` for a registered digest. Schedule definitions use
+the coordinator's `schedule.Definition` fields, including `workflowDigest` or
+`workflowId`, `input`, `kind`, `startAt`, `intervalSeconds` or `cron`,
+`timezone`, `overlap`, and `maxCatchUp`. `effectivePlanDigest` is coordinator
+derived and remains distinct from the authored `workflowDigest`.
+
+For example, discover a workspace, register a workflow, then call
+`create_schedule` with an `id`, `workflowDigest`, `input: {}`, `workspaceId`, `kind: "cron"`,
+`cron: "0 9 * * 1-5"`, `timezone: "Europe/Dublin"`, `startAt`, `overlap`, and
+`maxCatchUp`. Inspect it with `get_schedule`, then send `scheduleId`, the
+current `expectedRevision`, and only changed fields to `update_schedule`.
+Omitted update fields retain their current values. Pause, resume, and archive
+also require `expectedRevision`. `run_schedule_now` is non-idempotent: do not
+retry if its outcome is ambiguous. `get_schedule_history` returns schedule
+fires, including the resulting run IDs.
+Schedule lists and history are returned in pages (default 50, maximum 100)
+with `total`, `offset`, `limit`, and `nextOffset`; continue from `nextOffset`
+until it is `null` to discover every record.
+
 --8<-- "snippets/root-context.md"
 
 MCP connects your assistant to the coordinator so it can author plans, validate

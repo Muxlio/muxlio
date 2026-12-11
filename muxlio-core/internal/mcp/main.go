@@ -158,7 +158,63 @@ type contentBlock struct {
 // Tool definitions
 // ---------------------------------------------------------------------------
 
+func objectSchema(properties map[string]any, required ...string) map[string]any {
+	s := map[string]any{"type": "object", "properties": properties, "additionalProperties": false}
+	if len(required) > 0 {
+		s["required"] = required
+	}
+	return s
+}
+func scheduleDefinitionFields() map[string]any {
+	return map[string]any{
+		"id": map[string]any{"type": "string"}, "workflowId": map[string]any{"type": "string"}, "workflowDigest": map[string]any{"type": "string"},
+		"workspaceId": map[string]any{"type": "string"}, "environmentProfile": map[string]any{"type": "string"}, "input": map[string]any{}, "backpressure": map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{"maxOutstandingRuns": map[string]any{"type": "integer", "minimum": 0}, "maxDeliveriesPerMinute": map[string]any{"type": "integer", "minimum": 0}, "maxActiveEnvironments": map[string]any{"type": "integer", "minimum": 0}, "countStates": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}}},
+		"kind": map[string]any{"type": "string", "enum": []string{"once", "interval", "cron"}}, "startAt": map[string]any{"type": "string", "format": "date-time"},
+		"intervalSeconds": map[string]any{"type": "integer", "minimum": 1}, "cron": map[string]any{"type": "string"}, "timezone": map[string]any{"type": "string"},
+		"overlap": map[string]any{"type": "string", "enum": []string{"skip", "queue", "allow"}}, "maxCatchUp": map[string]any{"type": "integer", "minimum": 0},
+		"missedFirePolicy": map[string]any{"type": "string"}, "expectedRevision": map[string]any{"type": "integer", "minimum": 1},
+	}
+}
+func scheduleDefinitionSchema() map[string]any {
+	p := scheduleDefinitionFields()
+	delete(p, "expectedRevision")
+	delete(p, "missedFirePolicy")
+	s := objectSchema(p, "id", "kind", "startAt", "input", "overlap", "maxCatchUp")
+	s["anyOf"] = []any{map[string]any{"required": []string{"workflowDigest"}}, map[string]any{"required": []string{"workflowId"}}}
+	return s
+}
+func scheduleUpdateSchema() map[string]any {
+	p := scheduleDefinitionFields()
+	delete(p, "id")
+	delete(p, "missedFirePolicy")
+	p["scheduleId"] = map[string]any{"type": "string", "minLength": 1}
+	return objectSchema(p, "scheduleId", "expectedRevision")
+}
+func scheduleRevisionSchema() map[string]any {
+	return objectSchema(map[string]any{"scheduleId": map[string]any{"type": "string", "minLength": 1}, "expectedRevision": map[string]any{"type": "integer", "minimum": 1}, "missedFirePolicy": map[string]any{"type": "string"}}, "scheduleId", "expectedRevision")
+}
+func scheduleDefinitionSchemaWithPreview() map[string]any {
+	p := scheduleDefinitionFields()
+	delete(p, "expectedRevision")
+	delete(p, "missedFirePolicy")
+	p["count"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 50}
+	p["from"] = map[string]any{"type": "string", "format": "date-time"}
+	s := objectSchema(p, "kind", "startAt", "input", "overlap", "maxCatchUp")
+	s["anyOf"] = []any{map[string]any{"required": []string{"workflowDigest"}}, map[string]any{"required": []string{"workflowId"}}}
+	return s
+}
+
 var tools = []toolDef{
+	{Name: "list_schedules", Description: "List schedules visible to the caller. Requires automations:read.", InputSchema: objectSchema(map[string]any{"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 100}, "offset": map[string]any{"type": "integer", "minimum": 0}})},
+	{Name: "get_schedule", Description: "Inspect one schedule and its authored and effective plan digests. Requires automations:read.", InputSchema: objectSchema(map[string]any{"scheduleId": map[string]any{"type": "string", "minLength": 1}}, "scheduleId")},
+	{Name: "create_schedule", Description: "Create a schedule using the coordinator schedule.Definition contract. Supports registered workflowDigest or workflowId, canonical workspaceId, inputs, one-time, interval, and timezone-aware cron schedules. Requires automations:admin and submission authority.", InputSchema: scheduleDefinitionSchema()},
+	{Name: "update_schedule", Description: "Partially update a schedule. Omitted fields retain their current values. expectedRevision is required.", InputSchema: scheduleUpdateSchema()},
+	{Name: "pause_schedule", Description: "Pause a schedule with optimistic concurrency. Requires expectedRevision.", InputSchema: scheduleRevisionSchema()},
+	{Name: "resume_schedule", Description: "Resume a schedule with optimistic concurrency. Requires expectedRevision.", InputSchema: scheduleRevisionSchema()},
+	{Name: "archive_schedule", Description: "Archive a schedule with optimistic concurrency. Requires expectedRevision.", InputSchema: scheduleRevisionSchema()},
+	{Name: "preview_schedule", Description: "Validate a schedule definition and preview upcoming occurrences.", InputSchema: scheduleDefinitionSchemaWithPreview()},
+	{Name: "run_schedule_now", Description: "Request immediate execution of a schedule. This operation is non-idempotent; do not retry an ambiguous result.", InputSchema: objectSchema(map[string]any{"scheduleId": map[string]any{"type": "string", "minLength": 1}, "input": map[string]any{}, "bypassOverlap": map[string]any{"type": "boolean"}}, "scheduleId")},
+	{Name: "get_schedule_history", Description: "Inspect bounded execution history for a schedule. Requires automations:read.", InputSchema: objectSchema(map[string]any{"scheduleId": map[string]any{"type": "string", "minLength": 1}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 100}, "offset": map[string]any{"type": "integer", "minimum": 0}}, "scheduleId")},
 	{
 		Name:        "workflow_template",
 		Description: "Get a built-in version-matched Plan IR JSON template without a checkout, Node, or downloads. echo returns its input without an executor; task illustrates a generic executor (replace generic/task using list_executors). Edit the returned plan, validate with check_plan, then use preflight_run and start_run with the inline plan and separate input.",
@@ -664,6 +720,84 @@ func (c *apiClient) post(path string, body any, keys ...string) (*apiResponse, e
 	return c.do(req)
 }
 
+func (s *server) scheduleRequest(method, path string, body json.RawMessage) toolCallResult {
+	resp, err := s.api.request(method, path, body)
+	if err != nil {
+		return errResult("coordinator request failed: " + err.Error())
+	}
+	return apiResultOrError(resp)
+}
+
+func (c *apiClient) request(method, path string, body json.RawMessage) (*apiResponse, error) {
+	var reader io.Reader
+	if len(body) > 0 {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, c.base+path, reader)
+	if err != nil {
+		return nil, err
+	}
+	if reader != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return c.do(req)
+}
+
+func (s *server) schedulePageRequest(path, key string, args json.RawMessage) toolCallResult {
+	var page struct {
+		Limit  int `json:"limit"`
+		Offset int `json:"offset"`
+	}
+	if len(args) > 0 && json.Unmarshal(args, &page) != nil {
+		return errResult("invalid pagination arguments")
+	}
+	if page.Limit == 0 {
+		page.Limit = 50
+	}
+	if page.Limit < 1 || page.Limit > 100 || page.Offset < 0 {
+		return errResult("limit must be 1..100 and offset must be non-negative")
+	}
+	resp, err := s.api.get(path, nil)
+	if err != nil {
+		return errResult("coordinator request failed: " + err.Error())
+	}
+	if resp.isError() {
+		return apiResultOrError(resp)
+	}
+	var collection map[string]json.RawMessage
+	if json.Unmarshal(resp.body, &collection) != nil {
+		return errResult("coordinator returned invalid schedule JSON")
+	}
+	var records []json.RawMessage
+	if err := json.Unmarshal(collection[key], &records); err != nil {
+		return errResult("coordinator returned invalid schedule collection")
+	}
+	if records == nil {
+		records = []json.RawMessage{}
+	}
+	start := page.Offset
+	if start > len(records) {
+		start = len(records)
+	}
+	end := start + page.Limit
+	if end > len(records) {
+		end = len(records)
+	}
+	var next any
+	if end < len(records) {
+		next = end
+	}
+	result := struct {
+		Items      []json.RawMessage `json:"items"`
+		Total      int               `json:"total"`
+		Offset     int               `json:"offset"`
+		Limit      int               `json:"limit"`
+		NextOffset any               `json:"nextOffset"`
+	}{records[start:end], len(records), page.Offset, page.Limit, next}
+	b, _ := json.Marshal(result)
+	return toolCallResult{Content: []contentBlock{{Type: "text", Text: string(b)}}}
+}
+
 func (c *apiClient) do(req *http.Request) (*apiResponse, error) {
 	resp, err := c.open(req)
 	if err != nil {
@@ -739,6 +873,48 @@ type server struct {
 
 func (s *server) dispatchTool(name string, args json.RawMessage) toolCallResult {
 	switch name {
+	case "list_schedules":
+		return s.schedulePageRequest("/v1/schedules", "schedules", args)
+	case "get_schedule", "get_schedule_history", "pause_schedule", "resume_schedule", "archive_schedule", "run_schedule_now":
+		var p struct {
+			ScheduleID       string          `json:"scheduleId"`
+			ExpectedRevision int64           `json:"expectedRevision"`
+			MissedFirePolicy string          `json:"missedFirePolicy,omitempty"`
+			Input            json.RawMessage `json:"input,omitempty"`
+			BypassOverlap    bool            `json:"bypassOverlap,omitempty"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil || p.ScheduleID == "" {
+			return errResult("scheduleId is required")
+		}
+		base := "/v1/schedules/" + url.PathEscape(p.ScheduleID)
+		switch name {
+		case "get_schedule":
+			return s.scheduleRequest(http.MethodGet, base, nil)
+		case "get_schedule_history":
+			return s.schedulePageRequest(base+"/fires", "fires", args)
+		case "pause_schedule", "resume_schedule", "archive_schedule":
+			if p.ExpectedRevision < 1 {
+				return errResult("expectedRevision is required")
+			}
+			action := strings.TrimSuffix(strings.TrimPrefix(name, "schedule_"), "_schedule")
+			return s.scheduleRequest(http.MethodPost, base+"/"+action, stripJSONFields(args, "scheduleId"))
+		case "run_schedule_now":
+			return s.scheduleRequest(http.MethodPost, base+"/run-now", stripJSONFields(args, "scheduleId", "expectedRevision"))
+		}
+		return errResult("unsupported schedule operation")
+	case "create_schedule":
+		return s.scheduleRequest(http.MethodPost, "/v1/schedules", args)
+	case "update_schedule":
+		var p struct {
+			ScheduleID       string `json:"scheduleId"`
+			ExpectedRevision int64  `json:"expectedRevision"`
+		}
+		if json.Unmarshal(args, &p) != nil || p.ScheduleID == "" || p.ExpectedRevision < 1 {
+			return errResult("scheduleId and expectedRevision are required")
+		}
+		return s.scheduleRequest(http.MethodPatch, "/v1/schedules/"+url.PathEscape(p.ScheduleID), stripJSONFields(args, "scheduleId"))
+	case "preview_schedule":
+		return s.scheduleRequest(http.MethodPost, "/v1/schedules/preview", args)
 	case "list_workflow_templates", "get_workflow_template", "instantiate_workflow_template":
 		return s.toolWorkflowCatalog(name, args)
 	case "workflow_template":
@@ -830,6 +1006,21 @@ func (s *server) dispatchTool(name string, args json.RawMessage) toolCallResult 
 	default:
 		return errResult(fmt.Sprintf("unknown tool %q", name))
 	}
+}
+
+func stripJSONFields(raw json.RawMessage, fields ...string) json.RawMessage {
+	var values map[string]json.RawMessage
+	if json.Unmarshal(raw, &values) != nil {
+		return raw
+	}
+	for _, field := range fields {
+		delete(values, field)
+	}
+	clean, err := json.Marshal(values)
+	if err != nil {
+		return raw
+	}
+	return clean
 }
 
 // ---------------------------------------------------------------------------
@@ -1663,7 +1854,7 @@ func (s *mcpServer) handle(msg jsonRPCRequest) {
 				ServerInfo:      serverInfo{Name: "muxlio", Version: Version},
 				Instructions: "Build a workflow with explicit steps, dependencies, executor requirements, and bounded control flow. Discover reusable shapes with list_workflow_templates, inspect schemas with get_workflow_template, and compile an editable plan and digest with instantiate_workflow_template. " +
 					"For a one-off workflow, whether single-step or multi-step, build or instantiate the plan and validate it with check_plan. If it needs a workspace and you have catalog access, use list_workspaces to find a canonical workspace ID and any configured digest. Call preflight_run with the plan, run input, and target workspace. After a feasible preflight, call start_run with the complete inline plan and the same input and workspace. The run retains its plan without registration. " +
-					"Use register_workflow_version when the user asks to save or publish the workflow, or when a concrete use case needs a reusable version or a registered pin for a schedule or trigger. Use planDigest to submit an existing registered version. " +
+					"Use register_workflow_version when the user asks to save or publish the workflow, or when a concrete use case needs a reusable version or a registered pin for a schedule or trigger. For a recurring schedule, discover a workspace with list_workspaces, register the plan, create_schedule using the returned workflowDigest and a canonical workspaceId (for example kind=cron, cron=\"0 9 * * 1-5\", timezone=\"Europe/Dublin\", overlap=\"skip\", maxCatchUp=2), then inspect with get_schedule and modify with update_schedule using its expectedRevision. Use get_schedule_history to observe fires. run_schedule_now is non-idempotent; do not retry an ambiguous result. The authored workflowDigest remains distinct from effectivePlanDigest. Use planDigest to submit an existing registered version. " +
 					"Use executor any or agent/any when the user accepts any compatible agent; runtime selection reserves available capacity, prefers a different agent from dependencies, and rotates agents on replay-safe failures. For explicit executors, inspect list_executors first and use explain_capability for request constraints. Starting a run returns immediately; use get_run_summary for the canonical outcome and next action; use get_run, get_activations, get_attempts, get_logs, and read_artifact to inspect progress and results. Use retry_run for a failed run after fixing its cause. Use workflow_template for offline JSON starter plans. build and test execute source code only with trustedSource=true; this permits host filesystem and network access. Use check_plan or JSON for untrusted submissions.",
 			},
 		})
