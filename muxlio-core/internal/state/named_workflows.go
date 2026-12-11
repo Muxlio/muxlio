@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"time"
 )
 
@@ -129,6 +130,31 @@ func (s *Memory) GetNamedWorkflow(id string) (NamedWorkflow, error) {
 		return NamedWorkflow{}, ErrNamedWorkflowNotFound
 	}
 	return workflow.CurrentFirst(), nil
+}
+
+func (s *Memory) ListNamedWorkflows(offset, limit int) ([]NamedWorkflow, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ids := make([]string, 0, len(s.namedWorkflows))
+	for id := range s.namedWorkflows {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 || offset >= len(ids) {
+		return []NamedWorkflow{}, false, nil
+	}
+	end := len(ids)
+	if limit < len(ids)-offset {
+		end = offset + limit
+	}
+	items := make([]NamedWorkflow, 0, end-offset)
+	for _, id := range ids[offset:end] {
+		items = append(items, s.namedWorkflow(id).CurrentFirst())
+	}
+	return items, end < len(ids), nil
 }
 
 func (s *Memory) namedWorkflow(id string) NamedWorkflow {

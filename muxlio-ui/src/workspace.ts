@@ -376,6 +376,7 @@ window.addEventListener('pagehide',()=>{stopRefresh();for(const c of requestCont
 
 // ── Workflows view ────────────────────────────────────────────────────────
 let workflowGroups: WorkflowGroup[] = [];
+let namedWorkflows: any[] = [];
 let workflowPlanPins = new Set<string>();
 let workflowListMarkup = '';
 const expandedWorkflowHistory = new Set<string>();
@@ -392,10 +393,11 @@ openRunWorkflowButton?.addEventListener('click', () =>
 async function loadWorkflows() {
   const epoch = refreshEpoch;
   try {
-    const data = await api('/v1/workflow-versions');
+    const [data, named] = await Promise.all([api('/v1/workflow-versions'), api('/v1/workflows?limit=200')]);
     const retention = await api('/v1/retention?limit=500').catch(() => null);
     if (epoch !== refreshEpoch) return;
     workflowGroups = groupWorkflowVersions(data.workflowVersions || []);
+    namedWorkflows = named.workflows || [];
     workflowPlanPins = new Set((retention?.pins || []).filter(p => p.kind === 'plan').map(p => p.id));
     renderWorkflowList();
     connectionOK();
@@ -438,7 +440,8 @@ function renderWorkflowVersionRow(version: RegisteredWorkflowVersion, historyBut
 function renderWorkflowList() {
   if (!workflowList) return;
   if (openRunWorkflowButton) openRunWorkflowButton.disabled = !activeWorkflowVersions().length;
-  const markup = workflowGroups.length
+  const namedMarkup = namedWorkflows.length ? renderViewTemplate('workspace/named-workflows', [namedWorkflows.map(workflow => renderViewTemplate('workspace/named-workflow-row', [esc(workflow.workflowId), String(workflow.currentRevision), esc(workflow.currentDigest), esc(workflow.workflowId)])).join('')]) : '';
+  const markup = namedMarkup + (workflowGroups.length
     ? renderViewTemplate('workspace/workflow-table', [workflowGroups.map((group, index) => {
         const previous = group.versions.filter(version => version !== group.current);
         const id = 'workflow-history-' + index;
@@ -453,13 +456,28 @@ function renderWorkflowList() {
           previous.map(version => renderWorkflowVersionRow(version)).join(''),
         ]);
       }).join('')])
-    : renderEmptyState('No workflows registered', 'Workflows are registered automatically when a run is submitted via the coordinator API.');
+    : renderEmptyState('No immutable versions registered', 'Publish a compiled Plan IR or run a workflow to register an immutable version.'));
   if (markup === workflowListMarkup) return;
   workflowListMarkup = markup;
   workflowList.innerHTML = markup;
   for (const button of workflowList.querySelectorAll<HTMLButtonElement>('[data-wf-history]')) {
     if (expandedWorkflowHistory.has(button.dataset.wfHistory)) setWorkflowHistory(button, true);
   }
+  workflowList.querySelectorAll<HTMLButtonElement>('[data-named-inspect]').forEach(button => button.onclick = async () => {
+    try { const workflow = await api(`/v1/workflows/${encodeURIComponent(button.dataset.namedInspect!)}`); const history = (workflow.versions || []).map(v => `${v.digest}${v.retired ? ' (retired)' : ''}`).join('\n'); message(`${workflow.workflowId} · revision ${workflow.currentRevision}\n${history || 'No versions'}`); }
+    catch (err) { message(err.message || String(err), true); }
+  });
+  workflowList.querySelectorAll<HTMLButtonElement>('[data-named-plan]').forEach(button => button.onclick = () => openPlanModal(button.dataset.namedPlan, button.dataset.namedName));
+  workflowList.querySelectorAll<HTMLButtonElement>('[data-named-publish]').forEach(button => button.onclick = async () => {
+    const workflowId = button.dataset.namedPublish!, expectedCurrentRevision = Number(button.dataset.revision);
+    const planText = window.prompt('Paste the compiled Plan IR JSON to publish, or enter a previously published digest to select it.');
+    if (!planText) return;
+    let body: any;
+    try { body = planText.trim().startsWith('{') ? { expectedCurrentRevision, plan: JSON.parse(planText) } : { expectedCurrentRevision, planDigest: planText.trim() }; }
+    catch { message('Plan IR must be valid JSON.', true); return; }
+    try { await api(`/v1/workflows/${encodeURIComponent(workflowId)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); message(`Updated ${workflowId}; schedules and triggers remain pinned to their selected digest.`); await loadWorkflows(); }
+    catch (err) { message(err.message || String(err), true); }
+  });
 }
 
 function setWorkflowHistory(button: HTMLButtonElement, expanded: boolean) {

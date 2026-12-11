@@ -71,6 +71,40 @@ func (s *Store) GetNamedWorkflow(id string) (state.NamedWorkflow, error) {
 	return workflow.CurrentFirst(), nil
 }
 
+func (s *Store) ListNamedWorkflows(offset, limit int) ([]state.NamedWorkflow, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rows, err := s.db.Query(`SELECT id FROM named_workflows ORDER BY id LIMIT ? OFFSET ?`, limit+1, offset)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	ids := make([]string, 0, limit+1)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, false, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(ids) > limit
+	if hasMore {
+		ids = ids[:limit]
+	}
+	items := make([]state.NamedWorkflow, 0, len(ids))
+	for _, id := range ids {
+		workflow, err := readNamedWorkflow(s.db, id)
+		if err != nil {
+			return nil, false, err
+		}
+		items = append(items, workflow.CurrentFirst())
+	}
+	return items, hasMore, nil
+}
+
 func readNamedWorkflow(db interface {
 	Query(string, ...any) (*sql.Rows, error)
 }, id string) (state.NamedWorkflow, error) {

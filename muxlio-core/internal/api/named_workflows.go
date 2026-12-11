@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/state"
@@ -17,9 +18,30 @@ var workflowIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 func registerNamedWorkflows(mux *http.ServeMux, store state.Store) {
 	mux.HandleFunc("/v1/workflows", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			offset, limit := 0, 50
+			var err error
+			if raw := r.URL.Query().Get("offset"); raw != "" {
+				offset, err = strconv.Atoi(raw)
+			}
+			if err == nil && r.URL.Query().Get("limit") != "" {
+				limit, err = strconv.Atoi(r.URL.Query().Get("limit"))
+			}
+			if err != nil || offset < 0 || limit < 1 || limit > 200 {
+				writeError(w, http.StatusBadRequest, CodeBadRequest, "offset must be non-negative and limit must be between 1 and 200")
+				return
+			}
+			items, more, err := store.ListNamedWorkflows(offset, limit)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, CodeStoreError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"workflows": items, "offset": offset, "limit": limit, "hasMore": more})
+			return
+		}
 		if r.Method != http.MethodPost {
-			w.Header().Set("Allow", "POST")
-			writeError(w, http.StatusMethodNotAllowed, CodeMethodNotAllowed, "use POST")
+			w.Header().Set("Allow", "GET, POST")
+			writeError(w, http.StatusMethodNotAllowed, CodeMethodNotAllowed, "use GET or POST")
 			return
 		}
 		var request struct {

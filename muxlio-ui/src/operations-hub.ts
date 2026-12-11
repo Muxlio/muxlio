@@ -156,6 +156,9 @@ async function loadAutomation(){
  document.querySelectorAll<UIElement>('[data-automation-tab]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.automationTab===kind)));
  return hubRead('automationList',async isCurrent=>{
   const offset=hubState.automationOffset||0,page=await api(kind==='deadletters'?`/v1/automation/history?kind=deadletters&offset=${offset}&limit=50`:`/v1/${kind}`),items=page[kind==='deadletters'?'records':kind]||[];
+  const [namedResult,versionResult]=kind==='schedules'||kind==='triggers'?await Promise.all([api('/v1/workflows?limit=200').catch(()=>({workflows:[]})),api('/v1/workflow-versions').catch(()=>({workflowVersions:[]}))]):[{workflows:[]},{workflowVersions:[]}];
+  const currentNamed=new Map((namedResult.workflows||[]).map((w:any)=>[w.workflowId,w]));
+  const versions=versionResult.workflowVersions||[];
   if(!isCurrent())return '';
   const render=rows=>kind==='deadletters'?hubTable(['Subscription','Run','Attempts','Last failure',''],rows.map(d=>renderViewTemplate("operations-hub/render-tr", [viewValue(esc(d.subscriptionId)), viewValue(hubRun(d.runId)), viewValue(esc(d.attempts)), viewValue(esc(d.maxRetries)), viewValue(esc(d.lastError||'Unavailable')), viewValue(hubButton('requeue','Review redelivery',renderViewTemplate("operations-hub/render-fragment", [viewValue(esc(d.id))])))])),'No dead letters'):hubTable(['Name','Status',kind==='schedules'?'Next occurrence':'Target','Configuration',''],rows.map(item=>{
    const enabled=kind==='schedules'?!item.paused:item.enabled;
@@ -163,7 +166,11 @@ async function loadAutomation(){
    const wsNote=kind==='schedules'&&item.workspaceId?` · workspace: ${item.workspaceId}`:'';
    const envNote=kind==='schedules'&&item.environmentProfile?` · env: ${item.environmentProfile}`:'';
    const managedNote=kind==='schedules'&&item.managedBy?` · managed by ${item.managedBy}`:'';
-   const config=kind==='schedules'?`${rev} · ${describeSchedule(item)} · ${item.overlap}${wsNote}${envNote}${managedNote}`:kind==='triggers'?`${rev} · Signature: ${item.signatureScheme} · deduplication ${MuxlioFormat.duration(item.deduplicationSeconds,'seconds')}`:`${rev} · ${(item.eventTypes||[]).join(', ')}`;
+   const pinnedDigest=item.workflowDigest;
+   const publishedVersion=versions.find((v:any)=>v.digest===pinnedDigest);
+   const newerWorkflows=(publishedVersion?.workflows||[]).map((binding:any)=>currentNamed.get(binding.workflowId)).filter((workflow:any)=>workflow&&workflow.currentDigest!==pinnedDigest).map((workflow:any)=>workflow.workflowId);
+   const versionNote=newerWorkflows.length?` · Newer named version available for ${newerWorkflows.join(', ')}; this automation remains pinned` :'';
+   const config=kind==='schedules'?`${rev} · ${describeSchedule(item)} · ${item.overlap}${wsNote}${envNote}${managedNote}${versionNote}`:kind==='triggers'?`${rev} · Signature: ${item.signatureScheme} · deduplication ${MuxlioFormat.duration(item.deduplicationSeconds,'seconds')}${versionNote}`:`${rev} · ${(item.eventTypes||[]).join(', ')}`;
    const schedAttrs=kind==='schedules'?renderViewTemplate("operations-hub/schedule-row-attributes", [viewValue(kind), viewValue(esc(item.id)), viewValue(esc(item.revision||1)), viewValue(String(Boolean(item.paused))), viewValue(String(Boolean(item.archived)))]):'';
    const editButton=kind==='schedules'?hubButton('edit-schedule',item.archived?'Inspect':'Edit',renderViewTemplate("operations-hub/render-fragment-2", [viewValue(kind), viewValue(esc(item.id))])):'';
    const scheduleActions=kind==='schedules'

@@ -135,3 +135,24 @@ func TestNamedWorkflowConcurrentPublicationAndReload(t *testing.T) {
 		}
 	}
 }
+
+func TestNamedWorkflowPaginationIsSortedAndBounded(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "pagination.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, id := range []string{"zeta", "alpha", "middle"} {
+		if _, err := s.PublishWorkflow(id, 0, state.WorkflowPublication{Digest: id + "-digest", PlanJSON: []byte(`{"irVersion":"1.0","name":"` + id + `"}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, more, err := s.ListNamedWorkflows(0, 2)
+	if err != nil || !more || len(first) != 2 || first[0].ID != "alpha" || first[1].ID != "middle" {
+		t.Fatalf("first page = %+v, more=%v, err=%v", first, more, err)
+	}
+	last, more, err := s.ListNamedWorkflows(2, 2)
+	if err != nil || more || len(last) != 1 || last[0].ID != "zeta" {
+		t.Fatalf("last page = %+v, more=%v, err=%v", last, more, err)
+	}
+}

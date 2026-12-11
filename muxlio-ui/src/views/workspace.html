@@ -105,6 +105,14 @@
 </table></div>
 </template>
 
+<template data-view="named-workflows">
+<h3>Named workflows</h3><div class="tablebox"><table class="workflow-table"><thead><tr><th>Workflow</th><th>Revision</th><th>Current digest</th><th>Actions</th></tr></thead><tbody>{{value0}}</tbody></table></div>
+</template>
+
+<template data-view="named-workflow-row">
+<tr><th scope="row"><strong>{{value0}}</strong></th><td>{{value1}}</td><td><code>{{value2}}</code></td><td><div class="row-actions"><button type="button" class="btn" data-named-inspect="{{value3}}">Versions</button><button type="button" class="btn" data-named-plan="{{value2}}" data-named-name="{{value3}}">Inspect plan</button><button type="button" class="btn" data-named-publish="{{value3}}" data-revision="{{value1}}">Publish Plan IR</button></div></td></tr>
+</template>
+
 <template data-view="meta-el-inner-html-mono">
 <span class="mono">Loading…</span>
 </template>

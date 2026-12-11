@@ -125,6 +125,7 @@ type Store interface {
 	// require the current revision observed by the caller.
 	PublishWorkflow(id string, expectedRevision int64, publication WorkflowPublication) (NamedWorkflow, error)
 	GetNamedWorkflow(id string) (NamedWorkflow, error)
+	ListNamedWorkflows(offset, limit int) ([]NamedWorkflow, bool, error)
 
 	// Chunked logs: bounded append-only worker output.
 	AppendLogChunk(c LogChunk) error

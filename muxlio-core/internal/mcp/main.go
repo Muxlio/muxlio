@@ -945,7 +945,7 @@ func (s *server) dispatchTool(name string, args json.RawMessage) toolCallResult 
 		return s.toolGetArtifactMetadata(args)
 	case "start_run":
 		return s.toolStartRun(args)
-	case "create_workflow", "get_workflow", "update_workflow":
+	case "list_workflows", "create_workflow", "get_workflow", "update_workflow", "get_workflow_version", "retire_workflow_version":
 		return s.toolNamedWorkflow(name, args)
 	case "register_workflow_version":
 		return s.toolRegisterWorkflowVersion(args)

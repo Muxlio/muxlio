@@ -15,7 +15,8 @@ import (
 func TestNamedWorkflowLifecycle(t *testing.T) {
 	store := state.New()
 	router := WithAuth(NewRouter(store, nil), "admin", "worker",
-		AccessGrant{Token: "submitter", Permissions: []string{"submit"}})
+		AccessGrant{Token: "submitter", Permissions: []string{"submit"}},
+		AccessGrant{Token: "wf-reader", Permissions: []string{"workflows:read"}})
 	call := func(method, path, token, body string, status int, code string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, "/v1/"+path, strings.NewReader(body))
@@ -54,6 +55,7 @@ func TestNamedWorkflowLifecycle(t *testing.T) {
 	update := fmt.Sprintf(`{"expectedCurrentRevision":1,"plan":%s}`, secondPlan)
 
 	for _, endpoint := range []struct{ method, path, body string }{
+		{http.MethodGet, collection, ""},
 		{http.MethodPost, collection, create},
 		{http.MethodGet, workflow, ""},
 		{http.MethodPost, workflow, update},
@@ -62,6 +64,11 @@ func TestNamedWorkflowLifecycle(t *testing.T) {
 		for _, token := range []string{"worker", "submitter"} {
 			call(endpoint.method, endpoint.path, token, endpoint.body, 403, CodeUnauthorized)
 		}
+	}
+	call(http.MethodPost, collection, "wf-reader", create, 403, CodeUnauthorized)
+	call(http.MethodGet, collection, "wf-reader", "", 200, "")
+	for _, badQuery := range []string{"workflows?offset=-1", "workflows?limit=0", "workflows?limit=201", "workflows?limit=abc"} {
+		call(http.MethodGet, badQuery, "wf-reader", "", 400, CodeBadRequest)
 	}
 	call(http.MethodGet, workflow, "admin", "", 404, CodeNotFound)
 	// A direct registration remains usable before or after named publication.
@@ -125,5 +132,22 @@ func TestNamedWorkflowLifecycle(t *testing.T) {
 		if version.IRVersion != "1.0" || version.Retired == current || !reflect.DeepEqual(version.Workflows, expected) {
 			t.Errorf("unexpected summary: %+v", version)
 		}
+	}
+	call(http.MethodPost, collection, "admin", fmt.Sprintf(`{"workflowId":"zeta","plan":%s}`, firstPlan), 201, "")
+	var page struct {
+		Workflows []state.NamedWorkflow `json:"workflows"`
+		HasMore   bool                  `json:"hasMore"`
+	}
+	if err := json.Unmarshal(call(http.MethodGet, "workflows?limit=1", "admin", "", 200, "").Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Workflows) != 1 || !page.HasMore || page.Workflows[0].ID != "example" || page.Workflows[0].CurrentRevision != 3 || len(page.Workflows[0].Versions) != 2 {
+		t.Fatalf("named workflow discovery page = %+v", page)
+	}
+	if err := json.Unmarshal(call(http.MethodGet, "workflows?limit=1&offset=1", "admin", "", 200, "").Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Workflows) != 1 || page.HasMore || page.Workflows[0].ID != "zeta" {
+		t.Fatalf("second named workflow page = %+v", page)
 	}
 }

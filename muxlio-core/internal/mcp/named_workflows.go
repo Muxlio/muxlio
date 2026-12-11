@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/url"
+	"strconv"
 )
 
 func namedWorkflowTools() []toolDef {
 	id := map[string]any{"type": "string", "pattern": `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, "description": "Stable caller-assigned workflow ID."}
 	plan := map[string]any{"type": "object", "description": "Compiled Plan IR document."}
 	return []toolDef{
+		{Name: "list_workflows", Description: "List named workflows with their stable IDs and current revision and digest. Use get_workflow for version history.", InputSchema: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 200}, "offset": map[string]any{"type": "integer", "minimum": 0}}}},
+		{Name: "get_workflow_version", Description: "Inspect the immutable compiled Plan IR definition for a registered digest.", InputSchema: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{"digest": map[string]any{"type": "string", "minLength": 1}}, "required": []string{"digest"}}},
+		{Name: "retire_workflow_version", Description: "Retire an immutable workflow version when existing retention protections allow it.", InputSchema: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{"digest": map[string]any{"type": "string", "minLength": 1}}, "required": []string{"digest"}}},
 		{
 			Name: "create_workflow", Description: "Publish the initial version of a named workflow on the coordinator.",
 			InputSchema: map[string]any{
@@ -46,6 +50,47 @@ func namedWorkflowTools() []toolDef {
 }
 
 func (s *server) toolNamedWorkflow(tool string, args json.RawMessage) toolCallResult {
+	if tool == "list_workflows" {
+		var params struct {
+			Limit  int `json:"limit"`
+			Offset int `json:"offset"`
+		}
+		if json.Unmarshal(args, &params) != nil {
+			return errResult("invalid arguments")
+		}
+		query := url.Values{}
+		if params.Limit != 0 {
+			query.Set("limit", strconv.Itoa(params.Limit))
+		}
+		if params.Offset != 0 {
+			query.Set("offset", strconv.Itoa(params.Offset))
+		}
+		resp, err := s.api.get("/v1/workflows", query)
+		if err != nil {
+			return errResult("coordinator request failed: " + err.Error())
+		}
+		return apiResultOrError(resp)
+	}
+	if tool == "get_workflow_version" || tool == "retire_workflow_version" {
+		var params struct {
+			Digest string `json:"digest"`
+		}
+		if json.Unmarshal(args, &params) != nil || params.Digest == "" {
+			return errResult("digest is required")
+		}
+		path := "/v1/workflow-versions/" + url.PathEscape(params.Digest)
+		var resp *apiResponse
+		var err error
+		if tool == "get_workflow_version" {
+			resp, err = s.api.get(path, nil)
+		} else {
+			resp, err = s.api.request("DELETE", path, nil)
+		}
+		if err != nil {
+			return errResult("coordinator request failed: " + err.Error())
+		}
+		return apiResultOrError(resp)
+	}
 	var params struct {
 		WorkflowID              string          `json:"workflowId"`
 		Plan                    json.RawMessage `json:"plan,omitempty"`
