@@ -308,3 +308,51 @@ data-target="{{value0}}" data-seq="{{value1}}"
 <template data-view="load-artifact-revisions-fragment-2">
 data-digest="{{value0}}"
 </template>
+
+<template data-view="schedule-row-attributes">
+data-kind="{{value0}}" data-id="{{value1}}" data-revision="{{value2}}" data-paused="{{value3}}" data-archived="{{value4}}"
+</template>
+
+<template data-view="schedule-inspection-summary">
+<details class="execution-contract" open><summary>Schedule details</summary><dl class="contract-fields">{{value0}}</dl></details>
+</template>
+
+<template data-view="schedule-managed-warning">
+<div class="notice" role="status">{{value0}}</div><label class="ops-check"><input type="checkbox" name="overrideManaged">Override deployment-managed definition (causes deployment drift)</label>
+</template>
+
+<template data-view="schedule-environment-profile-select">
+<label>Environment profile<select name="environmentProfile">{{value0}}</select></label>
+</template>
+
+<template data-view="schedule-missed-fire-select">
+<label>Missed-fire policy on update<select name="missedFirePolicy"><option value="">Skip past occurrences (advance to next)</option><option value="catch_up">Catch up missed occurrences</option></select></label>
+</template>
+
+<template data-view="schedule-preview-section">
+<div class="ops-toolbar"><button type="button" class="btn ghost" data-schedule-preview-btn>Preview next occurrences</button><button type="button" class="btn ghost" data-schedule-reload-btn hidden>Reload latest state</button></div><div data-schedule-preview></div>
+</template>
+
+<template data-view="schedule-preview-list">
+<p class="subtle">{{value0}}</p><ul>{{value1}}</ul>
+</template>
+
+<template data-view="schedule-pause-confirm">
+<p>Pause schedule <code>{{value0}}</code> (revision {{value1}})?</p><p class="subtle">Scheduled fires will not start while paused. Manual run-now remains available.</p>
+</template>
+
+<template data-view="schedule-resume-confirm">
+<p>Resume schedule <code>{{value0}}</code> (revision {{value1}})?</p><label>Missed-fire policy<select name="missedFirePolicy"><option value="skip">Skip missed occurrences (advance to next)</option><option value="">Catch up missed occurrences</option></select></label>
+</template>
+
+<template data-view="schedule-archive-confirm">
+<p>Archive schedule <code>{{value0}}</code> (revision {{value1}})?</p><p class="subtle">Archiving is permanent, stops all future scheduled and manual runs, and retains execution history.</p><label class="ops-check"><input type="checkbox" name="confirmArchive" required>I understand this schedule cannot be unarchived.</label>
+</template>
+
+<template data-view="schedule-run-now-form">
+<p>Trigger an immediate manual run for schedule <code>{{value0}}</code> (revision {{value1}}).</p>{{value2}}<label class="ops-check"><input type="checkbox" name="bypassOverlap">Bypass overlap policy (administrators only)</label>
+</template>
+
+<template data-view="schedule-run-now-outcome">
+<span>Manual run {{value0}}{{value1}}</span>{{value2}}
+</template>

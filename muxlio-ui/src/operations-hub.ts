@@ -161,10 +161,16 @@ async function loadAutomation(){
    const enabled=kind==='schedules'?!item.paused:item.enabled;
    const rev=`r${item.revision||1}`;
    const wsNote=kind==='schedules'&&item.workspaceId?` · workspace: ${item.workspaceId}`:'';
-   const config=kind==='schedules'?`${rev} · ${describeSchedule(item)} · ${item.overlap}${wsNote}`:kind==='triggers'?`${rev} · Signature: ${item.signatureScheme} · deduplication ${MuxlioFormat.duration(item.deduplicationSeconds,'seconds')}`:`${rev} · ${(item.eventTypes||[]).join(', ')}`;
-   const editButton=kind==='schedules'&&!item.archived?hubButton('edit-schedule','Edit',renderViewTemplate("operations-hub/render-fragment-2", [viewValue(kind), viewValue(esc(item.id))])):'';
-   const toggleButton=item.archived?'':hubButton('automation-toggle',enabled?'Pause':'Enable',renderViewTemplate("operations-hub/render-fragment-3", [viewValue(kind), viewValue(esc(item.id)), viewValue(!enabled)]));
-   return renderViewTemplate("operations-hub/render-tr-2", [viewValue(esc(item.id)), viewValue(''), viewValue(hubStatus(item.archived?'archived':kind==='schedules'&&enabled&&!item.nextFire?'finished':enabled?'enabled':'paused')), viewValue(kind==='schedules'?esc(item.nextFire?date(item.nextFire):'No further occurrences'):kind==='triggers'?renderViewTemplate("operations-hub/render-code", [viewValue(esc(item.id))]):esc(item.target)), viewValue(esc(config)), viewValue(hubButton('automation-history','History',renderViewTemplate("operations-hub/render-fragment-2", [viewValue(kind), viewValue(esc(item.id))]))), viewValue(editButton+toggleButton)]);
+   const envNote=kind==='schedules'&&item.environmentProfile?` · env: ${item.environmentProfile}`:'';
+   const managedNote=kind==='schedules'&&item.managedBy?` · managed by ${item.managedBy}`:'';
+   const config=kind==='schedules'?`${rev} · ${describeSchedule(item)} · ${item.overlap}${wsNote}${envNote}${managedNote}`:kind==='triggers'?`${rev} · Signature: ${item.signatureScheme} · deduplication ${MuxlioFormat.duration(item.deduplicationSeconds,'seconds')}`:`${rev} · ${(item.eventTypes||[]).join(', ')}`;
+   const schedAttrs=kind==='schedules'?renderViewTemplate("operations-hub/schedule-row-attributes", [viewValue(kind), viewValue(esc(item.id)), viewValue(esc(item.revision||1)), viewValue(String(Boolean(item.paused))), viewValue(String(Boolean(item.archived)))]):'';
+   const editButton=kind==='schedules'?hubButton('edit-schedule',item.archived?'Inspect':'Edit',renderViewTemplate("operations-hub/render-fragment-2", [viewValue(kind), viewValue(esc(item.id))])):'';
+   const scheduleActions=kind==='schedules'
+    ? hubButton('preview-schedule','Preview',schedAttrs)
+      + (item.archived ? '' : hubButton('run-schedule-now','Run now',schedAttrs) + hubButton(enabled?'schedule-pause':'schedule-resume',enabled?'Pause':'Resume',schedAttrs) + hubButton('archive-schedule','Archive',schedAttrs))
+    : (item.archived?'':hubButton('automation-toggle',enabled?'Pause':'Enable',renderViewTemplate("operations-hub/render-fragment-3", [viewValue(kind), viewValue(esc(item.id)), viewValue(!enabled)])));
+   return renderViewTemplate("operations-hub/render-tr-2", [viewValue(esc(item.id)), viewValue(''), viewValue(hubStatus(item.archived?'archived':kind==='schedules'&&enabled&&!item.nextFire?'finished':enabled?'enabled':'paused')), viewValue(kind==='schedules'?esc(item.nextFire?date(item.nextFire):'No further occurrences'):kind==='triggers'?renderViewTemplate("operations-hub/render-code", [viewValue(esc(item.id))]):esc(item.target)), viewValue(esc(config)), viewValue(hubButton('automation-history','History',renderViewTemplate("operations-hub/render-fragment-2", [viewValue(kind), viewValue(esc(item.id))]))), viewValue(editButton+scheduleActions)]);
   }),`No ${automationNames[kind].toLowerCase()} configured`);
   return kind==='deadletters'?render(items)+hubPager('deadletters',offset,page.hasMore):hubClientPage(`automation-list-${kind}`,items,render);
  });
@@ -268,57 +274,360 @@ function bindScheduleModeFields(form: ReturnType<typeof hubDialog>) {
   update();
 }
 
+async function fetchExactSchedule(id: string): Promise<{ schedule: Record<string, any>; inputText: string }> {
+  if (typeof uiFetch !== 'function') {
+    const data = await api(`/v1/schedules/${hubID(id)}`);
+    return { schedule: data, inputText: JSON.stringify(data.input ?? {}, null, 2) };
+  }
+  const res = await uiFetch(`/v1/schedules/${hubID(id)}`);
+  const rawText = await res.text().catch(() => '');
+  let data: Record<string, any> = {};
+  try {
+    data = rawText ? JSON.parse(rawText) : {};
+  } catch {
+    data = {};
+  }
+  if (!res.ok) {
+    const text = [data.message, data.fix, data.error].filter(Boolean).join(' · ') || `HTTP ${res.status}`;
+    throw Object.assign(new Error(text), { status: res.status, code: data.code });
+  }
+  let inputText = JSON.stringify(data.input ?? {}, null, 2);
+  if (rawText && typeof MuxlioJson !== 'undefined' && typeof MuxlioJson.parseJsonForExactCopy === 'function') {
+    try {
+      const exact = MuxlioJson.parseJsonForExactCopy(rawText);
+      inputText = exact.stringify(exact.value?.input ?? {}, 2);
+    } catch {
+      // Fall back to standard JSON formatting if exact parsing fails.
+    }
+  }
+  return { schedule: data, inputText };
+}
+
+async function fetchEnvironmentProfiles(): Promise<string[] | null> {
+  try {
+    const data = await api('/v1/environment-profiles');
+    const profiles = Array.isArray(data?.profiles) ? data.profiles : [];
+    return profiles.map((p: { name?: string }) => String(p?.name || '')).filter(Boolean);
+  } catch {
+    return null;
+  }
+}
+
+function renderEnvironmentProfileField(profiles: string[] | null, currentValue = ''): string {
+  if (profiles === null) {
+    return hubField('Environment profile (optional)', 'environmentProfile', 'text', currentValue);
+  }
+  const options = [
+    renderViewTemplate('shared/select-option', ['', 'Default (none)']),
+    ...profiles.map(name => renderViewTemplate('shared/select-option', [viewValue(esc(name)), viewValue(esc(name))])),
+  ];
+  if (currentValue && !profiles.includes(currentValue)) {
+    options.push(renderViewTemplate('shared/select-option', [viewValue(esc(currentValue)), viewValue(esc(`${currentValue} (configured)`))]));
+  }
+  return renderViewTemplate('operations-hub/schedule-environment-profile-select', [viewValue(options.join(''))]);
+}
+
+function renderScheduleWorkflowPicker(
+  versions: RegisteredWorkflowVersion[],
+  pinnedDigest = '',
+  pinnedWorkflowId = '',
+): string {
+  const list = [...versions];
+  if (pinnedDigest && !list.some(v => !v.retired && v.digest === pinnedDigest)) {
+    list.push({
+      digest: pinnedDigest,
+      name: 'Pinned version',
+      createdAt: '',
+      workflows: pinnedWorkflowId ? [{ workflowId: pinnedWorkflowId, current: false }] : [],
+      retired: false,
+    });
+  }
+  return renderWorkflowVersionPicker(list);
+}
+
+function renderScheduleInspectionSummary(schedule: Record<string, any>): string {
+  const status = schedule.archived
+    ? `archived${schedule.archivedAt ? ` (${date(schedule.archivedAt)})` : ''}`
+    : schedule.paused
+      ? 'paused'
+      : schedule.nextFire
+        ? 'enabled'
+        : 'finished';
+  const rows: [string, string][] = [
+    ['Schedule ID', String(schedule.id || 'Unavailable')],
+    ['Revision', `r${schedule.revision || 1}`],
+    ['Status', status],
+    ['Deployment ownership', schedule.managedBy ? `Managed by ${schedule.managedBy}` : 'Unmanaged (manual)'],
+    ['Pinned workflow digest', schedule.workflowDigest || 'Unavailable'],
+    ...(schedule.effectivePlanDigest && schedule.effectivePlanDigest !== schedule.workflowDigest
+      ? [['Effective plan digest', schedule.effectivePlanDigest] as [string, string]]
+      : []),
+    ['Named workflow', schedule.workflowId || 'None (digest-pinned)'],
+    ['Workspace', schedule.workspaceId || 'Default'],
+    ['Environment profile', schedule.environmentProfile || 'Default'],
+    ['Next execution', schedule.nextFire ? date(schedule.nextFire) : 'No further occurrences'],
+    ['Recurrence', describeSchedule(schedule as any)],
+    ['Timezone', schedule.timezone || (schedule.kind === 'cron' ? 'Unspecified' : 'UTC / anchor instant')],
+    ['Overlap policy', schedule.overlap || 'skip'],
+    ['Max catch-up', String(schedule.maxCatchUp ?? 1)],
+  ];
+  return renderViewTemplate('operations-hub/schedule-inspection-summary', [
+    viewValue(rows.map(([label, value]) => renderDefinitionRow(label, value)).join('')),
+  ]);
+}
+
+function renderSchedulePreviewOccurrences(result: Record<string, any>): string {
+  if (!result || result.valid === false) {
+    return renderNotice(result?.error || 'Schedule definition is invalid.', { error: true });
+  }
+  const occurrences = Array.isArray(result.nextOccurrences) ? result.nextOccurrences : [];
+  if (!occurrences.length) {
+    return renderPlaceholder('No upcoming occurrences matched within the preview window.', 'subtle');
+  }
+  const items = occurrences.map(ts => renderViewTemplate('markdown/blocks-li', [viewValue(esc(date(ts)))])).join('');
+  return renderViewTemplate('operations-hub/schedule-preview-list', [
+    viewValue(esc(`Next ${occurrences.length} occurrence${occurrences.length === 1 ? '' : 's'}:`)),
+    viewValue(items),
+  ]);
+}
+
+function buildScheduleRawPayload(
+  form: ReturnType<typeof hubDialog>,
+  defaultStart: Date,
+  extra: Record<string, any> = {},
+): string {
+  const input = form.elements.input.value.trim();
+  hubJSON(input, 'Run input');
+  const workspaceId = getFormWorkspaceId(form);
+  const environmentProfile = form.elements.environmentProfile?.value?.trim() || '';
+  const definition = JSON.stringify({
+    ...scheduleRequest(form, defaultStart),
+    ...extra,
+    ...(workspaceId !== undefined ? { workspaceId } : {}),
+    ...(environmentProfile ? { environmentProfile } : 'environmentProfile' in extra ? {} : {}),
+  });
+  return `{"input":${input},${definition.slice(1)}`;
+}
+
 async function editOperationalSchedule(id: string) {
-  const [schedule, registry, catalogResult] = await Promise.all([
-    api(`/v1/schedules/${hubID(id)}`),
+  const [{ schedule: initialSchedule, inputText }, registry, catalogResult, envProfiles] = await Promise.all([
+    fetchExactSchedule(id),
     api('/v1/workflow-versions'),
     fetchWorkspaceCatalog(AbortSignal.timeout(5000)).catch((): WorkspaceCatalogResult => ({ kind: 'unavailable', message: '' })),
+    fetchEnvironmentProfiles(),
   ]);
+  let currentSchedule = initialSchedule;
   const versions = registry.workflowVersions || [];
-  const workflow = renderWorkflowVersionPicker(versions);
+  const workflow = renderScheduleWorkflowPicker(versions, currentSchedule.workflowDigest, currentSchedule.workflowId);
   if (!workflow) throw Error('Register a workflow version before editing a schedule.');
-  const currentWs = schedule.workspaceId || '';
+  const currentWs = currentSchedule.workspaceId || '';
   const workspaceField = renderWorkspacePickerField(catalogResult, {
     preferred: currentWs,
     currentValue: currentWs,
   });
-  const fields = workflow + renderScheduleFields() + workspaceField;
-  const defaultStart = schedule.startAt ? new Date(schedule.startAt) : new Date(Date.now() + 60_000);
-  const form = hubDialog(`Edit schedule · ${id}`, fields, async f => {
+  const envProfileField = renderEnvironmentProfileField(envProfiles, currentSchedule.environmentProfile || '');
+  const summaryMarkup = renderScheduleInspectionSummary(currentSchedule);
+  const ownershipMarkup = currentSchedule.archived
+    ? renderNotice('This schedule is archived and cannot be modified.')
+    : currentSchedule.managedBy
+      ? renderViewTemplate('operations-hub/schedule-managed-warning', [
+          viewValue(esc(`Managed by deployment "${currentSchedule.managedBy}". Manage definition changes via the deployment to avoid drift.`)),
+        ])
+      : '';
+  const missedFireMarkup = currentSchedule.archived ? '' : renderViewTemplate('operations-hub/schedule-missed-fire-select');
+  const previewMarkup = renderViewTemplate('operations-hub/schedule-preview-section');
+  const fields = summaryMarkup + ownershipMarkup + workflow + renderScheduleFields() + workspaceField + envProfileField + missedFireMarkup + previewMarkup;
+  const defaultStart = currentSchedule.startAt ? new Date(currentSchedule.startAt) : new Date(Date.now() + 60_000);
+  const form = hubDialog(`${currentSchedule.archived ? 'Inspect' : 'Edit'} schedule · ${id}`, fields, async f => {
+    if (currentSchedule.archived) {
+      throw Error('Archived schedules cannot be modified.');
+    }
+    if (currentSchedule.managedBy && !f.elements.overrideManaged?.checked) {
+      throw Error(`This schedule is managed by deployment "${currentSchedule.managedBy}". Check the override confirmation to apply out-of-band changes.`);
+    }
     const v = f.elements;
-    const input = v.input.value.trim();
-    hubJSON(input, "Run input");
-    const workspaceId = getFormWorkspaceId(f);
-    const definition = JSON.stringify({
-      expectedRevision: schedule.revision,
-      ...scheduleRequest(f, defaultStart),
-      workspaceId,
-    });
-    await hubPatchJSON(`/v1/schedules/${hubID(id)}`, `{"input":${input},${definition.slice(1)}`);
-    await loadAutomation();
-  }, 'Save');
-  if (form.elements.workflowDigest && schedule.workflowDigest) {
-    form.elements.workflowDigest.value = schedule.workflowDigest;
+    const missedFirePolicy = v.missedFirePolicy?.value || '';
+    const extra: Record<string, any> = {
+      expectedRevision: currentSchedule.revision,
+      environmentProfile: v.environmentProfile?.value?.trim() || '',
+    };
+    if (missedFirePolicy) extra.missedFirePolicy = missedFirePolicy;
+    if (currentSchedule.managedBy) extra.managedBy = currentSchedule.managedBy;
+    if (currentSchedule.workflowId && v.workflowDigest.value !== currentSchedule.workflowDigest) {
+      extra.workflowId = '';
+    }
+    const rawBody = buildScheduleRawPayload(f, defaultStart, extra);
+    try {
+      await hubPatchJSON(`/v1/schedules/${hubID(id)}`, rawBody);
+      await loadAutomation();
+    } catch (err: any) {
+      if (err?.code === 'automation_revision_conflict' || err?.status === 409) {
+        const reloadBtn = f.querySelector('[data-schedule-reload-btn]') as HTMLButtonElement | null;
+        if (reloadBtn) reloadBtn.hidden = false;
+        throw Error('Revision conflict: this schedule was modified elsewhere. Your edits are preserved. Click "Reload latest state" to refresh the revision before saving.');
+      }
+      throw err;
+    }
+  }, currentSchedule.archived ? 'Close' : 'Save');
+
+  if (form.elements.workflowDigest && currentSchedule.workflowDigest) {
+    form.elements.workflowDigest.value = currentSchedule.workflowDigest;
   }
-  form.elements.input.value = JSON.stringify(schedule.input ?? {}, null, 2);
+  form.elements.input.value = inputText;
   form.elements.startAt.value = scheduleLocalMinute(defaultStart);
-  if (form.elements.overlap && schedule.overlap) form.elements.overlap.value = schedule.overlap;
-  if (form.elements.maxCatchUp && schedule.maxCatchUp != null) form.elements.maxCatchUp.value = String(schedule.maxCatchUp);
-  if (schedule.kind === 'interval' && schedule.intervalSeconds) {
+  if (form.elements.overlap && currentSchedule.overlap) form.elements.overlap.value = currentSchedule.overlap;
+  if (form.elements.maxCatchUp && currentSchedule.maxCatchUp != null) form.elements.maxCatchUp.value = String(currentSchedule.maxCatchUp);
+  if (form.elements.environmentProfile) form.elements.environmentProfile.value = currentSchedule.environmentProfile || '';
+  if (currentSchedule.kind === 'interval' && currentSchedule.intervalSeconds) {
     form.elements.kind.value = 'interval';
     const units: [string, number][] = [['days', 86400], ['hours', 3600], ['minutes', 60], ['seconds', 1]];
-    const match = units.find(([, s]) => schedule.intervalSeconds % s === 0) ?? ['seconds', 1];
+    const match = units.find(([, s]) => currentSchedule.intervalSeconds % s === 0) ?? ['seconds', 1];
     form.elements.unit.value = match[0];
-    form.elements.interval.value = String(schedule.intervalSeconds / match[1]);
-  } else if (schedule.kind === 'cron') {
+    form.elements.interval.value = String(currentSchedule.intervalSeconds / match[1]);
+  } else if (currentSchedule.kind === 'cron') {
     form.elements.kind.value = 'cron';
-    form.elements.cron.value = schedule.cron || '0 * * * *';
-    if (schedule.timezone) form.elements.timezone.value = schedule.timezone;
+    form.elements.cron.value = currentSchedule.cron || '0 * * * *';
+    if (currentSchedule.timezone) form.elements.timezone.value = currentSchedule.timezone;
   } else {
     form.elements.kind.value = 'once';
   }
   bindScheduleModeFields(form);
   initWorkspacePicker(form, catalogResult, { name: 'workspaceId', currentValue: currentWs });
+
+  const submitBtn = form.querySelector<HTMLButtonElement>('[type=submit]');
+  const syncEditLock = () => {
+    const locked = Boolean(currentSchedule.archived || (currentSchedule.managedBy && !form.elements.overrideManaged?.checked));
+    const editableNames = ['workflowDigest', 'input', 'kind', 'startAt', 'interval', 'unit', 'calendarTime', 'cron', 'timezone', 'monthWeekday', 'monthDate', 'monthStep', 'monthStart', 'overlap', 'maxCatchUp', 'workspaceId', 'environmentProfile', 'missedFirePolicy'];
+    for (const name of editableNames) {
+      const el = form.elements.namedItem(name) as HTMLInputElement | HTMLSelectElement | null;
+      if (el && 'disabled' in el) el.disabled = locked;
+    }
+    if (submitBtn) submitBtn.disabled = Boolean(currentSchedule.archived || (currentSchedule.managedBy && !form.elements.overrideManaged?.checked));
+    if (!locked) bindScheduleModeFields(form);
+  };
+  if (form.elements.overrideManaged) {
+    form.elements.overrideManaged.onchange = syncEditLock;
+  }
+  syncEditLock();
+
+  const previewBtn = form.querySelector<HTMLButtonElement>('[data-schedule-preview-btn]');
+  const previewHost = form.querySelector<HTMLElement>('[data-schedule-preview]');
+  if (previewBtn && previewHost) {
+    previewBtn.onclick = async () => {
+      previewBtn.disabled = true;
+      previewHost.innerHTML = renderPlaceholder('Computing upcoming occurrences…', 'subtle');
+      try {
+        const rawBody = buildScheduleRawPayload(form, defaultStart, {
+          count: 5,
+          environmentProfile: form.elements.environmentProfile?.value?.trim() || '',
+        });
+        const res = await hubPostJSON('/v1/schedules/preview', rawBody);
+        previewHost.innerHTML = renderSchedulePreviewOccurrences(res);
+      } catch (err: any) {
+        previewHost.innerHTML = renderNotice(err?.message || 'Preview failed.', { error: true });
+      } finally {
+        previewBtn.disabled = false;
+      }
+    };
+  }
+
+  const reloadBtn = form.querySelector<HTMLButtonElement>('[data-schedule-reload-btn]');
+  if (reloadBtn) {
+    reloadBtn.onclick = async () => {
+      reloadBtn.disabled = true;
+      try {
+        const latest = await fetchExactSchedule(id);
+        currentSchedule = latest.schedule;
+        const summaryEl = form.querySelector<HTMLElement>('details.execution-contract');
+        if (summaryEl) {
+          summaryEl.outerHTML = renderScheduleInspectionSummary(currentSchedule);
+        }
+        reloadBtn.hidden = true;
+        const statusEl = form.querySelector<HTMLElement>('[role="status"]');
+        if (statusEl) {
+          statusEl.textContent = `Reloaded revision r${currentSchedule.revision || 1}. Your unsaved edits remain in the form.`;
+        }
+      } catch (err: any) {
+        const statusEl = form.querySelector<HTMLElement>('[role="status"]');
+        if (statusEl) statusEl.textContent = err?.message || 'Failed to reload schedule.';
+      } finally {
+        reloadBtn.disabled = false;
+      }
+    };
+  }
+}
+
+async function previewPersistedSchedule(id: string) {
+  const result = await hubPost(`/v1/schedules/${hubID(id)}/test`, { count: 5 });
+  const content = renderSchedulePreviewOccurrences(result);
+  hubDialog(`Schedule preview · ${id}`, content, async () => {}, 'Close');
+}
+
+async function pauseOperationalSchedule(id: string, expectedRevision: number) {
+  const fields = renderViewTemplate('operations-hub/schedule-pause-confirm', [
+    viewValue(esc(id)),
+    viewValue(esc(`r${expectedRevision}`)),
+  ]);
+  hubDialog(`Pause schedule · ${id}`, fields, async () => {
+    await hubPost(`/v1/schedules/${hubID(id)}/pause`, { expectedRevision });
+    await loadAutomation();
+  }, 'Pause schedule');
+}
+
+async function resumeOperationalSchedule(id: string, expectedRevision: number) {
+  const fields = renderViewTemplate('operations-hub/schedule-resume-confirm', [
+    viewValue(esc(id)),
+    viewValue(esc(`r${expectedRevision}`)),
+  ]);
+  hubDialog(`Resume schedule · ${id}`, fields, async f => {
+    const missedFirePolicy = f.elements.missedFirePolicy?.value || '';
+    const body: Record<string, any> = { expectedRevision };
+    if (missedFirePolicy) body.missedFirePolicy = missedFirePolicy;
+    await hubPost(`/v1/schedules/${hubID(id)}/resume`, body);
+    await loadAutomation();
+  }, 'Resume schedule');
+}
+
+async function archiveOperationalSchedule(id: string, expectedRevision: number) {
+  const fields = renderViewTemplate('operations-hub/schedule-archive-confirm', [
+    viewValue(esc(id)),
+    viewValue(esc(`r${expectedRevision}`)),
+  ]);
+  hubDialog(`Archive schedule · ${id}`, fields, async () => {
+    await hubPost(`/v1/schedules/${hubID(id)}/archive`, { expectedRevision });
+    await loadAutomation();
+  }, 'Archive schedule');
+}
+
+async function runOperationalScheduleNow(id: string, expectedRevision: number) {
+  const { inputText } = await fetchExactSchedule(id);
+  const fields = renderViewTemplate('operations-hub/schedule-run-now-form', [
+    viewValue(esc(id)),
+    viewValue(esc(`r${expectedRevision}`)),
+    viewValue(hubText('Run input JSON (optional override)', 'input', inputText, 'required')),
+  ]);
+  hubDialog(`Run schedule now · ${id}`, fields, async f => {
+    const rawInput = f.elements.input.value.trim();
+    hubJSON(rawInput, 'Run input');
+    const bypassOverlap = Boolean(f.elements.bypassOverlap?.checked);
+    const body = bypassOverlap
+      ? `{"input":${rawInput},"bypassOverlap":true}`
+      : `{"input":${rawInput}}`;
+    const fire = await hubPostJSON(`/v1/schedules/${hubID(id)}/run-now`, body);
+    await loadAutomation();
+    const stateLabel = fire?.state || 'submitted';
+    const reasonText = fire?.reason ? ` — ${fire.reason}` : '';
+    const runLink = fire?.runId ? ` · ${hubRun(fire.runId)}` : '';
+    const noticeHtml = renderViewTemplate('operations-hub/schedule-run-now-outcome', [
+      viewValue(esc(stateLabel)),
+      viewValue(esc(reasonText)),
+      viewValue(runLink),
+    ]);
+    const msgEl = document.getElementById('message');
+    if (msgEl) msgEl.innerHTML = renderNotice('', { error: stateLabel === 'skipped' });
+    const statusTarget = msgEl?.querySelector('[role="status"],[role="alert"]');
+    if (statusTarget) statusTarget.innerHTML = noticeHtml;
+  }, 'Run now');
 }
 
 async function createOperationalAutomation(){
@@ -326,12 +635,17 @@ async function createOperationalAutomation(){
  const workflow=kind==='subscriptions'?'':renderWorkflowVersionPicker((await api('/v1/workflow-versions')).workflowVersions||[]);
  if(kind!=='subscriptions'&&!workflow)throw Error('Register a workflow version before creating automation.');
  // Fetch workspace catalog for schedule and webhook forms (best-effort).
- const catalogResult = (kind === 'schedules' || kind === 'triggers')
-   ? await fetchWorkspaceCatalog(AbortSignal.timeout(5000)).catch((): WorkspaceCatalogResult => ({ kind: 'unavailable', message: '' }))
-   : null;
+ const [catalogResult, envProfiles] = await Promise.all([
+   (kind === 'schedules' || kind === 'triggers')
+     ? fetchWorkspaceCatalog(AbortSignal.timeout(5000)).catch((): WorkspaceCatalogResult => ({ kind: 'unavailable', message: '' }))
+     : Promise.resolve(null),
+   kind === 'schedules' ? fetchEnvironmentProfiles() : Promise.resolve(null),
+ ]);
  const workspaceField = catalogResult ? renderWorkspacePickerField(catalogResult, { preferred: preferredWorkspaceId(catalogResult.kind === 'ok' ? catalogResult.workspaces : []) }) : '';
+ const envProfileField = kind === 'schedules' ? renderEnvironmentProfileField(envProfiles, '') : '';
+ const previewMarkup = kind === 'schedules' ? renderViewTemplate('operations-hub/schedule-preview-section') : '';
  let fields=hubField('Name','id','text','',renderViewTemplate("operations-hub/fields-fragment"));
- if(kind==='schedules')fields+=workflow+renderScheduleFields()+workspaceField;
+ if(kind==='schedules')fields+=workflow+renderScheduleFields()+workspaceField+envProfileField+previewMarkup;
  if(kind==='triggers')fields+=workflow+hubField('Signing secret','secret','password','',renderViewTemplate("operations-hub/create-operational-automation-fragment-3"))+hubText('Input mapping JSON (optional; empty uses the event payload)','mapping')+hubField('Deduplication window, seconds','dedup','number','86400',renderViewTemplate("operations-hub/create-operational-automation-fragment-4"))+workspaceField+renderPlaceholder("Incoming payloads must use the configured HMAC signature. Secrets are write-only.", "subtle");
  if(kind==='subscriptions')fields+=hubField('Destination URL','target','url','',renderViewTemplate("operations-hub/create-operational-automation-fragment-5"))+hubField('Signing secret','secret','password','',renderViewTemplate("operations-hub/create-operational-automation-fragment-3"))+hubField('Event types, comma separated','events','text','run.succeeded,run.failed','required')+hubField('Maximum retries','retries','number','5',renderViewTemplate("operations-hub/create-operational-automation-fragment-6"))+hubField('Payload fields to redact, comma separated','redact')+renderPlaceholder("Creating a subscription enables signed deliveries to this destination.", "subtle");
  const defaultStart = new Date(Date.now() + 60_000);
@@ -342,7 +656,8 @@ async function createOperationalAutomation(){
     const input = v.input.value.trim();
     hubJSON(input, "Run input");
     const workspaceId = getFormWorkspaceId(f);
-    const definition = JSON.stringify({...body, ...scheduleRequest(f, defaultStart), ...(workspaceId ? {workspaceId} : {})});
+    const environmentProfile = v.environmentProfile?.value?.trim() || '';
+    const definition = JSON.stringify({...body, ...scheduleRequest(f, defaultStart), ...(workspaceId ? {workspaceId} : {}), ...(environmentProfile ? {environmentProfile} : {})});
     // Send the original JSON so numeric literals reach the coordinator intact.
     await hubPostJSON("/v1/schedules", `{"input":${input},${definition.slice(1)}`);
   } else {
@@ -357,6 +672,26 @@ async function createOperationalAutomation(){
  if(kind==='schedules'){
   form.elements.startAt.value = scheduleLocalMinute(defaultStart);
   bindScheduleModeFields(form);
+  const previewBtn = form.querySelector<HTMLButtonElement>('[data-schedule-preview-btn]');
+  const previewHost = form.querySelector<HTMLElement>('[data-schedule-preview]');
+  if (previewBtn && previewHost) {
+    previewBtn.onclick = async () => {
+      previewBtn.disabled = true;
+      previewHost.innerHTML = renderPlaceholder('Computing upcoming occurrences…', 'subtle');
+      try {
+        const rawBody = buildScheduleRawPayload(form, defaultStart, {
+          id: form.elements.id.value.trim() || 'preview',
+          count: 5,
+        });
+        const res = await hubPostJSON('/v1/schedules/preview', rawBody);
+        previewHost.innerHTML = renderSchedulePreviewOccurrences(res);
+      } catch (err: any) {
+        previewHost.innerHTML = renderNotice(err?.message || 'Preview failed.', { error: true });
+      } finally {
+        previewBtn.disabled = false;
+      }
+    };
+  }
  }
 }
 
@@ -544,6 +879,11 @@ document.addEventListener('click',async event=>{
    case 'resolve':await resolveOperationalAttempt(d.run||current,d.attempt);break;
    case 'create-automation':await createOperationalAutomation();break;
    case 'edit-schedule':await editOperationalSchedule(d.id);break;
+   case 'preview-schedule':await previewPersistedSchedule(d.id);break;
+   case 'schedule-pause':await pauseOperationalSchedule(d.id, Number(d.revision||1));break;
+   case 'schedule-resume':await resumeOperationalSchedule(d.id, Number(d.revision||1));break;
+   case 'archive-schedule':await archiveOperationalSchedule(d.id, Number(d.revision||1));break;
+   case 'run-schedule-now':await runOperationalScheduleNow(d.id, Number(d.revision||1));break;
    case 'automation-history':await showAutomationHistory(d.kind,d.id);break;
    case 'automation-toggle':await hubPost('/v1/automation',{kind:d.kind,id:d.id,enabled:d.enabled==='true'});await loadAutomation();break;
    case 'requeue':hubDialog('Requeue delivery',renderViewTemplate("operations-hub/operations-hub-ops-check"),async()=>{await hubPost(`/v1/subscriptions/deliveries/${hubID(d.delivery)}/requeue`,{});await loadAutomation()},'Requeue delivery');break;

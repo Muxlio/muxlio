@@ -53,6 +53,56 @@ func validateScheduleAndLaunch(
 	return resolved.EffectivePlanJSON, true
 }
 
+func previewSchedule(w http.ResponseWriter, r *http.Request, store state.Store, runner Runner) {
+	var req struct {
+		schedule.Definition
+		Count int        `json:"count,omitempty"`
+		From  *time.Time `json:"from,omitempty"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, CodeInvalidJSON, err.Error())
+		return
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		writeError(w, http.StatusBadRequest, CodeInvalidJSON, "expected exactly one JSON value")
+		return
+	}
+	d := req.Definition
+	if d.ID == "" {
+		d.ID = "preview"
+	}
+	if d.WorkflowID == "" {
+		if err := d.Validate(); err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"valid": false, "error": err.Error()})
+			return
+		}
+	}
+	if _, ok := validateScheduleAndLaunch(w, store, runner, CallerFromRequest(r), &d); !ok {
+		return
+	}
+	from := time.Now().UTC()
+	if req.From != nil {
+		from = req.From.UTC()
+	}
+	nextTimes, err := d.NextOccurrences(from, req.Count)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"valid": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"valid":               true,
+		"workflowId":          d.WorkflowID,
+		"workflowDigest":      d.WorkflowDigest,
+		"effectivePlanDigest": d.EffectivePlanDigest,
+		"workspaceId":         d.WorkspaceID,
+		"environmentProfile":  d.EnvironmentProfile,
+		"nextOccurrences":     nextTimes,
+	})
+}
+
 func writeScheduleMutationError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, state.ErrAutomationRevisionConflict):
@@ -136,6 +186,10 @@ func registerSchedules(mux *http.ServeMux, store state.Store, runners ...Runner)
 		parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
 		if len(parts) == 0 || parts[0] == "" || len(parts) > 2 {
 			writeError(w, 404, CodeNotFound, "unknown schedule endpoint")
+			return
+		}
+		if len(parts) == 1 && parts[0] == "preview" && r.Method == http.MethodPost {
+			previewSchedule(w, r, store, runner)
 			return
 		}
 		id := parts[0]

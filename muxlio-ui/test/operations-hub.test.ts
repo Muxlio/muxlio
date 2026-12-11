@@ -433,3 +433,113 @@ test("operations dashboard shows all healthy when all subsystems ok", async () =
   const summary = elements.operationsSummary.innerHTML;
   assert.match(summary, /2 healthy/);
 });
+
+test("schedule inspection summary, pinned workflow picker, exact JSON input, and preview formatting", async () => {
+  const jsonJs = readFileSync(
+    new URL("./.generated/json.js", import.meta.url),
+    "utf8",
+  );
+  const componentsJs = readFileSync(
+    new URL("./.generated/components.js", import.meta.url),
+    "utf8",
+  );
+  const launchJs = readFileSync(
+    new URL("./.generated/workflow-launch.js", import.meta.url),
+    "utf8",
+  );
+  const retiredDigest = "sha256:" + "e".repeat(64);
+  const activeDigest = "sha256:" + "f".repeat(64);
+  const rawSchedulePayload =
+    `{"id":"nightly","revision":4,"managedBy":"ops-deploy","workflowId":"nightly-flow",` +
+    `"workflowDigest":"${retiredDigest}","effectivePlanDigest":"${retiredDigest}",` +
+    `"workspaceId":"prod","environmentProfile":"strict-sandbox",` +
+    `"input":{"bigId":9007199254740993,"nested":[10000000000000001]},` +
+    `"kind":"cron","startAt":"2026-12-01T00:00:00Z","cron":"17 */4 * * 1-5",` +
+    `"timezone":"America/New_York","overlap":"queue","maxCatchUp":3,"paused":false,"nextFire":"2026-12-01T04:17:00Z"}`;
+
+  const context = vm.createContext({
+    document: {
+      addEventListener() {},
+      getElementById: () => null,
+      querySelector: () => ({
+        addEventListener() {},
+        querySelector: () => ({ addEventListener() {} }),
+        querySelectorAll: () => [],
+      }),
+    },
+    loadWorkers() {},
+    showWbTab() {},
+    esc: (s: unknown) =>
+      String(s ?? "").replace(
+        /[&<>"']/g,
+        (c) =>
+          ({
+            "&": "&amp;",
+            "<": "&lt;",
+            ">": "&gt;",
+            '"': "&quot;",
+            "'": "&#39;",
+          })[c]!,
+      ),
+    stateClass: String,
+    date: (v: unknown) => String(v),
+    current: null,
+    uiFetch: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => rawSchedulePayload,
+    }),
+    api: async () => ({}),
+  });
+  vm.runInContext(`${launchJs}\n${componentsJs}\n${jsonJs}\n${format}\n${usage}\n${operations}\n${hub}`, context);
+
+  const exact = await vm.runInContext(`fetchExactSchedule("nightly")`, context);
+  assert.match(exact.inputText, /9007199254740993/);
+  assert.match(exact.inputText, /10000000000000001/);
+
+  const summaryHtml = vm.runInContext(
+    `renderScheduleInspectionSummary(${rawSchedulePayload})`,
+    context,
+  );
+  for (const expected of [
+    "nightly",
+    "r4",
+    "Managed by ops-deploy",
+    retiredDigest,
+    "nightly-flow",
+    "prod",
+    "strict-sandbox",
+    "America/New_York",
+    "queue",
+    "17 */4 * * 1-5",
+  ]) {
+    assert.ok(summaryHtml.includes(expected), `Summary missing ${expected}`);
+  }
+
+  const pickerHtml = vm.runInContext(
+    `renderScheduleWorkflowPicker(${JSON.stringify([
+      {
+        digest: activeDigest,
+        name: "Active flow",
+        createdAt: "2026-12-01T00:00:00Z",
+        workflows: [{ workflowId: "nightly-flow", current: true }],
+        retired: false,
+      },
+    ])}, "${retiredDigest}", "nightly-flow")`,
+    context,
+  );
+  assert.ok(pickerHtml.includes(retiredDigest), "Retired pinned digest must remain selectable");
+
+  const previewHtml = vm.runInContext(
+    `renderSchedulePreviewOccurrences({ valid: true, nextOccurrences: ["2026-12-01T04:17:00Z", "2026-12-01T08:17:00Z"] })`,
+    context,
+  );
+  assert.match(previewHtml, /Next 2 occurrences:/);
+  assert.match(previewHtml, /12\/1\/2026, 4:17:00 AM/);
+
+  const invalidPreviewHtml = vm.runInContext(
+    `renderSchedulePreviewOccurrences({ valid: false, error: "invalid cron field" })`,
+    context,
+  );
+  assert.match(invalidPreviewHtml, /invalid cron field/);
+});
