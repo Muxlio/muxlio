@@ -14,6 +14,9 @@ function hubStatus(value){return renderStatusBadge(stateClass(value)||'queued', 
 function hubPostJSON(path: string, body: string) {
   return api(path, {method: "POST", headers: {"Content-Type": "application/json"}, body});
 }
+function hubPatchJSON(path: string, body: string) {
+  return api(path, {method: "PATCH", headers: {"Content-Type": "application/json"}, body});
+}
 function hubPost(path, body) {
   return hubPostJSON(path, JSON.stringify(body));
 }
@@ -157,8 +160,11 @@ async function loadAutomation(){
   const render=rows=>kind==='deadletters'?hubTable(['Subscription','Run','Attempts','Last failure',''],rows.map(d=>renderViewTemplate("operations-hub/render-tr", [viewValue(esc(d.subscriptionId)), viewValue(hubRun(d.runId)), viewValue(esc(d.attempts)), viewValue(esc(d.maxRetries)), viewValue(esc(d.lastError||'Unavailable')), viewValue(hubButton('requeue','Review redelivery',renderViewTemplate("operations-hub/render-fragment", [viewValue(esc(d.id))])))])),'No dead letters'):hubTable(['Name','Status',kind==='schedules'?'Next occurrence':'Target','Configuration',''],rows.map(item=>{
    const enabled=kind==='schedules'?!item.paused:item.enabled;
    const rev=`r${item.revision||1}`;
-   const config=kind==='schedules'?`${rev} · ${describeSchedule(item)} · ${item.overlap}`:kind==='triggers'?`${rev} · Signature: ${item.signatureScheme} · deduplication ${MuxlioFormat.duration(item.deduplicationSeconds,'seconds')}`:`${rev} · ${(item.eventTypes||[]).join(', ')}`;
-   return renderViewTemplate("operations-hub/render-tr-2", [viewValue(esc(item.id)), viewValue(''), viewValue(hubStatus(item.archived?'archived':kind==='schedules'&&enabled&&!item.nextFire?'finished':enabled?'enabled':'paused')), viewValue(kind==='schedules'?esc(item.nextFire?date(item.nextFire):'No further occurrences'):kind==='triggers'?renderViewTemplate("operations-hub/render-code", [viewValue(esc(item.id))]):esc(item.target)), viewValue(esc(config)), viewValue(hubButton('automation-history','History',renderViewTemplate("operations-hub/render-fragment-2", [viewValue(kind), viewValue(esc(item.id))]))), viewValue(item.archived?'':hubButton('automation-toggle',enabled?'Pause':'Enable',renderViewTemplate("operations-hub/render-fragment-3", [viewValue(kind), viewValue(esc(item.id)), viewValue(!enabled)])))]);
+   const wsNote=kind==='schedules'&&item.workspaceId?` · workspace: ${item.workspaceId}`:'';
+   const config=kind==='schedules'?`${rev} · ${describeSchedule(item)} · ${item.overlap}${wsNote}`:kind==='triggers'?`${rev} · Signature: ${item.signatureScheme} · deduplication ${MuxlioFormat.duration(item.deduplicationSeconds,'seconds')}`:`${rev} · ${(item.eventTypes||[]).join(', ')}`;
+   const editButton=kind==='schedules'&&!item.archived?hubButton('edit-schedule','Edit',renderViewTemplate("operations-hub/render-fragment-2", [viewValue(kind), viewValue(esc(item.id))])):'';
+   const toggleButton=item.archived?'':hubButton('automation-toggle',enabled?'Pause':'Enable',renderViewTemplate("operations-hub/render-fragment-3", [viewValue(kind), viewValue(esc(item.id)), viewValue(!enabled)]));
+   return renderViewTemplate("operations-hub/render-tr-2", [viewValue(esc(item.id)), viewValue(''), viewValue(hubStatus(item.archived?'archived':kind==='schedules'&&enabled&&!item.nextFire?'finished':enabled?'enabled':'paused')), viewValue(kind==='schedules'?esc(item.nextFire?date(item.nextFire):'No further occurrences'):kind==='triggers'?renderViewTemplate("operations-hub/render-code", [viewValue(esc(item.id))]):esc(item.target)), viewValue(esc(config)), viewValue(hubButton('automation-history','History',renderViewTemplate("operations-hub/render-fragment-2", [viewValue(kind), viewValue(esc(item.id))]))), viewValue(editButton+toggleButton)]);
   }),`No ${automationNames[kind].toLowerCase()} configured`);
   return kind==='deadletters'?render(items)+hubPager('deadletters',offset,page.hasMore):hubClientPage(`automation-list-${kind}`,items,render);
  });
@@ -251,13 +257,82 @@ function scheduleRequest(form: ReturnType<typeof hubDialog>, defaultStart: Date)
   return {...schedule, kind: "cron", cron: `${minute} ${hour} ${day} * ${weekdays}`, timezone};
 }
 
+function bindScheduleModeFields(form: ReturnType<typeof hubDialog>) {
+  const update = () => {
+    for (const fields of form.querySelectorAll<HTMLFieldSetElement>("[data-schedule-modes]")) {
+      const visible = fields.dataset.scheduleModes!.split(" ").includes(form.elements.kind.value);
+      fields.hidden = fields.disabled = !visible;
+    }
+  };
+  form.elements.kind.onchange = update;
+  update();
+}
+
+async function editOperationalSchedule(id: string) {
+  const [schedule, registry, catalogResult] = await Promise.all([
+    api(`/v1/schedules/${hubID(id)}`),
+    api('/v1/workflow-versions'),
+    fetchWorkspaceCatalog(AbortSignal.timeout(5000)).catch((): WorkspaceCatalogResult => ({ kind: 'unavailable', message: '' })),
+  ]);
+  const versions = registry.workflowVersions || [];
+  const workflow = renderWorkflowVersionPicker(versions);
+  if (!workflow) throw Error('Register a workflow version before editing a schedule.');
+  const currentWs = schedule.workspaceId || '';
+  const workspaceField = renderWorkspacePickerField(catalogResult, {
+    preferred: currentWs,
+    currentValue: currentWs,
+  });
+  const fields = workflow + renderScheduleFields() + workspaceField;
+  const defaultStart = schedule.startAt ? new Date(schedule.startAt) : new Date(Date.now() + 60_000);
+  const form = hubDialog(`Edit schedule · ${id}`, fields, async f => {
+    const v = f.elements;
+    const input = v.input.value.trim();
+    hubJSON(input, "Run input");
+    const workspaceId = getFormWorkspaceId(f);
+    const definition = JSON.stringify({
+      expectedRevision: schedule.revision,
+      ...scheduleRequest(f, defaultStart),
+      workspaceId,
+    });
+    await hubPatchJSON(`/v1/schedules/${hubID(id)}`, `{"input":${input},${definition.slice(1)}`);
+    await loadAutomation();
+  }, 'Save');
+  if (form.elements.workflowDigest && schedule.workflowDigest) {
+    form.elements.workflowDigest.value = schedule.workflowDigest;
+  }
+  form.elements.input.value = JSON.stringify(schedule.input ?? {}, null, 2);
+  form.elements.startAt.value = scheduleLocalMinute(defaultStart);
+  if (form.elements.overlap && schedule.overlap) form.elements.overlap.value = schedule.overlap;
+  if (form.elements.maxCatchUp && schedule.maxCatchUp != null) form.elements.maxCatchUp.value = String(schedule.maxCatchUp);
+  if (schedule.kind === 'interval' && schedule.intervalSeconds) {
+    form.elements.kind.value = 'interval';
+    const units: [string, number][] = [['days', 86400], ['hours', 3600], ['minutes', 60], ['seconds', 1]];
+    const match = units.find(([, s]) => schedule.intervalSeconds % s === 0) ?? ['seconds', 1];
+    form.elements.unit.value = match[0];
+    form.elements.interval.value = String(schedule.intervalSeconds / match[1]);
+  } else if (schedule.kind === 'cron') {
+    form.elements.kind.value = 'cron';
+    form.elements.cron.value = schedule.cron || '0 * * * *';
+    if (schedule.timezone) form.elements.timezone.value = schedule.timezone;
+  } else {
+    form.elements.kind.value = 'once';
+  }
+  bindScheduleModeFields(form);
+  initWorkspacePicker(form, catalogResult, { name: 'workspaceId', currentValue: currentWs });
+}
+
 async function createOperationalAutomation(){
  const kind=hubState.automation;if(kind==='deadletters')return;
  const workflow=kind==='subscriptions'?'':renderWorkflowVersionPicker((await api('/v1/workflow-versions')).workflowVersions||[]);
  if(kind!=='subscriptions'&&!workflow)throw Error('Register a workflow version before creating automation.');
+ // Fetch workspace catalog for schedule and webhook forms (best-effort).
+ const catalogResult = (kind === 'schedules' || kind === 'triggers')
+   ? await fetchWorkspaceCatalog(AbortSignal.timeout(5000)).catch((): WorkspaceCatalogResult => ({ kind: 'unavailable', message: '' }))
+   : null;
+ const workspaceField = catalogResult ? renderWorkspacePickerField(catalogResult, { preferred: preferredWorkspaceId(catalogResult.kind === 'ok' ? catalogResult.workspaces : []) }) : '';
  let fields=hubField('Name','id','text','',renderViewTemplate("operations-hub/fields-fragment"));
- if(kind==='schedules')fields+=workflow+renderScheduleFields();
- if(kind==='triggers')fields+=workflow+hubField('Signing secret','secret','password','',renderViewTemplate("operations-hub/create-operational-automation-fragment-3"))+hubText('Input mapping JSON (optional; empty uses the event payload)','mapping')+hubField('Deduplication window, seconds','dedup','number','86400',renderViewTemplate("operations-hub/create-operational-automation-fragment-4"))+renderPlaceholder("Incoming payloads must use the configured HMAC signature. Secrets are write-only.", "subtle");
+ if(kind==='schedules')fields+=workflow+renderScheduleFields()+workspaceField;
+ if(kind==='triggers')fields+=workflow+hubField('Signing secret','secret','password','',renderViewTemplate("operations-hub/create-operational-automation-fragment-3"))+hubText('Input mapping JSON (optional; empty uses the event payload)','mapping')+hubField('Deduplication window, seconds','dedup','number','86400',renderViewTemplate("operations-hub/create-operational-automation-fragment-4"))+workspaceField+renderPlaceholder("Incoming payloads must use the configured HMAC signature. Secrets are write-only.", "subtle");
  if(kind==='subscriptions')fields+=hubField('Destination URL','target','url','',renderViewTemplate("operations-hub/create-operational-automation-fragment-5"))+hubField('Signing secret','secret','password','',renderViewTemplate("operations-hub/create-operational-automation-fragment-3"))+hubField('Event types, comma separated','events','text','run.succeeded,run.failed','required')+hubField('Maximum retries','retries','number','5',renderViewTemplate("operations-hub/create-operational-automation-fragment-6"))+hubField('Payload fields to redact, comma separated','redact')+renderPlaceholder("Creating a subscription enables signed deliveries to this destination.", "subtle");
  const defaultStart = new Date(Date.now() + 60_000);
  defaultStart.setUTCSeconds(0, 0);
@@ -266,26 +341,22 @@ async function createOperationalAutomation(){
   if (kind === 'schedules') {
     const input = v.input.value.trim();
     hubJSON(input, "Run input");
-    const definition = JSON.stringify({...body, ...scheduleRequest(f, defaultStart)});
+    const workspaceId = getFormWorkspaceId(f);
+    const definition = JSON.stringify({...body, ...scheduleRequest(f, defaultStart), ...(workspaceId ? {workspaceId} : {})});
     // Send the original JSON so numeric literals reach the coordinator intact.
     await hubPostJSON("/v1/schedules", `{"input":${input},${definition.slice(1)}`);
   } else {
-    if(kind==='triggers'){Object.assign(body,{workflowDigest:v.workflowDigest.value,secret:v.secret.value,deduplicationSeconds:Number(v.dedup.value),enabled:true});if(v.mapping.value.trim())body.inputMapping=hubJSON(v.mapping.value,'Input mapping');}
+    if(kind==='triggers'){Object.assign(body,{workflowDigest:v.workflowDigest.value,secret:v.secret.value,deduplicationSeconds:Number(v.dedup.value),enabled:true});if(v.mapping.value.trim())body.inputMapping=hubJSON(v.mapping.value,'Input mapping');const wsId=getFormWorkspaceId(f);if(wsId)body.workspaceId=wsId;}
     if(kind==='subscriptions')Object.assign(body,{target:v.target.value,secret:v.secret.value,eventTypes:v.events.value.split(',').map(s=>s.trim()).filter(Boolean),redactFields:v.redact.value.split(',').map(s=>s.trim()).filter(Boolean),maxRetries:Number(v.retries.value),enabled:true});
     await hubPost(`/v1/${kind}`,body);
     if(v.secret)v.secret.value='';
   }
   await loadAutomation();
  },'Create');
+ if(catalogResult)initWorkspacePicker(form, catalogResult, { name: 'workspaceId' });
  if(kind==='schedules'){
   form.elements.startAt.value = scheduleLocalMinute(defaultStart);
-  const update = () => {
-    for (const fields of form.querySelectorAll<HTMLFieldSetElement>("[data-schedule-modes]")) {
-      const visible = fields.dataset.scheduleModes!.split(" ").includes(form.elements.kind.value);
-      fields.hidden = fields.disabled = !visible;
-    }
-  };
-  form.elements.kind.onchange=update;update();
+  bindScheduleModeFields(form);
  }
 }
 
@@ -472,6 +543,7 @@ document.addEventListener('click',async event=>{
    case 'view-run':navigateTo(`/runs/${hubID(d.run)}`);break;
    case 'resolve':await resolveOperationalAttempt(d.run||current,d.attempt);break;
    case 'create-automation':await createOperationalAutomation();break;
+   case 'edit-schedule':await editOperationalSchedule(d.id);break;
    case 'automation-history':await showAutomationHistory(d.kind,d.id);break;
    case 'automation-toggle':await hubPost('/v1/automation',{kind:d.kind,id:d.id,enabled:d.enabled==='true'});await loadAutomation();break;
    case 'requeue':hubDialog('Requeue delivery',renderViewTemplate("operations-hub/operations-hub-ops-check"),async()=>{await hubPost(`/v1/subscriptions/deliveries/${hubID(d.delivery)}/requeue`,{});await loadAutomation()},'Requeue delivery');break;

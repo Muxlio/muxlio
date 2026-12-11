@@ -94,10 +94,7 @@ function workflowRunLabel(entry: WorkflowCatalogEntry, workflowId = "") {
   if (entry.createdAt) parts.push(date(entry.createdAt));
   return parts.join(" · ");
 }
-type WorkspaceCatalogEntry = {
-  workspaceId: string;
-  status: string;
-};
+// WorkspaceCatalogEntry is defined in src/components/workspace-picker.ts.
 
 function parseWorkflowRunInput(text: string) {
   const raw = text.trim();
@@ -193,24 +190,9 @@ function workflowRunOption(value: string, label: string) {
   ]);
 }
 
-function workflowRunPreferredWorkspaceId(
-  workspaces: WorkspaceCatalogEntry[],
-) {
-  if (!workspaces.length) return "";
-  if (workspaces.length === 1) return workspaces[0].workspaceId;
-  if (workspaces.some((entry) => entry.workspaceId === "default"))
-    return "default";
-  const filterEl = document.getElementById(
-    "workspaceFilter",
-  ) as HTMLInputElement | null;
-  const filter =
-    filterEl?.value ||
-    new URLSearchParams(currentRoute().split("?")[1] || "").get("workspaceId") ||
-    "";
-  if (filter && workspaces.some((entry) => entry.workspaceId === filter))
-    return filter;
-  return "";
-}
+// Workspace preference logic lives in src/components/workspace-picker.ts
+// (preferredWorkspaceId). The dialog still uses the select/manual layout
+// defined in index.html so the existing HTML and tests are unchanged.
 
 const workflowRunDialog =
   document.querySelector<HTMLDialogElement>("#runWorkflowModal")!;
@@ -229,6 +211,14 @@ const workflowRunWorkspaceManual = workflowRunDialog.querySelector<HTMLElement>(
 const workflowRunWorkspaceId = workflowRunDialog.querySelector<HTMLInputElement>(
   "#runWorkflowWorkspaceId",
 )!;
+const workflowRunWorkspaceSearch =
+  workflowRunDialog.querySelector<HTMLInputElement>(
+    "#runWorkflowWorkspaceSearch",
+  );
+const workflowRunWorkspaceStatus =
+  workflowRunDialog.querySelector<HTMLElement>("#runWorkflowWorkspaceStatus");
+const workflowRunWorkspaceHelp =
+  workflowRunDialog.querySelector<HTMLElement>("#runWorkflowWorkspaceHelp");
 const workflowRunInput =
   workflowRunDialog.querySelector<HTMLTextAreaElement>("#runWorkflowInput")!;
 const workflowRunInputFields =
@@ -266,6 +256,7 @@ let workflowRunSession = 0;
 let workflowRunBusy: "preflight" | "start" | null = null;
 let workflowRunCatalogLoading = false;
 let workflowRunInputRequest: AbortController | null = null;
+let workflowRunCatalogRequest: AbortController | null = null;
 let workflowRunOpener: HTMLElement | null = null;
 const workflowRunKeys = new Map<string, string>();
 const workflowRunDrafts = new Map<string, string>();
@@ -484,6 +475,8 @@ function resetWorkflowRunPreflight() {
 function cancelWorkflowRunInputLoad() {
   workflowRunInputRequest?.abort();
   workflowRunInputRequest = null;
+  workflowRunCatalogRequest?.abort();
+  workflowRunCatalogRequest = null;
 }
 
 function cancelWorkflowRunForNavigation() {
@@ -531,45 +524,73 @@ async function openWorkflowRunModal(
   workflowRunWorkspaceCatalog.hidden = false;
   workflowRunWorkspaceManual.hidden = true;
   workflowRunWorkspaceId.value = "";
+  if (workflowRunWorkspaceSearch) {
+    workflowRunWorkspaceSearch.value = "";
+    workflowRunWorkspaceSearch.hidden = true;
+    workflowRunWorkspaceSearch.oninput = null;
+  }
+  if (workflowRunWorkspaceStatus) {
+    workflowRunWorkspaceStatus.textContent = "";
+    workflowRunWorkspaceStatus.hidden = true;
+  }
   workflowRunWorkspace.innerHTML = workflowRunOption("", "Loading workspaces…");
   workflowRunDrafts.clear();
   resetWorkflowRunPreflight();
   setWorkflowRunStatus("");
   void loadWorkflowRunInput();
   workflowRunDialog.showModal();
+  const catalogController = new AbortController();
+  workflowRunCatalogRequest = catalogController;
+  const timeout = AbortSignal.timeout(5000);
+  const catalogSignal =
+    typeof AbortSignal.any === "function"
+      ? AbortSignal.any([catalogController.signal, timeout])
+      : catalogController.signal;
   try {
-    const workspaces: WorkspaceCatalogEntry[] = [];
-    const signal = AbortSignal.timeout(5000);
-    let offset = 0;
-    while (true) {
-      const response = await workflowRunFetch(
-        `/v1/workspaces?limit=100&offset=${offset}`,
-        { signal },
-      );
-      const page = await response.json();
-      if (session !== workflowRunSession) return;
-      workspaces.push(...page.workspaces);
-      if (!page.hasMore) break;
-      if (!Number.isSafeInteger(page.nextOffset) || page.nextOffset <= offset)
-        throw new Error("The workspace catalog returned an invalid page.");
-      offset = page.nextOffset;
+    const result = await fetchWorkspaceCatalog(catalogSignal);
+    if (session !== workflowRunSession) return;
+    if (result.kind === "ok") {
+      workflowRunWorkspace.innerHTML = renderWorkspaceOptions(result.workspaces);
+      const preferred = preferredWorkspaceId(result.workspaces);
+      if (preferred) workflowRunWorkspace.value = preferred;
+      if (workflowRunWorkspaceSearch) {
+        workflowRunWorkspaceSearch.hidden = false;
+        bindWorkspaceSearch(
+          workflowRunWorkspace,
+          workflowRunWorkspaceSearch,
+          workflowRunWorkspaceStatus,
+          result.workspaces,
+        );
+      }
+    } else if (result.kind === "empty") {
+      workflowRunWorkspace.innerHTML = renderWorkspaceOptions([]);
+      if (workflowRunWorkspaceStatus) {
+        workflowRunWorkspaceStatus.textContent =
+          "No workspaces are configured in the catalog. The workflow or server default will be used.";
+        workflowRunWorkspaceStatus.hidden = false;
+      }
+    } else {
+      // Unauthorized or temporarily unavailable: fall back to manual entry.
+      workflowRunWorkspaceCatalog.hidden = true;
+      workflowRunWorkspaceManual.hidden = false;
+      if (workflowRunWorkspaceHelp) {
+        workflowRunWorkspaceHelp.textContent =
+          result.kind === "unauthorized"
+            ? "Workspace list is not accessible with the current credential."
+            : "Workspace list is temporarily unavailable. Enter a workspace ID if needed.";
+      }
     }
-    workflowRunWorkspace.innerHTML =
-      workflowRunOption("", "Use workflow or server default") +
-      workspaces
-        .map(({ workspaceId, status }) =>
-          workflowRunOption(
-            workspaceId,
-            `${workspaceId} · ${status.replaceAll("_", " ")}`,
-          ),
-        )
-        .join("");
-    const preferred = workflowRunPreferredWorkspaceId(workspaces);
-    if (preferred) workflowRunWorkspace.value = preferred;
   } catch {
     if (session !== workflowRunSession) return;
     workflowRunWorkspaceCatalog.hidden = true;
     workflowRunWorkspaceManual.hidden = false;
+    if (workflowRunWorkspaceHelp) {
+      workflowRunWorkspaceHelp.textContent =
+        "Workspace list is temporarily unavailable. Enter a workspace ID if needed.";
+    }
+  }
+  if (workflowRunCatalogRequest === catalogController) {
+    workflowRunCatalogRequest = null;
   }
   workflowRunCatalogLoading = false;
   syncWorkflowRunControls();

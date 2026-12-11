@@ -86,13 +86,16 @@ test("the schedule picker distinguishes versions and submits the selected digest
     elements: {
       id: { value: "example-schedule" },
       workflowDigest: { value: digest("b") },
+      workspaceId: { value: "default" },
       input: { value: "{}" },
       kind: { value: "once", onchange() {} },
       startAt: { value: "" },
       overlap: { value: "skip" },
       maxCatchUp: { value: "1" },
+      namedItem(name: string) { return this[name] ?? null; },
     },
     querySelectorAll: () => [],
+    querySelector: () => null,
   };
   let markup = "";
   let submit: (value: typeof form) => Promise<void> = async () => {};
@@ -110,6 +113,26 @@ test("the schedule picker distinguishes versions and submits the selected digest
     date: String,
     loadWorkers() {},
     showWbTab() {},
+    URLSearchParams,
+    AbortSignal,
+    currentRoute: () => "/automation",
+    CSS: { escape: (s: string) => s },
+    async uiFetch(path: string) {
+      if (path.startsWith("/v1/workspaces")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            workspaces: [
+              { workspaceId: "default", status: "configured" },
+              { workspaceId: "staging", status: "configured" },
+            ],
+            hasMore: false,
+          }),
+        };
+      }
+      throw new Error(`Unexpected uiFetch: ${path}`);
+    },
     async api(path: string, init?: RequestInit) {
       if (path === "/v1/workflow-versions") {
         return {

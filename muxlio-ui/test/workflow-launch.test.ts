@@ -18,6 +18,11 @@ test("late workflow submission does not navigate after navigation invalidates th
     "utf8",
   );
 
+  const workspacePicker = readFileSync(
+    new URL("./.generated/components/workspace-picker.js", import.meta.url),
+    "utf8",
+  );
+
   let releasePost: (() => void) | undefined;
   const navigated: string[] = [];
   const postStarted = new Promise<void>((resolve) => {
@@ -82,6 +87,7 @@ test("late workflow submission does not navigate after navigation invalidates th
         return null;
       },
     },
+    CSS: { escape: (s: string) => s.replace(/[^\w-]/g, "\\$&") },
     btoa,
     crypto: {
       getRandomValues(bytes: Uint8Array) {
@@ -92,6 +98,12 @@ test("late workflow submission does not navigate after navigation invalidates th
     esc: String,
     renderNotice: (text: string) => text,
     renderViewTemplate: () => "",
+    renderComponent: () => "",
+    viewValue: (v: unknown) => String(v ?? ""),
+    componentBody: (v: string) => ({ value: v }),
+    componentEscape: String,
+    renderInputField: () => "",
+    currentRoute: () => "/workflows",
     navigateTo(path: string) {
       navigated.push(path);
     },
@@ -113,7 +125,7 @@ test("late workflow submission does not navigate after navigation invalidates th
   });
 
   vm.runInContext(
-    `${json};const MuxlioJson=globalThis.MuxlioJson;\n${identity}\n${source}`,
+    `${json};const MuxlioJson=globalThis.MuxlioJson;\n${identity}\n${workspacePicker}\n${source}`,
     context,
   );
 

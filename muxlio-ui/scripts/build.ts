@@ -177,6 +177,7 @@ if (!releaseDestination) {
     "fields",
     "workflow-version-picker",
     "form-dialog",
+    "workspace-picker",
   ];
   const componentExports = [
     "componentBody",
@@ -202,6 +203,16 @@ if (!releaseDestination) {
     "renderTextField",
     "renderWorkflowVersionPicker",
     "openFormDialog",
+    "fetchWorkspaceCatalog",
+    "preferredWorkspaceId",
+    "workspaceMatchesQuery",
+    "renderWorkspaceOptions",
+    "renderWorkspacePickerField",
+    "applyWorkspacePickerPreferred",
+    "bindWorkspaceSearch",
+    "initWorkspacePicker",
+    "populateWorkspaceDatalist",
+    "getFormWorkspaceId",
   ];
   const componentFixture =
     "(function(){\n" +

@@ -21,6 +21,7 @@
     "src/components/fields.ts",
     "src/components/workflow-version-picker.ts",
     "src/components/form-dialog.ts",
+    "src/components/workspace-picker.ts",
     "src/markdown.ts",
     "src/json.ts",
     "src/canvas/types.ts",

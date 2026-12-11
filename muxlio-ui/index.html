@@ -398,9 +398,11 @@
                 class="control"
                 id="workspaceFilter"
                 type="text"
+                list="workspaceFilterOptions"
                 placeholder="Workspace identity"
                 aria-label="Filter by workspace identity"
               />
+              <datalist id="workspaceFilterOptions"></datalist>
               <input
                 class="control"
                 id="createdAfterFilter"
@@ -1193,13 +1195,24 @@
           Workflow version
           <select id="runWorkflowVersion" autofocus></select>
         </label>
-        <label id="runWorkflowWorkspaceCatalog">
-          Workspace
-          <select
-            id="runWorkflowWorkspace"
-            aria-label="Authorized workspace"
-          ></select>
-        </label>
+        <div id="runWorkflowWorkspaceCatalog" class="workspace-picker">
+          <label>
+            Workspace
+            <select
+              id="runWorkflowWorkspace"
+              aria-label="Authorized workspace"
+            ></select>
+          </label>
+          <input
+            type="search"
+            id="runWorkflowWorkspaceSearch"
+            class="workspace-picker-search"
+            placeholder="Search by ID or alias"
+            aria-label="Search workspaces by ID or alias"
+            hidden
+          />
+          <span class="subtle" id="runWorkflowWorkspaceStatus" role="status" hidden></span>
+        </div>
         <label id="runWorkflowWorkspaceManual" hidden>
           Workspace ID (optional)
           <input
