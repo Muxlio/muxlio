@@ -22,6 +22,8 @@ func init() {
 	tools = append(tools, workflowCatalogTools()...)
 	tools = append(tools, namedWorkflowTools()...)
 	tools = append(tools, executorDiscoveryTools()...)
+	tools = append(tools, triggerTools()...)
+	tools = append(tools, subscriptionTools()...)
 	tools = append(tools,
 		toolDef{
 			Name: "retry_run", Description: "Retry a failed run after its cause has been fixed. Completed steps and outputs are preserved. The original compiled plan is retained. This is not resume_run, which resumes a paused run.",
@@ -52,7 +54,7 @@ func init() {
 		name := tools[i].Name
 		catalog := name == "list_workflow_templates" || name == "get_workflow_template" || name == "instantiate_workflow_template"
 		offline := catalog || name == "check_plan" || name == "workflow_template" || name == "list_canvas_components" || name == "get_canvas_component" || name == "validate_canvas"
-		readOnly := name == "list_workflows" || name == "list_executors" || name == "explain_capability" || offline || strings.HasPrefix(name, "get_") || name == "read_artifact" || name == "list_runs" || name == "list_workspaces" || name == "list_schedules" || name == "preview_schedule" || name == "server_health" || name == "list_workflow_versions" || name == "preflight_run"
+		readOnly := name == "list_workflows" || name == "list_executors" || name == "explain_capability" || offline || strings.HasPrefix(name, "get_") || name == "read_artifact" || name == "list_runs" || name == "list_workspaces" || name == "list_schedules" || name == "preview_schedule" || name == "server_health" || name == "list_workflow_versions" || name == "preflight_run" || name == "list_triggers" || name == "list_subscriptions" || name == "list_dead_letters" || name == "test_trigger" || name == "test_subscription"
 		tools[i].Annotations = &toolAnnotations{
 			ReadOnly: readOnly, Destructive: !readOnly, Idempotent: readOnly || name == "respond_input_request",
 			OpenWorld: !offline,

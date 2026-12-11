@@ -1003,6 +1003,14 @@ func (s *server) dispatchTool(name string, args json.RawMessage) toolCallResult 
 		return s.toolCanvas(name, args)
 	case "server_health":
 		return s.toolServerHealth()
+	case "list_triggers", "get_trigger", "create_trigger", "update_trigger",
+		"enable_trigger", "disable_trigger", "archive_trigger",
+		"test_trigger", "get_trigger_deliveries":
+		return s.dispatchTriggerTool(name, args)
+	case "list_subscriptions", "get_subscription", "create_subscription", "update_subscription",
+		"enable_subscription", "disable_subscription", "archive_subscription",
+		"test_subscription", "get_subscription_deliveries", "list_dead_letters":
+		return s.dispatchSubscriptionTool(name, args)
 	default:
 		return errResult(fmt.Sprintf("unknown tool %q", name))
 	}

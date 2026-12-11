@@ -342,3 +342,11 @@ continue to use their configured digest. Choose a new digest explicitly when
 configuring automation. A digest can be retired once no named workflow uses it
 as current. Retired versions remain visible in history and are ineligible for
 selection.
+
+## Manage webhook triggers and event subscriptions
+
+MCP exposes the coordinator automation contracts through `list_triggers`, `get_trigger`, `create_trigger`, `update_trigger`, `enable_trigger`, `disable_trigger`, `archive_trigger`, `test_trigger`, and `get_trigger_deliveries`. Outbound subscriptions use `list_subscriptions`, `get_subscription`, `create_subscription`, `update_subscription`, `enable_subscription`, `disable_subscription`, `archive_subscription`, `test_subscription`, and `get_subscription_deliveries`; `list_dead_letters` inspects exhausted deliveries.
+
+Mutations use `expectedRevision` for optimistic concurrency. Subscription disable and archive operations accept `cancelPending`. Trigger creation retains workflow digest or ID pinning, workspace, environment profile, input mapping, filters, deduplication, routing, authority, and backpressure fields. Subscription creation retains event filters, destination, payload mode, redaction, and retry settings; coordinator validation and outbound delivery security controls remain authoritative. Test operations are dry runs and do not deliver events or create runs.
+
+MCP schemas and dispatch reject secret and credential fields. Read tools rely on coordinator responses, whose automation contracts omit signing secrets and previous secrets; delivery history excludes credential material. Provision trigger or subscription secrets through the operator-side `muxlio triggers|subscriptions create --secret-file FILE` workflow. Rotate them through `muxlio triggers|subscriptions rotate-secret --secret-file FILE --expected-revision N`. MCP deliberately has no secret rotation tool and does not read host files. Deployment-managed automation continues to be managed by its deployment owner, and scoped credentials remain subject to coordinator automation and submission authorization.
