@@ -973,6 +973,58 @@ func (s *server) dispatchTool(name string, args json.RawMessage) toolCallResult 
 		return s.toolListRuns(args)
 	case "list_workspaces":
 		return s.toolListWorkspaces(args)
+	case "list_environment_profiles":
+		resp, err := s.api.get("/v1/environment-profiles", nil)
+		if err != nil {
+			return errResult("coordinator request failed: " + err.Error())
+		}
+		return apiResultOrError(resp)
+	case "list_managed_environments":
+		var params struct {
+			Profile string `json:"profile"`
+			Active  bool   `json:"active"`
+		}
+		if len(args) > 0 {
+			dec := json.NewDecoder(bytes.NewReader(args))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&params); err != nil {
+				return errResult("invalid arguments: " + err.Error())
+			}
+		}
+		query := url.Values{}
+		if params.Profile != "" {
+			query.Set("profile", params.Profile)
+		}
+		if params.Active {
+			query.Set("active", "true")
+		}
+		resp, err := s.api.get("/v1/environments", query)
+		if err != nil {
+			return errResult("coordinator request failed: " + err.Error())
+		}
+		if resp.statusCode < 200 || resp.statusCode >= 300 {
+			return apiResultOrError(resp)
+		}
+		var projection struct {
+			Environments        []map[string]any `json:"environments"`
+			CleanupPendingCount int              `json:"cleanupPendingCount"`
+			RetainingCount      int              `json:"retainingCount"`
+		}
+		if err := json.Unmarshal(resp.body, &projection); err != nil {
+			return errResult("invalid coordinator response: " + err.Error())
+		}
+		items := make([]map[string]any, 0, len(projection.Environments))
+		for _, env := range projection.Environments {
+			safe := map[string]any{}
+			for _, key := range []string{"id", "runId", "generation", "profileName", "profileRevision", "sourceWorkspaceId", "boundWorkspaceId", "sourceMode", "state", "createdAt", "updatedAt", "expiresAt", "retainUntil", "readyAt", "destroyedAt"} {
+				if value, ok := env[key]; ok {
+					safe[key] = value
+				}
+			}
+			items = append(items, safe)
+		}
+		body, _ := json.Marshal(map[string]any{"environments": items, "cleanupPendingCount": projection.CleanupPendingCount, "retainingCount": projection.RetainingCount})
+		return toolCallResult{Content: []contentBlock{{Type: "text", Text: string(body)}}}
 	case "get_run_summary":
 		runID, err := extractRunID(args)
 		if err != nil {

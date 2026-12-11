@@ -92,7 +92,9 @@ test("the schedule picker distinguishes versions and submits the selected digest
       startAt: { value: "" },
       overlap: { value: "skip" },
       maxCatchUp: { value: "1" },
-      namedItem(name: string) { return this[name] ?? null; },
+      namedItem(name: string) {
+        return this[name] ?? null;
+      },
     },
     querySelectorAll: () => [],
     querySelector: () => null,
@@ -491,7 +493,10 @@ test("schedule inspection summary, pinned workflow picker, exact JSON input, and
     }),
     api: async () => ({}),
   });
-  vm.runInContext(`${launchJs}\n${componentsJs}\n${jsonJs}\n${format}\n${usage}\n${operations}\n${hub}`, context);
+  vm.runInContext(
+    `${launchJs}\n${componentsJs}\n${jsonJs}\n${format}\n${usage}\n${operations}\n${hub}`,
+    context,
+  );
 
   const exact = await vm.runInContext(`fetchExactSchedule("nightly")`, context);
   assert.match(exact.inputText, /9007199254740993/);
@@ -528,7 +533,10 @@ test("schedule inspection summary, pinned workflow picker, exact JSON input, and
     ])}, "${retiredDigest}", "nightly-flow")`,
     context,
   );
-  assert.ok(pickerHtml.includes(retiredDigest), "Retired pinned digest must remain selectable");
+  assert.ok(
+    pickerHtml.includes(retiredDigest),
+    "Retired pinned digest must remain selectable",
+  );
 
   const previewHtml = vm.runInContext(
     `renderSchedulePreviewOccurrences({ valid: true, nextOccurrences: ["2026-12-01T04:17:00Z", "2026-12-01T08:17:00Z"] })`,
@@ -542,4 +550,107 @@ test("schedule inspection summary, pinned workflow picker, exact JSON input, and
     context,
   );
   assert.match(invalidPreviewHtml, /invalid cron field/);
+});
+
+test("the webhook creation form discovers environment profiles and submits the selection", async () => {
+  const launch = readFileSync(
+    new URL("./.generated/workflow-launch.js", import.meta.url),
+    "utf8",
+  );
+  const digest = "sha256:" + "b".repeat(64);
+  const form = {
+    elements: {
+      id: { value: "hook" },
+      workflowDigest: { value: digest },
+      secret: { value: "" },
+      mapping: { value: "" },
+      dedup: { value: "86400" },
+      workspaceId: { value: "default" },
+      environmentProfile: { value: "strict-sandbox" },
+      namedItem(name: string) {
+        return this[name] ?? null;
+      },
+    },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+  };
+  let markup = "";
+  let submit: (value: typeof form) => Promise<void> = async () => {};
+  let triggerBody: any = null;
+  const context = vm.createContext({
+    document: {
+      addEventListener() {},
+      getElementById: () => null,
+      querySelector: () => ({
+        addEventListener() {},
+        querySelector: () => ({ addEventListener() {} }),
+        querySelectorAll: () => [],
+      }),
+    },
+    esc: String,
+    date: String,
+    loadWorkers() {},
+    showWbTab() {},
+    URLSearchParams,
+    AbortSignal,
+    currentRoute: () => "/automation",
+    CSS: { escape: (s: string) => s },
+    async uiFetch(path: string) {
+      if (path.startsWith("/v1/workspaces")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            workspaces: [{ workspaceId: "default", status: "configured" }],
+            hasMore: false,
+          }),
+        };
+      }
+      throw new Error(`Unexpected uiFetch: ${path}`);
+    },
+    async api(path: string, init?: RequestInit) {
+      if (path === "/v1/workflow-versions") {
+        return {
+          workflowVersions: [
+            {
+              digest,
+              name: "Hook flow",
+              createdAt: "2026-01-01T00:00:00Z",
+              workflows: [{ workflowId: "hook-flow", current: true }],
+              retired: false,
+            },
+          ],
+        };
+      }
+      if (path === "/v1/environment-profiles") {
+        return {
+          profiles: [
+            { name: "standard", runtime: "local" },
+            { name: "strict-sandbox", runtime: "container" },
+          ],
+        };
+      }
+      assert.equal(path, "/v1/triggers");
+      assert.equal(init?.method, "POST");
+      triggerBody = JSON.parse(String(init?.body));
+    },
+    captureDialog(_title: string, fields: string, handler: typeof submit) {
+      markup = fields;
+      submit = handler;
+      return form;
+    },
+  });
+  vm.runInContext(
+    `${launch}\n${operations}\n${hub}\nhubDialog = captureDialog;
+     loadAutomation = async () => {};
+     hubState.automation = "triggers";`,
+    context,
+  );
+  await vm.runInContext("createOperationalAutomation()", context);
+  assert.match(markup, /strict-sandbox/);
+  assert.ok(markup.includes('name="environmentProfile"'));
+  await submit(form);
+  assert.equal(triggerBody.environmentProfile, "strict-sandbox");
+  assert.equal(triggerBody.workflowDigest, digest);
+  assert.equal(triggerBody.workspaceId, "default");
 });

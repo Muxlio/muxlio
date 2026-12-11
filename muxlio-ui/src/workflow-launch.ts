@@ -199,6 +199,7 @@ const workflowRunDialog =
 const workflowRunVersion = workflowRunDialog.querySelector<HTMLSelectElement>(
   "#runWorkflowVersion",
 )!;
+const workflowRunEnvironmentProfile = workflowRunDialog.querySelector<HTMLSelectElement>("#runWorkflowEnvironmentProfile")!;
 const workflowRunWorkspace = workflowRunDialog.querySelector<HTMLSelectElement>(
   "#runWorkflowWorkspace",
 )!;
@@ -452,6 +453,7 @@ function syncWorkflowRunControls() {
   workflowRunVersion.disabled = busy;
   workflowRunWorkspace.disabled =
     busy || workflowRunCatalogLoading;
+  workflowRunEnvironmentProfile.disabled = busy || workflowRunCatalogLoading;
   workflowRunWorkspaceId.readOnly = busy;
   workflowRunInput.readOnly = busy;
   workflowRunInputFields.disabled = busy;
@@ -534,6 +536,7 @@ async function openWorkflowRunModal(
     workflowRunWorkspaceStatus.hidden = true;
   }
   workflowRunWorkspace.innerHTML = workflowRunOption("", "Loading workspaces…");
+  workflowRunEnvironmentProfile.innerHTML = workflowRunOption("", "Loading profiles…");
   workflowRunDrafts.clear();
   resetWorkflowRunPreflight();
   setWorkflowRunStatus("");
@@ -546,6 +549,29 @@ async function openWorkflowRunModal(
     typeof AbortSignal.any === "function"
       ? AbortSignal.any([catalogController.signal, timeout])
       : catalogController.signal;
+  void (async () => {
+    try {
+      const response = await uiFetch("/v1/environment-profiles", {
+        signal: catalogSignal,
+      });
+      if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
+      const catalog = await response.json();
+      if (session !== workflowRunSession) return;
+      const profiles = Array.isArray(catalog.profiles) ? catalog.profiles : [];
+      workflowRunEnvironmentProfile.innerHTML =
+        workflowRunOption("", profiles.length ? "Use workflow or server default" : "No environment profiles are configured; the workflow or server default will be used.") +
+        profiles.map((profile: any) => workflowRunOption(String(profile.name), `${profile.name} · ${profile.runtime} · ${profile.activeCount}/${profile.maxConcurrent} active`)).join("");
+    } catch (error) {
+      if ((error as Error).name === "AbortError" || session !== workflowRunSession) return;
+      const status = (error as { status?: number }).status;
+      workflowRunEnvironmentProfile.innerHTML = workflowRunOption(
+        "",
+        status === 401 || status === 403
+          ? "Profile list is not accessible with the current credential."
+          : "Profile catalog unavailable; the workflow or server default will be used.",
+      );
+    }
+  })();
   try {
     const result = await fetchWorkspaceCatalog(catalogSignal);
     if (session !== workflowRunSession) return;
@@ -632,6 +658,10 @@ async function runWorkflowPreflight() {
   const session = workflowRunSession;
   const digest = JSON.stringify(workflowRunVersion.value);
   const workspace = JSON.stringify(selectedWorkflowRunWorkspace());
+  const environmentProfile = workflowRunEnvironmentProfile.value;
+  const environment = environmentProfile
+    ? `,"environmentProfile":${JSON.stringify(environmentProfile)}`
+    : "";
   const { raw } = parseWorkflowRunInput(workflowRunInput.value);
   workflowRunBusy = "preflight";
   resetWorkflowRunPreflight();
@@ -640,7 +670,7 @@ async function runWorkflowPreflight() {
   try {
     const result = await workflowRunPost(
       "/v1/runs/preflight",
-      `{"planDigest":${digest},"workspaceId":${workspace},"input":${raw}}`,
+      `{"planDigest":${digest},"workspaceId":${workspace}${environment},"input":${raw}}`,
     );
     if (session !== workflowRunSession) return;
     if (
@@ -669,7 +699,11 @@ async function submitWorkflowRun() {
   const { raw } = parseWorkflowRunInput(workflowRunInput.value);
   const digest = JSON.stringify(workflowRunVersion.value);
   const workspace = JSON.stringify(selectedWorkflowRunWorkspace());
-  const body = `{"planDigest":${digest},"workspaceId":${workspace},"input":${raw}}`;
+  const environmentProfile = workflowRunEnvironmentProfile.value;
+  const environment = environmentProfile
+    ? `,"environmentProfile":${JSON.stringify(environmentProfile)}`
+    : "";
+  const body = `{"planDigest":${digest},"workspaceId":${workspace}${environment},"input":${raw}}`;
   let key = workflowRunKeys.get(body);
   if (!key) {
     key = newID();
@@ -720,6 +754,7 @@ workflowRunVersion.addEventListener("change", () => {
   workflowRunEdited();
 });
 workflowRunWorkspace.addEventListener("change", workflowRunEdited);
+workflowRunEnvironmentProfile.addEventListener("change", workflowRunEdited);
 workflowRunWorkspaceId.addEventListener("input", workflowRunEdited);
 workflowRunInputFields.addEventListener("input", event => {
   const field = event.target as HTMLInputElement;

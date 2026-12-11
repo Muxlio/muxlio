@@ -164,7 +164,7 @@ async function loadAutomation(){
    const enabled=kind==='schedules'?!item.paused:item.enabled;
    const rev=`r${item.revision||1}`;
    const wsNote=kind==='schedules'&&item.workspaceId?` · workspace: ${item.workspaceId}`:'';
-   const envNote=kind==='schedules'&&item.environmentProfile?` · env: ${item.environmentProfile}`:'';
+   const envNote=(kind==='schedules'||kind==='triggers')&&item.environmentProfile?` · env: ${item.environmentProfile}`:'';
    const managedNote=kind==='schedules'&&item.managedBy?` · managed by ${item.managedBy}`:'';
    const pinnedDigest=item.workflowDigest;
    const publishedVersion=versions.find((v:any)=>v.digest===pinnedDigest);
@@ -646,14 +646,16 @@ async function createOperationalAutomation(){
    (kind === 'schedules' || kind === 'triggers')
      ? fetchWorkspaceCatalog(AbortSignal.timeout(5000)).catch((): WorkspaceCatalogResult => ({ kind: 'unavailable', message: '' }))
      : Promise.resolve(null),
-   kind === 'schedules' ? fetchEnvironmentProfiles() : Promise.resolve(null),
+   (kind === 'schedules' || kind === 'triggers')
+     ? fetchEnvironmentProfiles()
+     : Promise.resolve(null),
  ]);
  const workspaceField = catalogResult ? renderWorkspacePickerField(catalogResult, { preferred: preferredWorkspaceId(catalogResult.kind === 'ok' ? catalogResult.workspaces : []) }) : '';
- const envProfileField = kind === 'schedules' ? renderEnvironmentProfileField(envProfiles, '') : '';
+ const envProfileField = (kind === 'schedules' || kind === 'triggers') ? renderEnvironmentProfileField(envProfiles, '') : '';
  const previewMarkup = kind === 'schedules' ? renderViewTemplate('operations-hub/schedule-preview-section') : '';
  let fields=hubField('Name','id','text','',renderViewTemplate("operations-hub/fields-fragment"));
  if(kind==='schedules')fields+=workflow+renderScheduleFields()+workspaceField+envProfileField+previewMarkup;
- if(kind==='triggers')fields+=workflow+hubField('Signing secret','secret','password','',renderViewTemplate("operations-hub/create-operational-automation-fragment-3"))+hubText('Input mapping JSON (optional; empty uses the event payload)','mapping')+hubField('Deduplication window, seconds','dedup','number','86400',renderViewTemplate("operations-hub/create-operational-automation-fragment-4"))+workspaceField+renderPlaceholder("Incoming payloads must use the configured HMAC signature. Secrets are write-only.", "subtle");
+ if(kind==='triggers')fields+=workflow+hubField('Signing secret','secret','password','',renderViewTemplate("operations-hub/create-operational-automation-fragment-3"))+hubText('Input mapping JSON (optional; empty uses the event payload)','mapping')+hubField('Deduplication window, seconds','dedup','number','86400',renderViewTemplate("operations-hub/create-operational-automation-fragment-4"))+workspaceField+envProfileField+renderPlaceholder("Incoming payloads must use the configured HMAC signature. Secrets are write-only.", "subtle");
  if(kind==='subscriptions')fields+=hubField('Destination URL','target','url','',renderViewTemplate("operations-hub/create-operational-automation-fragment-5"))+hubField('Signing secret','secret','password','',renderViewTemplate("operations-hub/create-operational-automation-fragment-3"))+hubField('Event types, comma separated','events','text','run.succeeded,run.failed','required')+hubField('Maximum retries','retries','number','5',renderViewTemplate("operations-hub/create-operational-automation-fragment-6"))+hubField('Payload fields to redact, comma separated','redact')+renderPlaceholder("Creating a subscription enables signed deliveries to this destination.", "subtle");
  const defaultStart = new Date(Date.now() + 60_000);
  defaultStart.setUTCSeconds(0, 0);
@@ -668,7 +670,7 @@ async function createOperationalAutomation(){
     // Send the original JSON so numeric literals reach the coordinator intact.
     await hubPostJSON("/v1/schedules", `{"input":${input},${definition.slice(1)}`);
   } else {
-    if(kind==='triggers'){Object.assign(body,{workflowDigest:v.workflowDigest.value,secret:v.secret.value,deduplicationSeconds:Number(v.dedup.value),enabled:true});if(v.mapping.value.trim())body.inputMapping=hubJSON(v.mapping.value,'Input mapping');const wsId=getFormWorkspaceId(f);if(wsId)body.workspaceId=wsId;}
+    if(kind==='triggers'){Object.assign(body,{workflowDigest:v.workflowDigest.value,secret:v.secret.value,deduplicationSeconds:Number(v.dedup.value),enabled:true});if(v.mapping.value.trim())body.inputMapping=hubJSON(v.mapping.value,'Input mapping');const wsId=getFormWorkspaceId(f);if(wsId)body.workspaceId=wsId;const envProfile=v.environmentProfile?.value?.trim()||'';if(envProfile)body.environmentProfile=envProfile;}
     if(kind==='subscriptions')Object.assign(body,{target:v.target.value,secret:v.secret.value,eventTypes:v.events.value.split(',').map(s=>s.trim()).filter(Boolean),redactFields:v.redact.value.split(',').map(s=>s.trim()).filter(Boolean),maxRetries:Number(v.retries.value),enabled:true});
     await hubPost(`/v1/${kind}`,body);
     if(v.secret)v.secret.value='';

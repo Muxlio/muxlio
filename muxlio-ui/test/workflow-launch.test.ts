@@ -61,6 +61,11 @@ test("late workflow submission does not navigate after navigation invalidates th
 
   const controls: Record<string, ReturnType<typeof control>> = {
     "#runWorkflowVersion": control("select", "runWorkflowVersion", "digest"),
+    "#runWorkflowEnvironmentProfile": control(
+      "select",
+      "runWorkflowEnvironmentProfile",
+      "",
+    ),
     "#runWorkflowWorkspace": control("select", "runWorkflowWorkspace", "ws"),
     "#runWorkflowWorkspaceCatalog": control("label"),
     "#runWorkflowWorkspaceManual": { ...control("label"), hidden: true },

@@ -25,6 +25,8 @@ func init() {
 	tools = append(tools, triggerTools()...)
 	tools = append(tools, subscriptionTools()...)
 	tools = append(tools,
+		toolDef{Name: "list_environment_profiles", Description: "Discover configured environment profiles with safe identity, revision, runtime, capability, concurrency, active-count, and retention projections. Requires coordinator read access (administrator, read, environments:read, or environments:admin). Profile presence does not indicate readiness or authorize reuse of an active environment.", InputSchema: objectSchema(map[string]any{})},
+		toolDef{Name: "list_managed_environments", Description: "Inspect safe status projections for managed environments, filtered by optional profile name and active state. Requires coordinator read access (administrator, read, environments:read, or environments:admin). Active status does not authorize reuse.", InputSchema: objectSchema(map[string]any{"profile": map[string]any{"type": "string"}, "active": map[string]any{"type": "boolean"}})},
 		toolDef{
 			Name: "retry_run", Description: "Retry a failed run after its cause has been fixed. Completed steps and outputs are preserved. The original compiled plan is retained. This is not resume_run, which resumes a paused run.",
 			InputSchema: runIDSchema(),
@@ -54,7 +56,7 @@ func init() {
 		name := tools[i].Name
 		catalog := name == "list_workflow_templates" || name == "get_workflow_template" || name == "instantiate_workflow_template"
 		offline := catalog || name == "check_plan" || name == "workflow_template" || name == "list_canvas_components" || name == "get_canvas_component" || name == "validate_canvas"
-		readOnly := name == "list_workflows" || name == "list_executors" || name == "explain_capability" || offline || strings.HasPrefix(name, "get_") || name == "read_artifact" || name == "list_runs" || name == "list_workspaces" || name == "list_schedules" || name == "preview_schedule" || name == "server_health" || name == "coordinator_diagnostics" || name == "execution_diagnostics" || name == "list_workflow_versions" || name == "preflight_run" || name == "list_triggers" || name == "list_subscriptions" || name == "list_dead_letters" || name == "test_trigger" || name == "test_subscription"
+		readOnly := name == "list_workflows" || name == "list_executors" || name == "explain_capability" || offline || strings.HasPrefix(name, "get_") || name == "read_artifact" || name == "list_runs" || name == "list_workspaces" || name == "list_environment_profiles" || name == "list_managed_environments" || name == "list_schedules" || name == "preview_schedule" || name == "server_health" || name == "coordinator_diagnostics" || name == "execution_diagnostics" || name == "list_workflow_versions" || name == "preflight_run" || name == "list_triggers" || name == "list_subscriptions" || name == "list_dead_letters" || name == "test_trigger" || name == "test_subscription"
 		tools[i].Annotations = &toolAnnotations{
 			ReadOnly: readOnly, Destructive: !readOnly, Idempotent: readOnly || name == "respond_input_request",
 			OpenWorld: !offline,
