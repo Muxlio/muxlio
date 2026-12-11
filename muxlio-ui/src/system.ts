@@ -383,3 +383,50 @@ function renderSystemConfig(snapshot: RuntimeConfigSnapshot): void {
 document.getElementById("refreshSystemConfigBtn")?.addEventListener("click", () => {
   void loadSystemConfig();
 });
+
+document.getElementById("restartServiceBtn")?.addEventListener("click", async () => {
+  const btn = document.getElementById("restartServiceBtn") as HTMLButtonElement;
+  const status = document.getElementById("restartServiceStatus");
+  if (!btn || !status) return;
+  btn.disabled = true;
+  status.textContent = "Requesting graceful restart…";
+  try {
+    const accepted = await api("/v1/system/restart", { method: "POST" }) as any;
+    const original = accepted?.operation?.instancePid;
+    const deadline = accepted?.operation?.drainDeadline || "configured drain deadline";
+    status.textContent = `Accepted. Draining ${accepted?.activeExecutions ?? 0} active execution(s) with drain deadline ${deadline}; uncertain attempts may need reconciliation. Reconnecting…`;
+    let attempts = 0;
+    const reconnect = async () => {
+      attempts++;
+      try {
+        const receipt = await api("/v1/system/restart") as any;
+        const renewed = typeof receipt?.newInstancePid === "number" && receipt.newInstancePid !== original;
+        if (receipt?.status === "ready" && (renewed || typeof receipt.newInstancePid !== "number")) {
+          status.textContent = "Restarted and durable execution recovery is ready.";
+          await loadSystemConfig();
+          btn.disabled = false;
+          return;
+        }
+        if (receipt?.status === "failed") {
+          status.textContent = `Restart failed: ${receipt.message || "startup failed"}; reconcile uncertain attempts if needed.`;
+          btn.disabled = false;
+          return;
+        }
+        status.textContent = receipt?.status === "recovering"
+          ? "New instance connected; recovering durable executions…"
+          : `Restart ${receipt?.status || "unknown"}; waiting for the same runtime to recover…`;
+      } catch {
+        status.textContent = "Service disconnected; waiting for the same runtime to recover…";
+      }
+      if (attempts < 60) window.setTimeout(() => void reconnect(), 2000);
+      else {
+        status.textContent = "Restart outcome unknown; inspect service status and the restart receipt, then reconcile uncertain attempts if needed.";
+        btn.disabled = false;
+      }
+    };
+    window.setTimeout(() => void reconnect(), 1500);
+  } catch (err: any) {
+    status.textContent = err?.message || "Restart request failed";
+    btn.disabled = false;
+  }
+});

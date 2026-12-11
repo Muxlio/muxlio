@@ -10,11 +10,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -834,6 +836,9 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		return 1
 	}
 	runner.engines = recovered
+	if config != nil {
+		advanceRestartReceipt(dataDir, []string{"accepted", "draining", "restarted"}, "recovering", "new service instance is restoring durable execution state")
+	}
 	workerProtocol := api.NewWorkerProtocolHandler(coordinator)
 	mux := api.NewRouterWithArtifactsAndHealth(store, runner, artifactDriver, runner.health, workerProtocol)
 	handler := http.Handler(withRequestBodyLimit(mux))
@@ -883,6 +888,53 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		}
 		return currentWorkerToken, grants, err
 	})
+	quit := make(chan os.Signal, 1)
+	var restartRequested atomic.Bool
+	requestShutdown := func() {}
+	if config != nil {
+		requestShutdown = func() {
+			if !restartRequested.CompareAndSwap(false, true) {
+				return
+			}
+			if owner, _ := probeRestartSupervisor(); owner == "daemon" {
+				// A self-managed daemon cannot restart itself from inside its
+				// own process, so hand the restart to a detached controller
+				// that outlives this instance.
+				go func() {
+					time.Sleep(100 * time.Millisecond)
+					exe, err := os.Executable()
+					var cmd *exec.Cmd
+					if err == nil {
+						cmd = exec.Command(exe, "service", "restart", "--config", config.configPath)
+						cmd.Env = append(os.Environ(), "MUXLIO_DAEMON=")
+						cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
+						cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+						err = cmd.Start()
+					}
+					if err != nil {
+						updateRestartReceipt(dataDir, "failed", boundedRestartMessage("could not start external restart controller: "+err.Error()))
+						return
+					}
+					_ = cmd.Process.Release()
+				}()
+			} else {
+				// A supervised foreground service only requests shutdown; the
+				// supervisor restarts it, so no competing daemon is spawned.
+				go func() { time.Sleep(100 * time.Millisecond); quit <- syscall.SIGTERM }()
+			}
+		}
+	}
+	restartBaseline := config
+	if rawConfigCopy != nil {
+		restartBaseline = rawConfigCopy
+	}
+	// The restart operation sits inside the UI middleware so same-origin UI
+	// requests receive the operator credential the rest of the UI relies on.
+	handler = serviceRestartUI(handler, config, restartBaseline, authToken, workerToken, func() int {
+		runner.mu.Lock()
+		defer runner.mu.Unlock()
+		return len(runner.workers)
+	}, requestShutdown)
 
 	if config != nil {
 		handler = serviceUI(handler, config.UI, authToken)
@@ -960,7 +1012,6 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		defer mcpServer.Close()
 	}
 
-	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(quit)
 
@@ -979,6 +1030,9 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 	runner.mu.Unlock()
 	for id := range recovered {
 		go func(id string) { _ = runner.Run(id) }(id)
+	}
+	if config != nil {
+		advanceRestartReceipt(dataDir, []string{"recovering", "restarted"}, "ready", "durable execution recovery completed in the same runtime")
 	}
 	servers.start()
 	// Include every listener in the same failure/shutdown path.
@@ -1103,6 +1157,12 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 	code := 0
 	select {
 	case sig := <-quit:
+		// Only a restart the UI accepted records a draining receipt; ordinary
+		// operator shutdowns must not leave a receipt that blocks later
+		// restart requests.
+		if config != nil && restartRequested.Load() {
+			updateRestartReceipt(dataDir, "draining", "service accepted shutdown and is draining active work")
+		}
 		if !jsonOut {
 			fmt.Printf("\nshutting down (%s)…\n", sig)
 		}
@@ -1197,6 +1257,9 @@ drain:
 	}
 	if config != nil {
 		writeServiceShutdownStatus(dataDir, graceful)
+		if restartRequested.Load() && !graceful {
+			updateRestartReceipt(dataDir, "draining", "restart shutdown exceeded the configured drain deadline; uncertain attempts may require reconciliation")
+		}
 	}
 
 	if !graceful {

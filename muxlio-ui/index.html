@@ -340,7 +340,8 @@
               <h1>System</h1>
               <p>
                 Effective coordinator configuration, provenance, validation, and
-                unapplied source changes. Read-only operator view.
+                unapplied source changes, plus the supervised service restart
+                operation.
               </p>
             </div>
             <button
@@ -350,6 +351,16 @@
             >
               Refresh &amp; Validate
             </button>
+          </div>
+          <div class="page-actions">
+            <button id="restartServiceBtn" class="btn btn-danger">
+              Restart service
+            </button>
+            <span
+              id="restartServiceStatus"
+              class="subtle"
+              aria-live="polite"
+            ></span>
           </div>
           <div id="systemSummaryCards" class="ops-metrics"></div>
           <div id="systemComparisonNotice"></div>

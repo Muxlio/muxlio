@@ -578,16 +578,23 @@ func cmdServiceRestart(args []string) int {
 	}
 	if err := checkServiceRuntimeActivation(c); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		markRestartOutcome(c, "failed", "restart rejected before shutdown: "+err.Error())
 		return 1
 	}
 	if code := stopRunningService(c, false); code != 0 {
+		markRestartOutcome(c, "failed", "restart stopped before shutdown completed; the previous instance may still hold the runtime lock")
 		return code
 	}
 	startArgs := []string(nil)
 	if *path != "" {
 		startArgs = []string{"--config", *path}
 	}
-	return cmdServiceStart(startArgs)
+	if code := cmdServiceStart(startArgs); code != 0 {
+		markRestartOutcome(c, "failed", "service failed to start after restart; inspect the service log and reconcile uncertain attempts")
+		return code
+	}
+	markRestartOutcome(c, "restarted", "external restart controller started a new service instance")
+	return 0
 }
 
 // The PID identifies the shutdown receipt even when restart is invoked concurrently.

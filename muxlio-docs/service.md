@@ -188,6 +188,15 @@ muxlio service restart
 Restart after changing workspace or executor configuration. Logs are in
 `~/.muxlio/logs/service.log` unless you selected another runtime directory.
 
+The bundled UI's System view also offers **Restart service** for supervised
+deployments. The operation validates the selected configuration first, reports
+the active execution count and drain deadline, and only requests shutdown after
+persisting an accepted receipt. Restart stays available for launchd-managed
+foreground services and self-managed background daemons; standalone foreground
+processes report restart as unavailable. Configuration edits that change runtime
+identity, the listener, or credentials must still be applied with
+`muxlio service restart` from the operator shell.
+
 If work does not start, run `muxlio doctor` and ask your assistant to inspect the
 workers and run state. A disconnected chat does not cancel a running workflow.
 

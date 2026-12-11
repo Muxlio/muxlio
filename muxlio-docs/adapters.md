@@ -53,7 +53,7 @@ executor-facing contract.
 
 | Surface | `agent/pi` |
 | --- | --- |
-| Protocol | Pi RPC JSONL with runner `1.0.0` or `1.7.0` |
+| Protocol | Pi RPC JSONL with runner `1.0.0`, `1.7.0`, or `1.9.1` |
 | Setup | Opt-in `executors.agent/pi.allow: true`; operator provides `pi` and configuration |
 | `artifacts`, `progress`, `usage` | Supported |
 | `session` | Supported (persistent Pi files under operator session dir) |

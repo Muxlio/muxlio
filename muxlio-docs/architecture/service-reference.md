@@ -88,6 +88,25 @@ forced. On startup, runs continue from durable checkpoints. If a lost operation
 may have applied an external effect, inspect and resolve its attempt before
 retrying the same run.
 
+### Restart from the UI
+
+`POST /v1/system/restart` (operator credential required) restarts a supervised
+service from the bundled UI, and `GET /v1/system/restart` returns the current
+operation receipt. The receipt is a bounded record at `service.restart.json` in
+the runtime directory; its status moves through `accepted`, `draining`,
+`recovering`, and `ready`, or ends in `failed` when a restarter or startup
+fails, so the UI can reconnect and report `unknown` outcomes explicitly. A
+health response alone never marks recovery complete.
+
+The operation validates the selected configuration and rejects known-invalid
+files, activation fences, listener changes, and edits that change runtime
+identity, authentication, or other restart-sensitive settings; apply those with
+`muxlio service restart` instead. Foreground services restart only when their
+supervisor is configured to keep them alive (`MUXLIO_DAEMON=0` under launchd
+with `KeepAlive`); background daemons hand the restart to a detached
+`service restart` controller. Standalone foreground processes report restart as
+unavailable.
+
 ### Service worker capacity
 
 Set `workerCapacity` in the operator's service `config.json` to the maximum
@@ -210,8 +229,8 @@ An advisory lock prevents concurrent services sharing one runtime directory.
 Keep the execution host awake while work runs.
 
 Runtime data is under `~/.muxlio` unless overridden: `data/coordinator.db`,
-`logs/service.log`, `work/`, `artifacts/`, `service.pid`, `service.lock`, and
-`config.json`. Installed binaries and static assets remain in the install prefix.
+`logs/service.log`, `work/`, `artifacts/`, `service.pid`, `service.lock`,
+`service.restart.json`, and `config.json`. Installed binaries and static assets remain in the install prefix.
 Use your host's log management to rotate service logs.
 
 Configuration fields also accept `runtimeDir`, `addr`, `adapters`, `ui`, and

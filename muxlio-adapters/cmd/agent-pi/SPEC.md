@@ -2,7 +2,7 @@
 
 The `agent/pi` executor is implemented in `main.go` with its contract in
 `adapter.json`. It requires operator authorization with `allow: true`, trusted
-native execution, and Pi **v1.0.0 or v1.7.0** on the worker `PATH`.
+native execution, and Pi **v1.0.0, v1.7.0, or v1.9.1** on the worker `PATH`.
 
 ## Operator configuration
 
@@ -94,7 +94,7 @@ verify without starting inference, loading weights, or refreshing catalogs.
 | Check | Meaning |
 | --- | --- |
 | `binary` | `pi` is on the worker `PATH`. |
-| `version` | `pi --version` reports a supported release (`1.0.0` or `1.7.0`). |
+| `version` | `pi --version` reports a supported release (`1.0.0`, `1.7.0`, or `1.9.1`). |
 | `configuration` | Checks bounded JSON syntax of readable global `settings.json` and `models.json` when present. The effective selection, credentials, and project overrides remain unverified. |
 | `session-storage` | Checks write and search access on the closest existing parent of each durable session path. Session creation and resume require execution. |
 | `backend` | Records whether the runner version is qualified for JSONL RPC. RPC startup, provider/model availability, authentication, and quota remain unverified. |

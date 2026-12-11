@@ -12,11 +12,12 @@ import (
 
 const supportedVersion = "1.0.0"
 const supportedRunnerVersion17 = "1.7.0"
-const supportedRunnerVersions = supportedVersion + ", " + supportedRunnerVersion17
+const supportedRunnerVersion19 = "1.9.1"
+const supportedRunnerVersions = supportedVersion + ", " + supportedRunnerVersion17 + ", " + supportedRunnerVersion19
 const runner = "pi"
 
 func supportsRunnerVersion(version string) bool {
-	return version == supportedVersion || version == supportedRunnerVersion17
+	return version == supportedVersion || version == supportedRunnerVersion17 || version == supportedRunnerVersion19
 }
 
 type piParams struct {
