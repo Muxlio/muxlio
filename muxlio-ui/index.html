@@ -123,6 +123,15 @@
             </span>
             Artifacts
           </a>
+          <a href="/system" id="systemNav">
+            <span class="nav-icon" aria-hidden="true">
+              <svg aria-hidden="true" focusable="false" viewBox="0 0 16 16">
+                <circle cx="8" cy="8" r="2.2" />
+                <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" />
+              </svg>
+            </span>
+            System
+          </a>
         </nav>
         <div class="rail-bottom">
           <nav class="nav rail-external" aria-label="Muxlio links">
@@ -321,6 +330,30 @@
             </button>
           </div>
           <div id="retentionPins"></div>
+        </section>
+
+        <!-- ═══ SYSTEM ═════════════════════════════════ -->
+        <section id="systemView" class="page" hidden>
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Runtime configuration</div>
+              <h1>System</h1>
+              <p>
+                Effective coordinator configuration, provenance, validation, and
+                unapplied source changes. Read-only operator view.
+              </p>
+            </div>
+            <button
+              type="button"
+              class="btn"
+              id="refreshSystemConfigBtn"
+            >
+              Refresh &amp; Validate
+            </button>
+          </div>
+          <div id="systemSummaryCards" class="ops-metrics"></div>
+          <div id="systemComparisonNotice"></div>
+          <div id="systemContent" class="ops-grid"></div>
         </section>
 
         <!-- ═══ OVERVIEW ═══════════════════════════════ -->

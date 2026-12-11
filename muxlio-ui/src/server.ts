@@ -184,7 +184,7 @@ export function createUIServer({
       return;
     }
     if (
-      !/^\/(?:runs(?:\/[^/]+)?|transcripts\/[^/]+\/[^/]+|worker-capabilities\/[^/]+\/[^/]+(?:\/[^/]+)?|artifacts\/view\/[^/]+\/[^/]+\/[^/]+|operations|automation|retention|workers|live|workflows|artifacts|analytics)\/?$/.test(
+      !/^\/(?:runs(?:\/[^/]+)?|transcripts\/[^/]+\/[^/]+|worker-capabilities\/[^/]+\/[^/]+(?:\/[^/]+)?|artifacts\/view\/[^/]+\/[^/]+\/[^/]+|operations|automation|retention|workers|live|workflows|artifacts|analytics|system)\/?$/.test(
         pathname,
       ) &&
       pathname !== "/"

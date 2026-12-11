@@ -47,6 +47,7 @@
     "src/analytics.ts",
     "src/operations.ts",
     "src/operations-hub.ts",
+    "src/system.ts",
     "src/boot.ts",
     "src/workspace.ts",
     "src/workflow-launch.ts",

@@ -234,6 +234,7 @@ if (!releaseDestination) {
     "workspace",
     "usage-summary",
     "operations-hub",
+    "system",
     "inspector",
     "operations",
     "live",

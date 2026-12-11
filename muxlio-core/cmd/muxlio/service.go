@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/muxlio/muxlio-core/internal/api"
+	"github.com/muxlio/muxlio-core/internal/diagnostic"
 	"github.com/muxlio/muxlio-core/internal/environments"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
@@ -29,6 +30,7 @@ type serviceConfig struct {
 	Admission         state.AdmissionConfig `json:"admission,omitempty"`
 	// configPath identifies the selected credential file independently of RuntimeDir.
 	configPath string
+	meta       serviceConfigMeta
 
 	AgentHome                  string                                 `json:"agentHome"`
 	RuntimeDir                 string                                 `json:"runtimeDir"`
@@ -71,43 +73,163 @@ func defaultRuntime() string {
 	return filepath.Join(home, ".muxlio")
 }
 
+type serviceConfigMeta struct {
+	ConfigPathSource string
+	FileExists       bool
+	FileStatus       string
+	FileError        string
+	EnvOverrides     []api.RuntimeConfigEnvOverride
+	FieldProvenance  map[string]string
+}
+
 func loadServiceConfig(path string) (serviceConfig, error) {
+	c, _, err := loadServiceConfigWithMeta(path)
+	return c, err
+}
+
+func loadServiceConfigWithMeta(path string) (serviceConfig, serviceConfigMeta, error) {
+	meta := serviceConfigMeta{
+		EnvOverrides: []api.RuntimeConfigEnvOverride{},
+		FieldProvenance: map[string]string{
+			"addr":                       "default",
+			"runtimeDir":                 "default",
+			"adaptersDir":                "default",
+			"uiDir":                      "default",
+			"workerCapacity":             "default",
+			"attemptTimeoutSeconds":      "default",
+			"shutdownGracePeriodSeconds": "default",
+		},
+	}
 	root := defaultRuntime()
 	exe, err := os.Executable()
 	if err != nil {
-		return serviceConfig{}, err
+		return serviceConfig{}, meta, err
 	}
 	if resolved, e := filepath.EvalSymlinks(exe); e == nil {
 		exe = resolved
 	}
 	prefix := installationPrefix(exe)
 	c := serviceConfig{WorkerCapacity: 1, RuntimeDir: root, Addr: "127.0.0.1:7600", Adapters: filepath.Join(prefix, "libexec", "muxlio", "adapters"), UI: filepath.Join(prefix, "share", "muxlio", "ui")}
-	if path == "" {
-		path = os.Getenv("MUXLIO_CONFIG")
+	if path != "" {
+		meta.ConfigPathSource = "flag:--config"
+	} else if envPath := os.Getenv("MUXLIO_CONFIG"); envPath != "" {
+		path = envPath
+		meta.ConfigPathSource = "env:MUXLIO_CONFIG"
+		meta.EnvOverrides = append(meta.EnvOverrides, api.RuntimeConfigEnvOverride{
+			EnvVar:  "MUXLIO_CONFIG",
+			Field:   "configPath",
+			Applied: true,
+		})
+	} else {
+		meta.ConfigPathSource = "default"
 	}
 	explicit := path != ""
 	if path == "" {
 		path = filepath.Join(root, "config.json")
 	}
+	c.configPath = path
 	raw, err := os.ReadFile(path)
 	configDir := filepath.Dir(path)
 	if err == nil {
-		if err := decodeServiceConfig(raw, configDir, &c); err != nil {
-			return c, err
+		meta.FileExists = true
+		var topKeys map[string]json.RawMessage
+		if json.Unmarshal(raw, &topKeys) == nil {
+			for k := range topKeys {
+				switch k {
+				case "adapters":
+					meta.FieldProvenance["adaptersDir"] = "config_file"
+				case "ui":
+					meta.FieldProvenance["uiDir"] = "config_file"
+				case "tlsCert", "tlsKey":
+					meta.FieldProvenance["tls"] = "config_file"
+				case "token", "tokenFile":
+					meta.FieldProvenance["token"] = "config_file"
+				default:
+					meta.FieldProvenance[k] = "config_file"
+				}
+			}
 		}
-	} else if explicit || !os.IsNotExist(err) {
-		return c, err
+		if err := decodeServiceConfig(raw, configDir, &c); err != nil {
+			meta.FileStatus = "invalid_json"
+			if strings.Contains(err.Error(), "workerCapacity") || strings.Contains(err.Error(), "mcp.listen") {
+				meta.FileStatus = "invalid_config"
+			}
+			meta.FileError = diagnostic.Redact(err.Error())
+			c.meta = meta
+			return c, meta, err
+		}
+		meta.FileStatus = "loaded"
+	} else if os.IsNotExist(err) {
+		meta.FileExists = false
+		if explicit {
+			meta.FileStatus = "missing"
+			meta.FileError = diagnostic.Redact(err.Error())
+			c.meta = meta
+			return c, meta, err
+		}
+		meta.FileStatus = "missing_optional"
+	} else {
+		meta.FileStatus = "unreadable"
+		meta.FileError = diagnostic.Redact(err.Error())
+		c.meta = meta
+		return c, meta, err
 	}
-	c.configPath = path
-	for key, dest := range map[string]*string{"MUXLIO_HOME": &c.RuntimeDir, "MUXLIO_ADDR": &c.Addr, "MUXLIO_ADAPTERS": &c.Adapters, "MUXLIO_UI": &c.UI, "MUXLIO_WORKSPACE": &c.Workspace, "MUXLIO_TLS_CERT": &c.TLSCert, "MUXLIO_TLS_KEY": &c.TLSKey} {
-		if v := os.Getenv(key); v != "" {
-			*dest = v
+	envTargets := []struct {
+		envVar string
+		field  string
+		dest   *string
+	}{
+		{"MUXLIO_HOME", "runtimeDir", &c.RuntimeDir},
+		{"MUXLIO_ADDR", "addr", &c.Addr},
+		{"MUXLIO_ADAPTERS", "adaptersDir", &c.Adapters},
+		{"MUXLIO_UI", "uiDir", &c.UI},
+		{"MUXLIO_WORKSPACE", "workspace", &c.Workspace},
+		{"MUXLIO_TLS_CERT", "tls", &c.TLSCert},
+		{"MUXLIO_TLS_KEY", "tls", &c.TLSKey},
+	}
+	for _, target := range envTargets {
+		if v := os.Getenv(target.envVar); v != "" {
+			*target.dest = v
+			meta.FieldProvenance[target.field] = "env:" + target.envVar
+			meta.EnvOverrides = append(meta.EnvOverrides, api.RuntimeConfigEnvOverride{
+				EnvVar:  target.envVar,
+				Field:   target.field,
+				Applied: true,
+			})
 		}
 	}
 	if v := os.Getenv("MUXLIO_CAPABILITIES"); v != "" {
 		c.Capabilities = strings.Split(v, ",")
+		meta.FieldProvenance["capabilities"] = "env:MUXLIO_CAPABILITIES"
+		meta.EnvOverrides = append(meta.EnvOverrides, api.RuntimeConfigEnvOverride{
+			EnvVar:  "MUXLIO_CAPABILITIES",
+			Field:   "capabilities",
+			Applied: true,
+		})
 	}
-	return c, validateServiceConfig(c)
+	if os.Getenv("MUXLIO_TOKEN") != "" {
+		meta.FieldProvenance["token"] = "env:MUXLIO_TOKEN"
+		meta.EnvOverrides = append(meta.EnvOverrides, api.RuntimeConfigEnvOverride{
+			EnvVar:  "MUXLIO_TOKEN",
+			Field:   "auth.token",
+			Applied: true,
+		})
+	}
+	if os.Getenv("MUXLIO_WORKER_TOKEN") != "" {
+		meta.EnvOverrides = append(meta.EnvOverrides, api.RuntimeConfigEnvOverride{
+			EnvVar:  "MUXLIO_WORKER_TOKEN",
+			Field:   "auth.workerToken",
+			Applied: true,
+		})
+	}
+	if err := validateServiceConfig(c); err != nil {
+		meta.FileStatus = "invalid_config"
+		meta.FileError = diagnostic.Redact(err.Error())
+		c.meta = meta
+		return c, meta, err
+	}
+	c.meta = meta
+	return c, meta, nil
 }
 
 func decodeServiceConfig(raw []byte, configDir string, c *serviceConfig) error {

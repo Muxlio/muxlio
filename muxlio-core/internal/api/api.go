@@ -123,6 +123,9 @@ func newRouterWithQuota(store state.Store, runner Runner, artifactDriver artifac
 	mux.HandleFunc(workspaceCatalogPath, func(w http.ResponseWriter, r *http.Request) {
 		handleWorkspaceCatalog(w, r, runner)
 	})
+	mux.HandleFunc(runtimeConfigPath, func(w http.ResponseWriter, r *http.Request) {
+		handleRuntimeConfig(w, r, runner, store, health)
+	})
 	if artifactDriver != nil {
 		registerArtifactRoutes(mux, store, artifactDriver, quota)
 	}

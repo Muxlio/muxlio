@@ -38,6 +38,7 @@ type serverRunner struct {
 	artifacts        artifacts.Driver
 	authorityChecker func(callerID string, pinned *state.ExecutionAuthority) (*state.ExecutionAuthority, string, error)
 	health           *subsystemhealth.Tracker
+	runtimeConfig    *runtimeConfigInspector
 	mu               sync.Mutex
 	draining         bool
 	engines          map[string]*plan.Engine
@@ -689,6 +690,7 @@ func cmdServerStart(dataDir, addr string, jsonOut bool) int {
 }
 
 func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
+	startedAt := time.Now().UTC()
 	shutdownTelemetry, telemetryErr := setupTelemetry()
 	if telemetryErr != nil {
 		fmt.Fprintln(os.Stderr, telemetryErr)
@@ -773,7 +775,10 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 	workerCtx, stopWorker := context.WithCancel(context.Background())
 	defer stopWorker()
 	coordinator.Context = execCtx
+	var rawConfigCopy *serviceConfig
 	if config != nil {
+		cp := cloneServiceConfig(*config)
+		rawConfigCopy = &cp
 		coordinator.Workspaces = config.Workspaces
 		coordinator.Workspace = config.Workspace
 	} else {
@@ -861,7 +866,7 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 			return 1
 		}
 	}
-	_, grantErr := readAccessGrants(credentialConfigPath)
+	grants, grantErr := readAccessGrants(credentialConfigPath)
 	if grantErr != nil {
 		fmt.Fprintln(os.Stderr, "error: configuring scoped credentials:", grantErr)
 		return 1
@@ -892,6 +897,38 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		tlsCert = strings.TrimSpace(os.Getenv("MUXLIO_TLS_CERT"))
 		tlsKey = strings.TrimSpace(os.Getenv("MUXLIO_TLS_KEY"))
 	}
+	tokenSource := "none"
+	if loadToken("", "") != "" {
+		tokenSource = "env:MUXLIO_TOKEN"
+	} else if config != nil && config.Token != "" {
+		tokenSource = "config"
+	} else if config != nil && config.TokenFile != "" {
+		tokenSource = "token_file"
+	} else if authToken != "" {
+		tokenSource = "generated"
+	}
+	deploymentMode := "standalone"
+	if config != nil {
+		deploymentMode = "service"
+	}
+	runner.runtimeConfig = newRuntimeConfigInspector(runtimeConfigInit{
+		StartedAt:       startedAt,
+		ServiceVersion:  CurrentVersion,
+		DeploymentMode:  deploymentMode,
+		DataDir:         dataDir,
+		Addr:            addr,
+		RawConfig:       rawConfigCopy,
+		EffectiveConfig: config,
+		AuthToken:       authToken,
+		TokenSource:     tokenSource,
+		WorkerToken:     workerToken,
+		GrantsCount:     len(grants),
+		TLSCert:         tlsCert,
+		TLSKey:          tlsKey,
+		Workspace:       coordinator.Workspace,
+		Workspaces:      coordinator.Workspaces,
+		Store:           store,
+	})
 	servers, err := startCoordinatorServers(handler, addr, tlsCert, tlsKey)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -1239,7 +1276,7 @@ func isUIRoute(path string) bool {
 		return len(parts) == 3 && parts[1] != "" && parts[2] != ""
 	case "artifacts":
 		return len(parts) == 1 || (len(parts) == 5 && parts[1] == "view" && parts[2] != "" && parts[3] != "" && parts[4] != "")
-	case "operations", "automation", "retention", "workers", "live", "workflows", "analytics", "compare", "evidence":
+	case "operations", "automation", "retention", "workers", "live", "workflows", "analytics", "compare", "evidence", "system":
 		return len(parts) == 1
 	}
 	return path == "/"
