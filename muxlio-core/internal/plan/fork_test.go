@@ -114,7 +114,7 @@ func TestForkSafetyAndReuse(t *testing.T) {
 }
 
 func TestForkFingerprintInvalidation(t *testing.T) {
-	for _, change := range []string{"input", "plan", "not-selected", "legacy", "mutable-file"} {
+	for _, change := range []string{"input", "plan", "unrelated-plan-change", "not-selected", "legacy", "mutable-file"} {
 		t.Run(change, func(t *testing.T) {
 			s := state.New()
 			p := forkTestPlan(t, "pure")
@@ -141,6 +141,12 @@ func TestForkFingerprintInvalidation(t *testing.T) {
 			case "plan":
 				target = forkTestPlan(t, "pure")
 				target.Subgraphs["root"].Nodes[0].Task = "changed"
+			case "unrelated-plan-change":
+				// A different registered workflow version invalidates reuse
+				// even when the reused node itself is byte-identical, because
+				// the dependency fingerprint pins the whole plan digest.
+				target = forkTestPlan(t, "pure")
+				target.Name = "fork-test-renamed"
 			case "not-selected":
 				reuse = nil
 			case "legacy":

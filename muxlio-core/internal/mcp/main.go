@@ -374,6 +374,36 @@ var tools = []toolDef{
 		},
 	},
 	{
+		Name:        "fork_run",
+		Description: "Create a separate durable run from a retained terminal source run, keeping the source history unchanged. Select at most one inline plan, planDigest, or workflowId; omitting all three reuses the source run's plan. Omit input to inherit the source run's original inputs. Only activations you explicitly list in reuseActivations are considered for reuse, and the coordinator still rejects a candidate that is not a successful activation of the source run or whose recorded dependency fingerprint no longer matches the selected plan and inputs; successful execution alone never qualifies an activation. By default the fork is created dormant; set start=true to also request execution. The request is not idempotent, so when the outcome is uncertain inspect list_runs before retrying rather than submitting again.",
+		InputSchema: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{
+			"runId":      map[string]any{"type": "string", "minLength": 1},
+			"plan":       map[string]any{"type": "object", "description": "Complete inline Plan IR for the fork; supply instead of planDigest or workflowId."},
+			"planDigest": map[string]any{"type": "string", "description": "Immutable registered workflow digest for the fork; supply instead of plan or workflowId."},
+			"workflowId": map[string]any{"type": "string", "description": "Named workflow whose current digest the fork uses; supply instead of plan or planDigest."},
+			"input":      map[string]any{"type": "object", "description": "Typed JSON input for the fork. Omit to inherit the source run's original inputs."},
+			"reuseActivations": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Explicit source activation IDs whose outputs may be reused when their dependency fingerprints still match.",
+			},
+			"start": map[string]any{"type": "boolean", "description": "Also request execution of the newly created dormant run."},
+		}, "required": []string{"runId"}},
+	},
+	{
+		Name:        "compare_runs",
+		Description: "Compare two authorized retained runs. Returns bounded difference flags, activation change rows, reuse provenance, and accounting summaries with references to get_run, get_activations, get_attempts, get_run_summary, and get_workflow_version for full details. Run inputs, outputs, and full plan documents are not embedded. Both compared runs remain subject to workspace and credential authorization.",
+		InputSchema: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{
+			"runId":      map[string]any{"type": "string", "minLength": 1},
+			"otherRunId": map[string]any{"type": "string", "minLength": 1},
+		}, "required": []string{"runId", "otherRunId"}},
+	},
+	{
+		Name:        "start_persisted_run",
+		Description: "Start an existing dormant created run by its run ID, such as a fork created without start=true. This starts that persisted run without creating a duplicate. Use resume_run for a paused run, retry_run for an existing failed run, and fork_run to create a separate run.",
+		InputSchema: runIDSchema(),
+	},
+	{
 		Name:        "list_workspaces",
 		Description: "Discover canonical workspace IDs, aliases, owning workers, and point-in-time status. Use workspaceId with preflight_run and start_run, and pin a configured digest as plan.workspaceDigest. Pass nextOffset as offset when hasMore is true. Requires administrator access or workspaces:read.",
 		InputSchema: map[string]any{
@@ -971,6 +1001,12 @@ func (s *server) dispatchTool(name string, args json.RawMessage) toolCallResult 
 		return apiResultOrError(resp)
 	case "list_runs":
 		return s.toolListRuns(args)
+	case "fork_run":
+		return s.toolForkRun(args)
+	case "compare_runs":
+		return s.toolCompareRuns(args)
+	case "start_persisted_run":
+		return s.toolControlRun(args, "start")
 	case "list_workspaces":
 		return s.toolListWorkspaces(args)
 	case "list_environment_profiles":
@@ -1693,7 +1729,7 @@ func (s *server) toolControlRun(args json.RawMessage, action string) toolCallRes
 	}
 	resp, err := s.api.post("/v1/runs/"+url.PathEscape(runID)+"/"+action, map[string]any{})
 	if err != nil {
-		return errResult("coordinator request failed: " + err.Error())
+		return errResult("run control outcome is uncertain; inspect the run before retrying: " + err.Error())
 	}
 	return apiResultOrError(resp)
 }
