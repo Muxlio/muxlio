@@ -251,11 +251,11 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
   await dialog.waitFor();
   assert.equal(await version.inputValue(), previousDigest);
   await ready();
-  assert.equal(await editor.isVisible(), false);
-  const dateField = dialog.getByLabel("Report date (optional)");
-  await dateField.fill("2026-01-16");
+  assert.equal(await editor.isVisible(), true);
+  assert.equal(await dialog.getByLabel("Report date (optional)").count(), 0);
+  await editor.fill('{"date":"2026-01-16"}');
   assert.deepEqual(JSON.parse(await editor.inputValue()), { date: "2026-01-16" });
-  await dateField.fill("");
+  await editor.fill("{}");
   assert.equal(await editor.inputValue(), "{}");
   await page.keyboard.press("Escape");
   await history.click();
@@ -398,7 +398,7 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
 
   catalog = "denied";
   await header.click();
-  const manualWorkspace = dialog.getByLabel("Workspace ID (optional)");
+  const manualWorkspace = dialog.getByLabel("Workspace ID");
   await manualWorkspace.waitFor();
   await ready();
   assert.equal(await workspace.isVisible(), false);
@@ -418,9 +418,8 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
 
   catalog = "empty";
   await header.click();
-  await workspace
-    .getByText("Use workflow or server default")
-    .waitFor({ state: "attached" });
+  await dialog.getByText("No workspaces are configured. Add a workspace before submitting a run.").waitFor();
+  assert.equal(await workspace.locator("option").count(), 0);
   await ready();
   assert.equal(await start.isEnabled(), true);
   await page.keyboard.press("Escape");

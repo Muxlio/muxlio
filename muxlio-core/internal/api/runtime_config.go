@@ -63,7 +63,6 @@ type RuntimeConfigEffective struct {
 	AgentHome                  string                                 `json:"agentHome,omitempty"`
 	AdaptersDir                string                                 `json:"adaptersDir,omitempty"`
 	UIDir                      string                                 `json:"uiDir,omitempty"`
-	Workspace                  string                                 `json:"workspace,omitempty"`
 	Workspaces                 []RuntimeConfigWorkspaceSummary        `json:"workspaces"`
 	Capabilities               []string                               `json:"capabilities"`
 	WorkerCapacity             int                                    `json:"workerCapacity"`

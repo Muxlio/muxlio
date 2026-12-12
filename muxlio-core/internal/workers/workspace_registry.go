@@ -173,13 +173,13 @@ func ApplyAuthorizedWorkspace(req ExecuteRequest, workerID string, registry Work
 	if err != nil {
 		return req, err
 	}
-	if path != binding.Path {
-		return req, fmt.Errorf("workspace %q binding changed", id)
-	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return req, err
 	}
+	// When the binding was pinned at startup, verify the directory identity has
+	// not changed (symlink retargeted, worktree replaced). Unpinned bindings
+	// (e.g. dynamically added workspaces) are validated by existence alone.
 	if binding.directoryInfo != nil && !os.SameFile(binding.directoryInfo, info) {
 		return req, fmt.Errorf("workspace %q binding changed", id)
 	}

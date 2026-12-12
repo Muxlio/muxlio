@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/muxlio/muxlio-core/internal/identity"
+	"github.com/muxlio/muxlio-core/internal/workers"
 )
 
 // TestServiceRetryFailedRun verifies POST /v1/runs/{id}/retry after a failed
@@ -79,7 +80,7 @@ print(json.dumps({"outputs":{"value":"checkpoint-value"}}))
 		Addr:           addr,
 		Adapters:       adapters,
 		UI:             ui,
-		Workspace:      workspace,
+		Workspaces:     workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: workspace}},
 		Capabilities:   []string{"fake/fail-once", "fake/echo"},
 	}
 	raw, _ := json.Marshal(config)
@@ -141,7 +142,7 @@ print(json.dumps({"outputs":{"value":"checkpoint-value"}}))
 		req.Header.Set("Authorization", "Bearer "+authConfig.Token)
 	}
 
-	planJSON := `{"irVersion":"1.0","name":"retry-run","root":"root","subgraphs":{"root":{"nodes":[{"id":"checkpoint","kind":"execute","executor":"fake/echo","outputs":{"value":{}}},{"id":"work","kind":"execute","executor":"fake/fail-once","inputs":{"input":{"ref":{"node":"checkpoint","port":"value"}}},"outputs":{"result":{}}}],"output":{"result":{"ref":{"node":"work","port":"result"}}}}}}`
+	planJSON := `{"irVersion":"1.0","name":"retry-run","root":"root","subgraphs":{"root":{"nodes":[{"id":"checkpoint","kind":"execute","executor":"fake/echo","workspaceMode":"empty","outputs":{"value":{}}},{"id":"work","kind":"execute","executor":"fake/fail-once","workspaceMode":"empty","inputs":{"input":{"ref":{"node":"checkpoint","port":"value"}}},"outputs":{"result":{}}}],"output":{"result":{"ref":{"node":"work","port":"result"}}}}}}`
 	planPath := filepath.Join(root, "plan.json")
 	inputPath := filepath.Join(root, "input.json")
 	write(planPath, planJSON, 0600)
@@ -303,7 +304,7 @@ print(json.dumps({"outputs":{"echoed": secret}}))
 		Addr:           addr,
 		Adapters:       adapters,
 		UI:             ui,
-		Workspace:      workspace,
+		Workspaces:     workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: workspace}},
 		Capabilities:   []string{"fake/echo"},
 	}
 	raw, _ := json.Marshal(config)
@@ -354,7 +355,7 @@ print(json.dumps({"outputs":{"echoed": secret}}))
 		req.Header.Set("Authorization", "Bearer "+authConfig.Token)
 	}
 
-	planJSON := fmt.Sprintf(`{"irVersion":"1.0","name":"log-run","root":"root","subgraphs":{"root":{"nodes":[{"id":"work","kind":"execute","executor":"fake/echo","params":{"executionPolicy":{"required":true,"allowedCapabilities":["fake/echo"],"allowedSecrets":["apiKey"]}},"outputs":{"echoed":{}}}],"output":{"echoed":{"ref":{"node":"work","port":"echoed"}}}}}}`)
+	planJSON := fmt.Sprintf(`{"irVersion":"1.0","name":"log-run","root":"root","subgraphs":{"root":{"nodes":[{"id":"work","kind":"execute","executor":"fake/echo","workspaceMode":"empty","params":{"executionPolicy":{"required":true,"allowedCapabilities":["fake/echo"],"allowedSecrets":["apiKey"]}},"outputs":{"echoed":{}}}],"output":{"echoed":{"ref":{"node":"work","port":"echoed"}}}}}}`)
 	planPath := filepath.Join(root, "plan.json")
 	inputPath := filepath.Join(root, "input.json")
 	write(planPath, planJSON, 0600)

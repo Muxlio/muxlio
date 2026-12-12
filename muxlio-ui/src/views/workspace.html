@@ -61,10 +61,11 @@
     <small class="workflow-id">{{value1}}</small>
     <code class="workflow-digest" title="{{value2}}">{{value3}}</code>
   </th>
-  <td>{{value4}}</td>
-  <td class="muted">{{value5}}</td>
+  <td class="workflow-revision">{{value4}}</td>
+  <td>{{value5}}</td>
   <td class="muted">{{value6}}</td>
-  <td><div class="row-actions workflow-actions">{{value7}}</div></td>
+  <td class="muted">{{value7}}</td>
+  <td><div class="row-actions workflow-actions">{{value8}}</div></td>
 </tr>
 </template>
 
@@ -98,19 +99,15 @@
 <button type="button" class="btn" data-wf-pin="{{value0}}" data-wf-pinned="{{value1}}">{{value2}}</button>
 </template>
 
+<template data-view="wf-publish-btn">
+<button type="button" class="btn" data-wf-publish="{{value0}}" data-revision="{{value1}}">Publish</button>
+</template>
+
 <template data-view="workflow-table">
 <div class="tablebox"><table class="workflow-table">
-  <thead><tr><th scope="col">Name</th><th scope="col">Status</th><th scope="col">IR version</th><th scope="col">Registered</th><th scope="col">Actions</th></tr></thead>
+  <thead><tr><th scope="col">Name</th><th scope="col">Rev</th><th scope="col">Status</th><th scope="col">IR ver</th><th scope="col">Registered</th><th scope="col">Actions</th></tr></thead>
   {{value0}}
 </table></div>
-</template>
-
-<template data-view="named-workflows">
-<h3>Named workflows</h3><div class="tablebox"><table class="workflow-table"><thead><tr><th>Workflow</th><th>Revision</th><th>Current digest</th><th>Actions</th></tr></thead><tbody>{{value0}}</tbody></table></div>
-</template>
-
-<template data-view="named-workflow-row">
-<tr><th scope="row"><strong>{{value0}}</strong></th><td>{{value1}}</td><td><code>{{value2}}</code></td><td><div class="row-actions"><button type="button" class="btn" data-named-inspect="{{value3}}">Versions</button><button type="button" class="btn" data-named-plan="{{value2}}" data-named-name="{{value3}}">Inspect plan</button><button type="button" class="btn" data-named-publish="{{value3}}" data-revision="{{value1}}">Publish Plan IR</button></div></td></tr>
 </template>
 
 <template data-view="meta-el-inner-html-mono">
@@ -193,9 +190,6 @@
 <li><strong><code>{{value0}}</code></strong> <span class="subtle">{{value1}}</span>{{value2}}{{value3}}</li>
 </template>
 
-<template data-view="run-workflow-text-input">
-<label><span>{{value0}}{{value1}}</span><input name="{{value2}}" type="{{value3}}" value="{{value4}}"><span class="subtle"{{value5}}>{{value6}}</span></label>
-</template>
 
 <template data-view="run-workflow-input-example">
 <p>Example entry <code>{{value0}}</code></p>

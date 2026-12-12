@@ -247,12 +247,28 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}
 .workflow-name .workflow-id:empty {
   display: none;
 }
+.workflow-revision {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.workflow-table td:nth-child(4),
+.workflow-table td:nth-child(5) {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  width: 1%;
+}
 .workflow-history {
   background: var(--surface2);
 }
 .workflow-history .workflow-name {
   border-inline-start: 2px solid var(--border2);
   padding-inline-start: 28px;
+}
+.workflow-history .workflow-revision {
+  visibility: hidden;
 }
 .workflow-actions {
   flex-wrap: wrap;
@@ -285,8 +301,14 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}
     min-height: 44px;
   }
 }
-.workflow-input-guide {
-  display: grid;
+.publish-plan-input {
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 12px;
+  line-height: 1.6;
+  min-height: 120px;
+  resize: vertical;
+}
+.workflow-input-guide {  display: grid;
   gap: 8px;
   list-style: none;
   font-size: 13px;
@@ -310,20 +332,6 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}
 .workflow-input-guide code {
   white-space: pre-wrap;
 }
-.workflow-input-fields {
-  min-width: 0;
-  border: 0;
-}
-
-.workflow-input-fields legend {
-  margin-bottom: 8px;
-}
-
-.workflow-input-fields > div {
-  display: grid;
-  gap: 12px;
-}
-
 #runWorkflowInputJSON > summary {
   cursor: pointer;
 }

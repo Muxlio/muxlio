@@ -50,8 +50,12 @@ func TestApplyWorkerWorkspaceIgnoresMissingCoordinatorPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Workspace != workerPath {
-		t.Fatalf("worker workspace = %q, want %q", got.Workspace, workerPath)
+	wantPath, err := filepath.EvalSymlinks(workerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Workspace != wantPath {
+		t.Fatalf("worker workspace = %q, want %q", got.Workspace, wantPath)
 	}
 }
 
@@ -140,8 +144,12 @@ func TestRemoteExecuteDoesNotRequireCoordinatorWorkspaceOnWorker(t *testing.T) {
 	if len(calls) != 1 {
 		t.Fatalf("calls = %d", len(calls))
 	}
-	if calls[0].Workspace != workerWorkspace {
-		t.Fatalf("executor workspace = %q, want worker workspace %q", calls[0].Workspace, workerWorkspace)
+	wantWorkerWorkspace, err := filepath.EvalSymlinks(workerWorkspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls[0].Workspace != wantWorkerWorkspace {
+		t.Fatalf("executor workspace = %q, want worker workspace %q", calls[0].Workspace, wantWorkerWorkspace)
 	}
 	if calls[0].Workspace == coordinatorWorkspace {
 		t.Fatalf("coordinator workspace leaked to executor")

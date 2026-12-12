@@ -71,7 +71,6 @@ test("late workflow submission does not navigate after navigation invalidates th
     "#runWorkflowWorkspaceManual": { ...control("label"), hidden: true },
     "#runWorkflowWorkspaceId": control("input"),
     "#runWorkflowInput": control("textarea", "runWorkflowInput", '{"ok":true}'),
-    "#runWorkflowInputFields": control("fieldset"),
     "#runWorkflowInputError": control("span", "runWorkflowInputError"),
     "#runWorkflowStatus": control("p", "runWorkflowStatus"),
     "#runWorkflowPreflight": control("div", "runWorkflowPreflight"),

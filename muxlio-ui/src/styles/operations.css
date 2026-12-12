@@ -34,3 +34,22 @@
 @media(max-width:760px){.ops-compare-form,.ops-import-form,.ops-comparison-columns{grid-template-columns:1fr}.ops-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.ops-dialog{padding:18px}.ops-form .btn{justify-self:start}}
 @media(max-width:680px){.rail .nav{flex:1 1 100%;min-width:0;max-width:100%;overflow-x:auto;flex-wrap:nowrap}.rail .nav a{flex-shrink:0}}
 .ops-comparison-side .usage-column+.usage-column{border-left:none;border-top:1px solid var(--border)}
+
+/* System page: summary cards, workspace table, CLI guide, and add/remove modal. */
+.page-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end}
+.system-restart-status{display:block;margin:0 0 6px;line-height:1.6;overflow-wrap:anywhere}
+.system-restart-status:empty{display:none}
+.system-workspace-panel{margin-top:4px}
+.system-ws-aliases{display:block;font-size:11px;color:var(--muted);margin-top:2px;overflow-wrap:anywhere}
+.system-ws-path{font-size:11px!important}
+.system-ws-remove{font-size:12px}
+.system-ws-remove summary{cursor:pointer;color:var(--muted);list-style:none;padding:4px 0}
+.system-ws-remove summary::-webkit-details-marker{display:none}
+.system-ws-remove summary:hover{color:var(--red)}
+.system-ws-remove-body{display:flex;align-items:flex-start;gap:8px;margin-top:6px}
+.system-ws-remove-body pre{margin:0;flex:1;white-space:pre-wrap;overflow-wrap:anywhere;background:#0e1316;border:1px solid var(--border);border-radius:6px;padding:6px 10px;font:11px/1.5 var(--mono,ui-monospace,monospace);color:var(--ink)}
+.btn-xs{min-height:28px!important;padding:3px 8px!important;font-size:11px!important}
+.add-ws-output{margin-top:16px;display:grid;gap:10px}
+.add-ws-output .subtle{font-size:12px;line-height:1.6;margin:0}
+.add-ws-cmd-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:start}
+.add-ws-pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;background:#0e1316;border:1px solid var(--border);border-radius:8px;padding:10px;font:12px/1.55 var(--mono,ui-monospace,monospace);color:var(--ink)}

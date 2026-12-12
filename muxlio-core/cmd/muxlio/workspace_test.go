@@ -88,7 +88,7 @@ func TestWorkspaceListRemoteJSON(t *testing.T) {
 	}
 }
 
-func TestWorkspaceCatalogRequiresExplicitCredentialThroughServiceUI(t *testing.T) {
+func TestWorkspaceCatalogThroughServiceUIUsesAutomaticCredential(t *testing.T) {
 	store := state.New()
 	handler := serviceUI(api.WithAuth(api.NewRouter(store, &serverRunner{exec: api.NewCoordinator(store)}), "admin", "worker"), "", "admin")
 	for _, tc := range []struct {
@@ -101,7 +101,7 @@ func TestWorkspaceCatalogRequiresExplicitCredentialThroughServiceUI(t *testing.T
 		req.RemoteAddr = tc.peer
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, req)
-		if response.Code != http.StatusUnauthorized {
+		if response.Code != http.StatusOK {
 			t.Fatalf("credential-free request from %s: %d %s", tc.peer, response.Code, response.Body)
 		}
 		req.Header.Set("Authorization", "Bearer admin")
@@ -111,6 +111,30 @@ func TestWorkspaceCatalogRequiresExplicitCredentialThroughServiceUI(t *testing.T
 			t.Fatalf("administrator request from %s: %d %s", tc.peer, response.Code, response.Body)
 		}
 	}
+}
+
+func TestWorkspaceRemoveRejectsReservedDefault(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("MUXLIO_HOME", root)
+	t.Setenv("MUXLIO_CONFIG", "")
+	defaultDir := filepath.Join(root, "default-ws")
+	otherDir := filepath.Join(root, "other-ws")
+	for _, dir := range []string{defaultDir, otherDir} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(root, "config.json")
+	original := `{"workspaces":{"default":{"workerId":"local","path":` + jsonString(t, defaultDir) + `},"other":{"workerId":"local","path":` + jsonString(t, otherDir) + `}}}`
+	writeWorkspaceConfig(t, path, original)
+	out := workspaceCLI(t, 1, "workspace", "remove", "default")
+	if !strings.Contains(out, "reserved") {
+		t.Fatalf("remove default output = %q, want reserved-workspace rejection", out)
+	}
+	if !bytes.Equal(compactWorkspaceConfig(t, []byte(original)), compactWorkspaceConfig(t, readWorkspaceConfig(t, path))) {
+		t.Fatal("default workspace binding changed after rejected removal")
+	}
+	workspaceCLI(t, 0, "workspace", "remove", "other")
 }
 
 func workspaceCLI(t *testing.T, wantCode int, args ...string) string {

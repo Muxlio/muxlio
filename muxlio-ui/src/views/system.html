@@ -1,27 +1,18 @@
-<template data-view="system-panel">
-<section class="panel"><div class="panel-head"><div><h2>{{value0}}</h2><p class="subtle">{{value1}}</p></div>{{value2}}</div><div class="panel-body">{{value3}}</div></section>
-</template>
-
-<template data-view="system-definition-list">
-<dl class="kv">{{value0}}</dl>
-</template>
-
-<template data-view="system-check-row">
-<tr><td><code>{{value0}}</code></td><td>{{value1}}</td><td>{{value2}}</td><td>{{value3}}</td></tr>
-</template>
-
-<template data-view="system-env-override-row">
-<tr><td><code>{{value0}}</code></td><td><code>{{value1}}</code></td><td>{{value2}}</td></tr>
+<template data-view="system-workspace-panel">
+<div class="system-workspace-panel">
+<div class="section-head"><div><h2>Workspace bindings</h2><p>Operator-authorized identities and their observed owner state</p></div><button type="button" class="btn primary" id="addWorkspaceBtn">Add workspace</button></div>
+{{value0}}
+</div>
 </template>
 
 <template data-view="system-workspace-row">
-<tr><td><code>{{value0}}</code></td><td><code>{{value1}}</code></td><td><code>{{value2}}</code></td><td>{{value3}}</td></tr>
+<tr><td><code>{{value0}}</code>{{value6}}</td><td><code>{{value1}}</code></td><td><code class="system-ws-path">{{value2}}</code></td><td>{{value3}}</td><td>{{value4}}</td><td>{{value5}}</td></tr>
 </template>
 
-<template data-view="system-executor-row">
-<tr><td><code>{{value0}}</code></td><td>{{value1}}</td><td>{{value2}}</td><td>{{value3}}</td><td>{{value4}}</td></tr>
+<template data-view="system-workspace-aliases">
+<span class="system-ws-aliases">{{value0}}</span>
 </template>
 
-<template data-view="system-provenance-row">
-<tr><td><code>{{value0}}</code></td><td>{{value1}}</td></tr>
+<template data-view="system-workspace-remove">
+<details class="system-ws-remove"><summary>Remove</summary><div class="system-ws-remove-body"><pre>{{value0}}</pre><button type="button" class="btn ghost btn-xs" data-copy="{{value1}}">Copy</button></div></details>
 </template>

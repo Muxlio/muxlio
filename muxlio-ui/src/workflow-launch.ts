@@ -190,40 +190,20 @@ function workflowRunOption(value: string, label: string) {
   ]);
 }
 
-// Workspace preference logic lives in src/components/workspace-picker.ts
-// (preferredWorkspaceId). The dialog still uses the select/manual layout
-// defined in index.html so the existing HTML and tests are unchanged.
+// Workspace preference logic lives in src/components/workspace-picker.ts.
+// The workspace and environment profile fields are injected dynamically.
 
 const workflowRunDialog =
   document.querySelector<HTMLDialogElement>("#runWorkflowModal")!;
 const workflowRunVersion = workflowRunDialog.querySelector<HTMLSelectElement>(
   "#runWorkflowVersion",
 )!;
-const workflowRunEnvironmentProfile = workflowRunDialog.querySelector<HTMLSelectElement>("#runWorkflowEnvironmentProfile")!;
-const workflowRunWorkspace = workflowRunDialog.querySelector<HTMLSelectElement>(
-  "#runWorkflowWorkspace",
-)!;
-const workflowRunWorkspaceCatalog = workflowRunDialog.querySelector<HTMLElement>(
-  "#runWorkflowWorkspaceCatalog",
-)!;
-const workflowRunWorkspaceManual = workflowRunDialog.querySelector<HTMLElement>(
-  "#runWorkflowWorkspaceManual",
-)!;
-const workflowRunWorkspaceId = workflowRunDialog.querySelector<HTMLInputElement>(
-  "#runWorkflowWorkspaceId",
-)!;
-const workflowRunWorkspaceSearch =
-  workflowRunDialog.querySelector<HTMLInputElement>(
-    "#runWorkflowWorkspaceSearch",
-  );
-const workflowRunWorkspaceStatus =
-  workflowRunDialog.querySelector<HTMLElement>("#runWorkflowWorkspaceStatus");
-const workflowRunWorkspaceHelp =
-  workflowRunDialog.querySelector<HTMLElement>("#runWorkflowWorkspaceHelp");
+const workflowRunWorkspaceFieldEl =
+  workflowRunDialog.querySelector<HTMLElement>("#runWorkflowWorkspaceField")!;
+const workflowRunEnvProfileFieldEl =
+  workflowRunDialog.querySelector<HTMLElement>("#runWorkflowEnvProfileField")!;
 const workflowRunInput =
   workflowRunDialog.querySelector<HTMLTextAreaElement>("#runWorkflowInput")!;
-const workflowRunInputFields =
-  workflowRunDialog.querySelector<HTMLFieldSetElement>("#runWorkflowInputFields")!;
 const workflowRunInputJSON =
   workflowRunDialog.querySelector<HTMLDetailsElement>("#runWorkflowInputJSON")!;
 const workflowRunInputError = workflowRunDialog.querySelector<HTMLElement>(
@@ -261,7 +241,6 @@ let workflowRunCatalogRequest: AbortController | null = null;
 let workflowRunOpener: HTMLElement | null = null;
 const workflowRunKeys = new Map<string, string>();
 const workflowRunDrafts = new Map<string, string>();
-let workflowRunTextSchema: Record<string, any> | undefined;
 
 function declaredWorkflowInputDefaults(schema: unknown, root = true): unknown {
   if (typeof schema !== "object" || schema === null || Array.isArray(schema))
@@ -289,33 +268,6 @@ function declaredWorkflowInputDefaults(schema: unknown, root = true): unknown {
 function workflowInputIsDate(field: Record<string, any>) {
   return field.format === "date" ||
     (field.type === "string" && field.pattern === String.raw`^\d{4}-\d{2}-\d{2}$`);
-}
-
-function renderWorkflowTextFields() {
-  const schema = workflowRunTextSchema;
-  workflowRunInputFields.hidden = true;
-  if (!schema) return false;
-  const input = JSON.parse(parseWorkflowRunInput(workflowRunInput.value).raw ?? "null");
-  if (!input || typeof input !== "object" || Array.isArray(input) ||
-      Object.entries(input).some(([key, value]) =>
-        !Object.hasOwn(schema.properties, key) || typeof value !== "string"
-      )) return false;
-
-  workflowRunInputFields.querySelector("div")!.innerHTML = Object.entries(
-    schema.properties as Record<string, any>,
-  ).map(([name, field]) =>
-    renderViewTemplate("workspace/run-workflow-text-input", [
-      esc(field.title || name),
-      schema.required?.includes(name) ? " (required)" : " (optional)",
-      esc(name),
-      workflowInputIsDate(field) ? "date" : "text",
-      esc(Object.hasOwn(input, name) ? input[name] : ""),
-      field.description ? "" : " hidden",
-      esc(field.description),
-    ])
-  ).join("");
-  workflowRunInputFields.hidden = false;
-  return true;
 }
 
 function workflowInputFieldGuide(
@@ -378,9 +330,6 @@ async function loadWorkflowRunInput() {
   const digest = workflowRunVersion.value;
   const draft = workflowRunDrafts.get(digest);
   workflowRunInput.value = draft ?? "{}";
-  workflowRunTextSchema = undefined;
-  workflowRunInputFields.hidden = true;
-  workflowRunInputJSON.open = true;
   workflowRunInputGuide.hidden = true;
   workflowRunInputSchema.hidden = true;
   workflowRunInputSchema.open = false;
@@ -409,19 +358,7 @@ async function loadWorkflowRunInput() {
         plan.stringify(inputSchema);
       workflowRunInputSchema.hidden = false;
     }
-    const properties: Record<string, any> = inputSchema?.properties ?? {};
-    const fields = Object.values(properties);
-    if (inputSchema?.type === "object" && inputSchema.additionalProperties === false &&
-        fields.length && fields.every(field => field?.type === "string" &&
-          !field.enum && !Object.hasOwn(field, "const"))) {
-      workflowRunTextSchema = inputSchema;
-    }
-    if (renderWorkflowTextFields()) {
-      workflowRunInputJSON.open = false;
-      workflowRunInputHelp.textContent = "";
-    } else {
-      showWorkflowInputGuide(inputSchema, plan.stringify);
-    }
+    showWorkflowInputGuide(inputSchema, plan.stringify);
   } catch {
     if (workflowRunInputRequest !== request) return;
     workflowRunInputHelp.textContent = "Input schema unavailable. You can enter JSON manually.";
@@ -440,9 +377,11 @@ function setWorkflowRunStatus(message: string, error = false) {
 }
 
 function selectedWorkflowRunWorkspace() {
-  return workflowRunWorkspaceManual.hidden
-    ? workflowRunWorkspace.value
-    : workflowRunWorkspaceId.value.trim();
+  const el = workflowRunDialog.querySelector<
+    HTMLSelectElement | HTMLInputElement
+  >("[name='workspaceId']");
+  if (!el) return "";
+  return el.tagName === "SELECT" ? el.value : el.value.trim();
 }
 
 function syncWorkflowRunControls() {
@@ -451,12 +390,11 @@ function syncWorkflowRunControls() {
   workflowRunInput.setAttribute("aria-invalid", String(!!error));
   const busy = workflowRunBusy !== null;
   workflowRunVersion.disabled = busy;
-  workflowRunWorkspace.disabled =
-    busy || workflowRunCatalogLoading;
-  workflowRunEnvironmentProfile.disabled = busy || workflowRunCatalogLoading;
-  workflowRunWorkspaceId.readOnly = busy;
+  const wsSelect = workflowRunDialog.querySelector<HTMLSelectElement>("[name='workspaceId']");
+  if (wsSelect) wsSelect.disabled = busy || workflowRunCatalogLoading;
+  const envSelect = workflowRunDialog.querySelector<HTMLSelectElement>("[name='environmentProfile']");
+  if (envSelect) envSelect.disabled = busy || workflowRunCatalogLoading;
   workflowRunInput.readOnly = busy;
-  workflowRunInputFields.disabled = busy;
   const ready =
     !!workflowRunVersion.value &&
     !workflowRunCatalogLoading &&
@@ -523,20 +461,20 @@ async function openWorkflowRunModal(
     .join("");
   if (selectedDigest) workflowRunVersion.value = selectedDigest;
   workflowRunCatalogLoading = true;
-  workflowRunWorkspaceCatalog.hidden = false;
-  workflowRunWorkspaceManual.hidden = true;
-  workflowRunWorkspaceId.value = "";
-  if (workflowRunWorkspaceSearch) {
-    workflowRunWorkspaceSearch.value = "";
-    workflowRunWorkspaceSearch.hidden = true;
-    workflowRunWorkspaceSearch.oninput = null;
-  }
-  if (workflowRunWorkspaceStatus) {
-    workflowRunWorkspaceStatus.textContent = "";
-    workflowRunWorkspaceStatus.hidden = true;
-  }
-  workflowRunWorkspace.innerHTML = workflowRunOption("", "Loading workspaces…");
-  workflowRunEnvironmentProfile.innerHTML = workflowRunOption("", "Loading profiles…");
+  workflowRunWorkspaceFieldEl.innerHTML = renderComponent("workspace-picker", {
+    label: "Workspace",
+    name: "workspaceId",
+    ariaLabel: "Authorized workspace",
+    preferred: "",
+    options: componentBody(workflowRunOption("", "Loading workspaces…")),
+    statusHidden: componentBody(" hidden"),
+    status: "",
+  });
+  const loadingWs = workflowRunWorkspaceFieldEl.querySelector<HTMLSelectElement>(
+    "[name='workspaceId']",
+  );
+  if (loadingWs) loadingWs.disabled = true;
+  workflowRunEnvProfileFieldEl.innerHTML = "";
   workflowRunDrafts.clear();
   resetWorkflowRunPreflight();
   setWorkflowRunStatus("");
@@ -549,72 +487,39 @@ async function openWorkflowRunModal(
     typeof AbortSignal.any === "function"
       ? AbortSignal.any([catalogController.signal, timeout])
       : catalogController.signal;
-  void (async () => {
-    try {
-      const response = await uiFetch("/v1/environment-profiles", {
-        signal: catalogSignal,
-      });
-      if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
-      const catalog = await response.json();
-      if (session !== workflowRunSession) return;
-      const profiles = Array.isArray(catalog.profiles) ? catalog.profiles : [];
-      workflowRunEnvironmentProfile.innerHTML =
-        workflowRunOption("", profiles.length ? "Use workflow or server default" : "No environment profiles are configured; the workflow or server default will be used.") +
-        profiles.map((profile: any) => workflowRunOption(String(profile.name), `${profile.name} · ${profile.runtime} · ${profile.activeCount}/${profile.maxConcurrent} active`)).join("");
-    } catch (error) {
-      if ((error as Error).name === "AbortError" || session !== workflowRunSession) return;
-      const status = (error as { status?: number }).status;
-      workflowRunEnvironmentProfile.innerHTML = workflowRunOption(
-        "",
-        status === 401 || status === 403
-          ? "Profile list is not accessible with the current credential."
-          : "Profile catalog unavailable; the workflow or server default will be used.",
-      );
-    }
-  })();
-  try {
-    const result = await fetchWorkspaceCatalog(catalogSignal);
-    if (session !== workflowRunSession) return;
-    if (result.kind === "ok") {
-      workflowRunWorkspace.innerHTML = renderWorkspaceOptions(result.workspaces);
-      const preferred = preferredWorkspaceId(result.workspaces);
-      if (preferred) workflowRunWorkspace.value = preferred;
-      if (workflowRunWorkspaceSearch) {
-        workflowRunWorkspaceSearch.hidden = false;
-        bindWorkspaceSearch(
-          workflowRunWorkspace,
-          workflowRunWorkspaceSearch,
-          workflowRunWorkspaceStatus,
-          result.workspaces,
-        );
+  const [catalogResult, envProfiles] = await Promise.all([
+    fetchWorkspaceCatalog(catalogSignal).catch(
+      (): WorkspaceCatalogResult => ({ kind: "unavailable", message: "" }),
+    ),
+    (async () => {
+      try {
+        const response = await uiFetch("/v1/environment-profiles", { signal: catalogSignal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return await response.json();
+      } catch {
+        return null;
       }
-    } else if (result.kind === "empty") {
-      workflowRunWorkspace.innerHTML = renderWorkspaceOptions([]);
-      if (workflowRunWorkspaceStatus) {
-        workflowRunWorkspaceStatus.textContent =
-          "No workspaces are configured in the catalog. The workflow or server default will be used.";
-        workflowRunWorkspaceStatus.hidden = false;
-      }
-    } else {
-      // Unauthorized or temporarily unavailable: fall back to manual entry.
-      workflowRunWorkspaceCatalog.hidden = true;
-      workflowRunWorkspaceManual.hidden = false;
-      if (workflowRunWorkspaceHelp) {
-        workflowRunWorkspaceHelp.textContent =
-          result.kind === "unauthorized"
-            ? "Workspace list is not accessible with the current credential."
-            : "Workspace list is temporarily unavailable. Enter a workspace ID if needed.";
-      }
-    }
-  } catch {
-    if (session !== workflowRunSession) return;
-    workflowRunWorkspaceCatalog.hidden = true;
-    workflowRunWorkspaceManual.hidden = false;
-    if (workflowRunWorkspaceHelp) {
-      workflowRunWorkspaceHelp.textContent =
-        "Workspace list is temporarily unavailable. Enter a workspace ID if needed.";
-    }
-  }
+    })(),
+  ]);
+  if (session !== workflowRunSession) return;
+  // Workspace field
+  workflowRunWorkspaceFieldEl.innerHTML = renderWorkspacePickerField(catalogResult, {
+    name: "workspaceId",
+    preferred: catalogResult.kind === "ok" ? preferredWorkspaceId(catalogResult.workspaces) : "",
+  });
+  initWorkspacePicker(workflowRunDialog, "workspaceId");
+  const workspaceField = workflowRunDialog.querySelector<
+    HTMLSelectElement | HTMLInputElement
+  >("[name='workspaceId']");
+  workspaceField?.addEventListener("change", workflowRunEdited);
+  workspaceField?.addEventListener("input", workflowRunEdited);
+  // Environment profile field
+  const profiles: any[] = Array.isArray(envProfiles?.profiles) ? envProfiles.profiles : [];
+  const profileOptions = renderViewTemplate("shared/select-option", ["", "Use workflow or server default"]) +
+    profiles.map((p: any) => renderViewTemplate("shared/select-option", [esc(p.name), esc(`${p.name} · ${p.runtime}`)])).join("");
+  workflowRunEnvProfileFieldEl.innerHTML = renderViewTemplate("operations-hub/schedule-environment-profile-select", [viewValue(profileOptions)]);
+  workflowRunDialog.querySelector<HTMLSelectElement>("[name='environmentProfile']")
+    ?.addEventListener("change", workflowRunEdited);
   if (workflowRunCatalogRequest === catalogController) {
     workflowRunCatalogRequest = null;
   }
@@ -626,7 +531,6 @@ function workflowRunRequestError(error, step: "preflight" | "start") {
   if (error.status === 410 || error.status === 404) {
     workflowRunVersion.selectedOptions[0].disabled = true;
     workflowRunVersion.selectedIndex = -1;
-    workflowRunInputFields.hidden = true;
     workflowRunInputGuide.hidden = true;
     workflowRunInputSchema.hidden = true;
     workflowRunInputHelp.textContent = "";
@@ -658,7 +562,7 @@ async function runWorkflowPreflight() {
   const session = workflowRunSession;
   const digest = JSON.stringify(workflowRunVersion.value);
   const workspace = JSON.stringify(selectedWorkflowRunWorkspace());
-  const environmentProfile = workflowRunEnvironmentProfile.value;
+  const environmentProfile = workflowRunDialog.querySelector<HTMLSelectElement>("[name='environmentProfile']")?.value || "";
   const environment = environmentProfile
     ? `,"environmentProfile":${JSON.stringify(environmentProfile)}`
     : "";
@@ -699,7 +603,7 @@ async function submitWorkflowRun() {
   const { raw } = parseWorkflowRunInput(workflowRunInput.value);
   const digest = JSON.stringify(workflowRunVersion.value);
   const workspace = JSON.stringify(selectedWorkflowRunWorkspace());
-  const environmentProfile = workflowRunEnvironmentProfile.value;
+  const environmentProfile = workflowRunDialog.querySelector<HTMLSelectElement>("[name='environmentProfile']")?.value || "";
   const environment = environmentProfile
     ? `,"environmentProfile":${JSON.stringify(environmentProfile)}`
     : "";
@@ -753,21 +657,7 @@ workflowRunVersion.addEventListener("change", () => {
   void loadWorkflowRunInput();
   workflowRunEdited();
 });
-workflowRunWorkspace.addEventListener("change", workflowRunEdited);
-workflowRunEnvironmentProfile.addEventListener("change", workflowRunEdited);
-workflowRunWorkspaceId.addEventListener("input", workflowRunEdited);
-workflowRunInputFields.addEventListener("input", event => {
-  const field = event.target as HTMLInputElement;
-  const input = JSON.parse(workflowRunInput.value);
-  if (field.value === "") delete input[field.name];
-  else Object.defineProperty(input, field.name, {
-    value: field.value, enumerable: true, configurable: true, writable: true,
-  });
-  workflowRunInput.value = JSON.stringify(input, null, 2);
-  saveWorkflowRunInput();
-});
 workflowRunInput.addEventListener("input", () => {
-  renderWorkflowTextFields();
   saveWorkflowRunInput();
 });
 workflowRunPreflightButton.addEventListener("click", runWorkflowPreflight);

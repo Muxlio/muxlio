@@ -76,7 +76,7 @@ func TestWorkspaceRunErrorsKeepLocalPathsPrivate(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	privatePath := filepath.Join(t.TempDir(), "private checkout")
 	c := api.NewCoordinator(store)
-	c.Workspace = privatePath
+	c.Workspaces = workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: privatePath}}
 	r := &serverRunner{store: store, exec: c, engines: map[string]*plan.Engine{}, workers: map[string]chan struct{}{}, ctx: ctx}
 	t.Cleanup(func() { cancel(); r.wg.Wait(); store.Close() })
 	router := api.NewRouter(store, r)

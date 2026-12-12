@@ -16,7 +16,7 @@ import (
 func TestInitCommandAuthorizationPreservesExecutorConfiguration(t *testing.T) {
 	root, ws := t.TempDir(), t.TempDir()
 	path := filepath.Join(root, "config.json")
-	initial := map[string]any{"workspace": ws, "executors": map[string]any{
+	initial := map[string]any{"workspaces": map[string]any{"default": map[string]any{"workerId": "local", "path": ws}}, "executors": map[string]any{
 		"command":      map[string]any{"allow": false, "env": map[string]string{"EXAMPLE": "value"}, "timeoutSeconds": 120},
 		"generic/task": map[string]any{"allow": false},
 	}}

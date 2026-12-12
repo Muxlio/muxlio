@@ -444,7 +444,7 @@ without baggage. Content capture is not enabled by any Muxlio setting.
 
 ## Workers
 
-- **Local worker (service)** — `muxlio service start` registers an outbound worker (`worker-id` `local`) that executes steps in `config.json` `workspace` using adapters from `adapters` (default `~/.muxlio/libexec/muxlio/adapters`). Only capabilities listed in `config.json` are advertised, even if more adapters exist on disk.
+- **Local worker (service)** — `muxlio service start` registers an outbound worker (`worker-id` `local`) that executes steps in the bindings configured under `config.json` `workspaces` using adapters from `adapters` (default `~/.muxlio/libexec/muxlio/adapters`). Only capabilities listed in `config.json` are advertised, even if more adapters exist on disk.
 - **Remote worker** — On another machine, connect with explicit identity and optional capacity:
 
 ```sh
@@ -762,7 +762,7 @@ The coordinator reads `~/.muxlio/config.json` (override with `--config PATH` or 
 
 | Field | Description |
 |-------|-------------|
-| `workspace` | Authorized execution workspace (absolute path; required for service start) |
+| `workspaces` | Operator-authorized workspace bindings map (`{ "<id>": { "workerId", "path", "aliases"?, "digest"? } }`; at least one binding required for service start) |
 | `capabilities` | Executor capabilities the local worker advertises (defaults created by `muxlio init` list the bundled capabilities; edit to restrict them) |
 | `attemptTimeoutSeconds` | Per-attempt timeout (default 600) |
 | `workerEnv` | Shared native executor environment; saved by init and overridden by per-executor `env` |

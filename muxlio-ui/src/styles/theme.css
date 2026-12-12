@@ -493,9 +493,6 @@ tbody tr:hover {
 }
 
 /* Static shell details, kept out of document markup. */
-.nav-library-label {
-  margin-top: 18px;
-}
 .stream-heading {
   margin-top: 28px;
 }

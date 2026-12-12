@@ -101,6 +101,25 @@ interface RuntimeConfigWorkspaceSummary {
   digestConfigured: boolean;
   digest?: string;
 }
+interface WorkspaceCatalogEntry {
+  workspaceId: string;
+  workerId?: string;
+  ownerWorker?: string;
+  aliases?: string[];
+  aliasesOmitted?: number;
+  digestConfigured?: boolean;
+  digest?: string;
+  ownerConnected?: boolean;
+  status: string;
+}
+interface WorkspaceCatalogPage {
+  workspaces: WorkspaceCatalogEntry[];
+  observedAt: string;
+  offset?: number;
+  nextOffset?: number;
+  hasMore?: boolean;
+  limit?: number;
+}
 interface RuntimeConfigExecutorSummary {
   name: string;
   allow?: boolean;
@@ -133,7 +152,6 @@ interface RuntimeConfigEffective {
   agentHome?: string;
   adaptersDir?: string;
   uiDir?: string;
-  workspace?: string;
   workspaces: RuntimeConfigWorkspaceSummary[];
   capabilities: string[];
   workerCapacity: number;

@@ -68,7 +68,6 @@ type Coordinator struct {
 	EnvironmentManager   *environments.Manager
 	ProtectedProfiles    map[string]workers.ProtectedProfile
 	LiveAuthorityChecker func(string, *state.ExecutionAuthority) (*state.ExecutionAuthority, string, error)
-	Workspace            string
 	Context              context.Context
 	store                dispatchStore
 	Artifacts            artifacts.Driver

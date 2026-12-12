@@ -116,12 +116,14 @@ func readInitWorkspace(t *testing.T, root string) string {
 		t.Fatal(err)
 	}
 	var config struct {
-		Workspace string `json:"workspace"`
+		Workspaces map[string]struct {
+			Path string `json:"path"`
+		} `json:"workspaces"`
 	}
 	if err := json.Unmarshal(raw, &config); err != nil {
 		t.Fatal(err)
 	}
-	return config.Workspace
+	return config.Workspaces[defaultWorkspaceID].Path
 }
 
 func TestInitCLIHonorsExplicitWorkspaceAndPreservesItOnRepeat(t *testing.T) {

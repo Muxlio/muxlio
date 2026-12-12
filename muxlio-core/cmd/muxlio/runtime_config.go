@@ -34,7 +34,6 @@ type runtimeConfigInit struct {
 	GrantsCount      int
 	TLSCert          string
 	TLSKey           string
-	Workspace        string
 	Workspaces       workers.WorkspaceRegistry
 	Store            *sqlite.Store
 }
@@ -423,7 +422,6 @@ func projectEffectiveConfig(c serviceConfig, init runtimeConfigInit) api.Runtime
 		AgentHome:                  c.AgentHome,
 		AdaptersDir:                c.Adapters,
 		UIDir:                      c.UI,
-		Workspace:                  c.Workspace,
 		Workspaces:                 projectWorkspaces(c.Workspaces),
 		Capabilities:               nonNilStrings(c.Capabilities),
 		WorkerCapacity:             c.WorkerCapacity,
@@ -463,7 +461,6 @@ func projectStandaloneEffectiveConfig(init runtimeConfigInit) api.RuntimeConfigE
 	return api.RuntimeConfigEffective{
 		Addr:                   init.Addr,
 		RuntimeDir:             init.DataDir,
-		Workspace:              init.Workspace,
 		Workspaces:             projectWorkspaces(init.Workspaces),
 		Capabilities:           []string{},
 		EffectiveAttemptTimeout: "default",
@@ -626,9 +623,6 @@ func compareServiceConfigs(active, candidate serviceConfig, activeTokenDigest [3
 	if active.UI != candidate.UI {
 		changed = append(changed, "uiDir")
 	}
-	if active.Workspace != candidate.Workspace {
-		changed = append(changed, "workspace")
-	}
 	if !jsonEqual(active.Workspaces, candidate.Workspaces) {
 		changed = append(changed, "workspaces")
 	}
@@ -699,7 +693,6 @@ func detectStandaloneEnvOverrides() []api.RuntimeConfigEnvOverride {
 		field  string
 	}{
 		{"MUXLIO_HOME", "runtimeDir"},
-		{"MUXLIO_WORKSPACE", "workspace"},
 		{"MUXLIO_TLS_CERT", "tls"},
 		{"MUXLIO_TLS_KEY", "tls"},
 		{"MUXLIO_TOKEN", "auth.token"},
@@ -723,9 +716,6 @@ func standaloneFieldProvenance(eff api.RuntimeConfigEffective) map[string]string
 	}
 	if os.Getenv("MUXLIO_HOME") != "" {
 		prov["runtimeDir"] = "env:MUXLIO_HOME"
-	}
-	if eff.Workspace != "" && os.Getenv("MUXLIO_WORKSPACE") != "" {
-		prov["workspace"] = "env:MUXLIO_WORKSPACE"
 	}
 	if os.Getenv("MUXLIO_TLS_CERT") != "" || os.Getenv("MUXLIO_TLS_KEY") != "" {
 		prov["tls"] = "env:MUXLIO_TLS"

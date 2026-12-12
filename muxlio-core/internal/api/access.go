@@ -54,8 +54,17 @@ func (g AccessGrant) authorize(r *http.Request) bool {
 	if !g.active() {
 		return false
 	}
-	if r.Method == http.MethodGet && r.URL.Path == workspaceCatalogPath {
-		return g.RunID == "" && g.WorkerID == "" && g.permits(workspaceCatalogPermission)
+	if r.URL.Path == workspaceCatalogPath {
+		if r.Method == http.MethodGet {
+			return g.RunID == "" && g.WorkerID == "" && (g.permits(workspaceCatalogPermission) || g.permits(workspaceAdminPermission))
+		}
+		if r.Method == http.MethodPost {
+			return g.RunID == "" && g.WorkerID == "" && g.permits(workspaceAdminPermission)
+		}
+		return false
+	}
+	if strings.HasPrefix(r.URL.Path, workspaceCatalogPrefix) {
+		return r.Method == http.MethodDelete && g.RunID == "" && g.WorkerID == "" && g.permits(workspaceAdminPermission)
 	}
 	if r.Method == http.MethodPost && (r.URL.Path == "/v1/runs" || r.URL.Path == "/v1/runs/preflight") {
 		return g.permits("submit")

@@ -53,7 +53,12 @@ mkdir -p "$HOME/.muxlio/logs" "$HOME/.muxlio/workspaces/overnight"
 chmod 700 "$HOME/.muxlio" "$HOME/.muxlio/logs"
 cat > "$HOME/.muxlio/config.json" <<EOF
 {
-  "workspace": "$HOME/.muxlio/workspaces/overnight",
+  "workspaces": {
+    "default": {
+      "workerId": "local",
+      "path": "$HOME/.muxlio/workspaces/overnight"
+    }
+  },
   "capabilities": ["agent/a2a", "agent/acp", "agent/antigravity", "agent/claude", "agent/codex", "agent/cursor", "agent/kiro", "command"],
   "attemptTimeoutSeconds": 600,
   "shutdownGracePeriodSeconds": 10,
@@ -254,6 +259,16 @@ Standalone `server start` accepts its workspace through `MUXLIO_WORKSPACE` and
 enforces the configured API authentication. Fake standalone runs require no workspace or provider
 authentication.
 
+**Default workspace**: when no workspace is configured and `MUXLIO_WORKSPACE` is
+not set, the service automatically creates and registers the platform temp
+directory (`/private/tmp/muxlio` on macOS, `/tmp/muxlio` on Linux) as the
+reserved `muxlio` workspace bound to the local worker. This workspace is always
+present and **cannot be removed** via the API or CLI. The directory is cleared
+on reboot; set `MUXLIO_WORKSPACE` or configure `workspaces` explicitly when
+persistence is needed. The reserved workspace ID is `muxlio`; use that in
+`workspaceId` when submitting runs that should execute in the shared temp
+directory.
+
 ## Workspace catalog API
 
 Use authenticated `GET /v1/workspaces` to discover operator-configured
@@ -290,8 +305,7 @@ record. The default page size is 50 and the maximum is 200. A response size
 limit can shorten alias-heavy pages. If a binding's aliases exceed the budget
 for one record, `aliasesOmitted` gives the number omitted and the canonical
 ID remains available. When `hasMore` is true, use `nextOffset` for the next
-request. An empty catalog returns `"workspaces": []`. The legacy
-single-workspace setting appears as `default` when it supplies the active binding.
+request. An empty catalog returns `"workspaces": []`.
 Each record includes `digest` when the operator has pinned a prepared revision.
 
 Each page reflects the coordinator's heartbeat evidence at `observedAt`.

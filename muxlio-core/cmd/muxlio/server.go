@@ -41,6 +41,7 @@ type serverRunner struct {
 	authorityChecker func(callerID string, pinned *state.ExecutionAuthority) (*state.ExecutionAuthority, string, error)
 	health           *subsystemhealth.Tracker
 	runtimeConfig    *runtimeConfigInspector
+	configPath       string
 	mu               sync.Mutex
 	draining         bool
 	engines          map[string]*plan.Engine
@@ -782,10 +783,20 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		cp := cloneServiceConfig(*config)
 		rawConfigCopy = &cp
 		coordinator.Workspaces = config.Workspaces
-		coordinator.Workspace = config.Workspace
-	} else {
-		coordinator.Workspace = os.Getenv("MUXLIO_WORKSPACE")
+	} else if ws := os.Getenv("MUXLIO_WORKSPACE"); ws != "" {
+		coordinator.Workspaces = workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: ws}}
 	}
+	// Always ensure the reserved "muxlio" workspace exists at the well-known
+	// temporary path. It is created if missing and cannot be removed at runtime.
+	wsPath := defaultWorkspacePath()
+	if err := os.MkdirAll(wsPath, 0o700); err != nil {
+		fmt.Fprintf(os.Stderr, "error: could not create muxlio workspace %s: %v\n", wsPath, err)
+		return 2
+	}
+	if coordinator.Workspaces == nil {
+		coordinator.Workspaces = workers.WorkspaceRegistry{}
+	}
+	coordinator.Workspaces[defaultWorkspaceID] = workers.WorkspaceBinding{WorkerID: "local", Path: wsPath}
 	// Pin local authority once at startup. A configured symlink must never
 	// retarget an existing identity when the next client submits a run.
 	localBindings, err := coordinator.Workspaces.LocalBindings("local")
@@ -801,20 +812,16 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		pinnedBindings[id] = binding
 	}
 	coordinator.Workspaces = pinnedBindings
-	if coordinator.Workspace != "" && len(pinnedBindings) == 0 {
-		coordinator.Workspace, err = workers.CanonicalWorkspace(coordinator.Workspace)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: workspace configuration: %v\n", err)
-			return 2
-		}
-	}
 	if config != nil {
-		config.Workspaces, config.Workspace = pinnedBindings, coordinator.Workspace
+		config.Workspaces = pinnedBindings
 		coordinator.EnvironmentProfiles = config.EnvironmentProfiles
 		coordinator.ProtectedProfiles = config.ProtectedProfiles
 	}
 	coordinator.Artifacts = artifactDriver
 	runner := &serverRunner{store: store, exec: coordinator, artifacts: artifactDriver, health: subsystemhealth.NewTracker(), engines: make(map[string]*plan.Engine), workers: make(map[string]chan struct{}), admissionCtx: admissionCtx, ctx: execCtx}
+	if config != nil {
+		runner.configPath = config.configPath
+	}
 	coordinator.EnvironmentManager = &environments.Manager{
 		Store:             store,
 		Provider:          &environments.SBXProvider{},
@@ -977,7 +984,6 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		GrantsCount:     len(grants),
 		TLSCert:         tlsCert,
 		TLSKey:          tlsKey,
-		Workspace:       coordinator.Workspace,
 		Workspaces:      coordinator.Workspaces,
 		Store:           store,
 	})
@@ -1073,7 +1079,6 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		executor := workers.NewScriptExecutor(config.Adapters, filepath.Join(dataDir, "work"))
 		executor.Context = context.Background()
 		executor.Workspaces = config.Workspaces
-		executor.Workspace = config.Workspace
 		executor.AgentHome = config.AgentHome
 		executor.Executors = config.Executors
 		executor.WorkerEnv = config.WorkerEnv
@@ -1108,7 +1113,7 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 				if workerCtx.Err() != nil || admissionCtx.Err() != nil {
 					return
 				}
-				err := workers.RunRemoteWorker(workerCtx, workers.RemoteWorkerConfig{CoordinatorURL: workerURL, WorkerID: "local", Labels: isolationLabels, Capacity: config.WorkerCapacity, CapacityLimit: func() int { return config.WorkerCapacity }, Capabilities: caps, Token: workerToken, RequireDurableReceipts: true, ReceiptHealth: runner.health, OnRegistered: func() { runner.health.RecordSuccess("local_worker", nil) }, WorkBase: filepath.Join(dataDir, "work"), Workspace: config.Workspace, Workspaces: config.Workspaces, ShutdownGracePeriod: drainDeadline, ForceStop: forceWorker}, executor)
+				err := workers.RunRemoteWorker(workerCtx, workers.RemoteWorkerConfig{CoordinatorURL: workerURL, WorkerID: "local", Labels: isolationLabels, Capacity: config.WorkerCapacity, CapacityLimit: func() int { return config.WorkerCapacity }, Capabilities: caps, Token: workerToken, RequireDurableReceipts: true, ReceiptHealth: runner.health, OnRegistered: func() { runner.health.RecordSuccess("local_worker", nil) }, WorkBase: filepath.Join(dataDir, "work"), Workspaces: config.Workspaces, ShutdownGracePeriod: drainDeadline, ForceStop: forceWorker}, executor)
 				if err == nil || workerCtx.Err() != nil || admissionCtx.Err() != nil {
 					workerUnsafe = workerUnsafe || errors.Is(err, workers.ErrUndurableCompletion)
 					return
@@ -1365,6 +1370,60 @@ func (r *serverRunner) ListWorkspaces(offset, limit int) (api.WorkspaceCatalogPa
 		return c.ListWorkspaces(offset, limit)
 	}
 	return api.WorkspaceCatalogPage{}, errors.New("workspace catalog requires a coordinator")
+}
+
+func (r *serverRunner) AddWorkspace(req api.WorkspaceCreateRequest) (api.WorkspaceCatalogEntry, error) {
+	c, ok := r.exec.(*api.Coordinator)
+	if !ok {
+		return api.WorkspaceCatalogEntry{}, api.WorkspaceHTTPError{Status: http.StatusServiceUnavailable, Code: api.CodeStoreError, Message: "workspace management requires a coordinator"}
+	}
+	if r.configPath == "" {
+		return api.WorkspaceCatalogEntry{}, api.WorkspaceHTTPError{Status: http.StatusServiceUnavailable, Code: api.CodeStoreError, Message: "workspace management requires a config file"}
+	}
+	workerID := req.WorkerID
+	if workerID == "" {
+		workerID = "local"
+	}
+	binding := workers.WorkspaceBinding{
+		WorkerID: workerID,
+		Path:     req.Path,
+		Aliases:  req.Aliases,
+		Digest:   req.Digest,
+	}
+	saved, err := addWorkspaceQuiet(r.configPath, true, req.ID, binding)
+	if err != nil {
+		return api.WorkspaceCatalogEntry{}, err
+	}
+	c.BindDynamicWorkspace(req.ID, saved)
+	status := "owner_offline"
+	if saved.WorkerID == "local" {
+		status = "configured"
+	}
+	return api.WorkspaceCatalogEntry{
+		WorkspaceID:      req.ID,
+		Aliases:          saved.Aliases,
+		WorkerID:         saved.WorkerID,
+		DigestConfigured: saved.Digest != "",
+		Digest:           saved.Digest,
+		OwnerConnected:   false,
+		Status:           status,
+	}, nil
+}
+
+func (r *serverRunner) RemoveWorkspace(id string) (string, error) {
+	c, ok := r.exec.(*api.Coordinator)
+	if !ok {
+		return "", api.WorkspaceHTTPError{Status: http.StatusServiceUnavailable, Code: api.CodeStoreError, Message: "workspace management requires a coordinator"}
+	}
+	if r.configPath == "" {
+		return "", api.WorkspaceHTTPError{Status: http.StatusServiceUnavailable, Code: api.CodeStoreError, Message: "workspace management requires a config file"}
+	}
+	removedID, err := removeWorkspaceQuiet(r.configPath, true, id)
+	if err != nil {
+		return "", err
+	}
+	c.RemoveWorkspaceBinding(removedID)
+	return removedID, nil
 }
 
 // admissionError is called with the runner lock held.

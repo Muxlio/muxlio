@@ -227,7 +227,7 @@ func WithAuth(handler http.Handler, clientToken, workerToken string, grants ...A
 			}
 		}
 
-		if clientToken == "" && workerToken == "" && len(grants) == 0 && loopback && LocalCredentialRequest(r) && tok == "" && r.URL.Path != workspaceCatalogPath {
+		if clientToken == "" && workerToken == "" && len(grants) == 0 && loopback && LocalCredentialRequest(r) && tok == "" {
 			downstream.ServeHTTP(w, withCaller(r, Caller{ID: "local-operator", IsAdmin: true}))
 			return
 		}
@@ -267,9 +267,9 @@ func WithAuth(handler http.Handler, clientToken, workerToken string, grants ...A
 }
 
 // WithLocalNetworkOperatorCredential supplies the service UI's automatic
-// operator credential only for routes that allow implicit operator access.
+// operator credential to local-network requests that carry no credential.
 func WithLocalNetworkOperatorCredential(r *http.Request, token string) *http.Request {
-	if r.URL.Path == workspaceCatalogPath || token == "" || len(r.Header.Values("Authorization")) != 0 || !LocalNetworkCredentialRequest(r) {
+	if token == "" || len(r.Header.Values("Authorization")) != 0 || !LocalNetworkCredentialRequest(r) {
 		return r
 	}
 	r = r.Clone(r.Context())

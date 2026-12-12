@@ -33,21 +33,29 @@ func (c *Coordinator) UnbindDynamicWorkspace(id string) {
 	delete(c.dynamicWorkspaces, id)
 }
 
+func (c *Coordinator) RemoveWorkspaceBinding(id string) {
+	c.dynamicWsMu.Lock()
+	defer c.dynamicWsMu.Unlock()
+	delete(c.dynamicWorkspaces, id)
+	if _, exists := c.Workspaces[id]; exists {
+		next := make(workers.WorkspaceRegistry, len(c.Workspaces)-1)
+		for k, v := range c.Workspaces {
+			if k != id {
+				next[k] = v
+			}
+		}
+		c.Workspaces = next
+	}
+}
+
 func (c *Coordinator) ResolveHostWorkspaceSource(workspaceID string) (string, string, error) {
 	c.dynamicWsMu.RLock()
 	base := c.Workspaces
-	ws := c.Workspace
 	c.dynamicWsMu.RUnlock()
-	var reg workers.WorkspaceRegistry
-	if len(base) != 0 {
-		reg = base
-	} else if ws != "" {
-		reg = workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: ws}}
-	}
-	if len(reg) == 0 {
+	if len(base) == 0 {
 		return "", "", fmt.Errorf("workspace %q is not configured", workspaceID)
 	}
-	canon, binding, err := reg.Resolve(workspaceID)
+	canon, binding, err := base.Resolve(workspaceID)
 	if err != nil {
 		return "", "", err
 	}
@@ -55,16 +63,13 @@ func (c *Coordinator) ResolveHostWorkspaceSource(workspaceID string) (string, st
 }
 
 func (c *Coordinator) workspaceRegistry() workers.WorkspaceRegistry {
+	// Read both the base registry and the dynamic overlay under one lock so
+	// RemoveWorkspaceBinding cannot replace c.Workspaces between the two reads.
 	c.dynamicWsMu.RLock()
+	base := c.Workspaces
 	dyn := c.dynamicWorkspaces
 	c.dynamicWsMu.RUnlock()
 
-	var base workers.WorkspaceRegistry
-	if len(c.Workspaces) != 0 {
-		base = c.Workspaces
-	} else if c.Workspace != "" {
-		base = workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: c.Workspace}}
-	}
 	if len(dyn) == 0 {
 		return base
 	}
@@ -72,11 +77,9 @@ func (c *Coordinator) workspaceRegistry() workers.WorkspaceRegistry {
 	for k, v := range base {
 		merged[k] = v
 	}
-	c.dynamicWsMu.RLock()
-	for k, v := range c.dynamicWorkspaces {
+	for k, v := range dyn {
 		merged[k] = v
 	}
-	c.dynamicWsMu.RUnlock()
 	return merged
 }
 
@@ -119,9 +122,6 @@ func (c *Coordinator) AuthorizePlanWorkspace(p *plan.Plan, input json.RawMessage
 	}
 	registry := c.workspaceRegistry()
 	id := p.WorkspaceID
-	if id == "" && len(c.Workspaces) == 0 && c.Workspace != "" {
-		id = "default"
-	}
 	needsWorkspace := false
 	for _, graph := range p.Subgraphs {
 		for _, node := range graph.Nodes {
@@ -180,9 +180,6 @@ func (c *Coordinator) authorizeWorkspace(req workers.ExecuteRequest) (workers.Ex
 
 func (c *Coordinator) authorizeDispatchWorkspace(req workers.ExecuteRequest, checkAvailability bool) (workers.ExecuteRequest, error) {
 	registry := c.workspaceRegistry()
-	if req.WorkspaceID == "" && len(c.Workspaces) == 0 && c.Workspace != "" {
-		req.WorkspaceID = "default"
-	}
 	if req.WorkspaceMode == "empty" || req.Action == "poll" || req.Action == "reconcile" {
 		return req, nil
 	}

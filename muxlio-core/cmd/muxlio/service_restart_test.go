@@ -278,7 +278,6 @@ func TestServiceRestartUIIgnoresServerPinnedWorkspaceIdentities(t *testing.T) {
 	// The server pins local bindings to canonical paths at startup; those
 	// pinned values must not look like operator edits.
 	pinned.Workspaces = workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: realWorkspace}}
-	pinned.Workspace = realWorkspace
 	withDaemonEnv(t, "launchd")
 	requested := make(chan struct{}, 1)
 	h := serviceRestartUI(http.NotFoundHandler(), &pinned, &baseline, "secret", "", func() int { return 0 }, func() { requested <- struct{}{} })

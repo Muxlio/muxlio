@@ -22,7 +22,7 @@ function createSystemHarness(
   const elements: Record<string, any> = {
     systemSummaryCards: { innerHTML: "" },
     systemComparisonNotice: { innerHTML: "" },
-    systemContent: { innerHTML: "" },
+    systemContent: { innerHTML: "", querySelectorAll: () => [] },
     refreshSystemConfigBtn: {
       disabled: false,
       handlers: [],
@@ -46,13 +46,16 @@ function createSystemHarness(
       getElementById(id: string) {
         return elements[id] || null;
       },
+      querySelectorAll() { return []; },
     },
     window: {
       setTimeout(fn: () => void) {
         timers.push(fn);
       },
     },
+    navigator: { clipboard: null },
     api: apiMock,
+    message() {},
     esc: (s: unknown) =>
       String(s ?? "").replace(
         /[&<>"']/g,
@@ -67,7 +70,7 @@ function createSystemHarness(
       ),
   };
   const exports = vm.runInNewContext(
-    `${format}\n${system};({loadSystemConfig,renderSystemConfig,systemToneForStatus})`,
+    `${format}\n${system};({loadSystemConfig,renderSystemConfig})`,
     ctx,
   );
   const runTimers = async () => {
@@ -102,7 +105,6 @@ test("system view renders effective config, provenance, validation, observed sta
       runtimeDir: "/var/lib/muxlio",
       adaptersDir: "/opt/muxlio/adapters",
       uiDir: "/opt/muxlio/ui",
-      workspace: "/srv/workspace",
       workspaces: [
         {
           workspaceId: "repo<xss>",
@@ -205,35 +207,127 @@ test("system view renders effective config, provenance, validation, observed sta
   await harness.loadSystemConfig();
 
   assert.match(harness.elements.systemSummaryCards.innerHTML, /0\.2\.0-test/);
-  assert.match(
-    harness.elements.systemSummaryCards.innerHTML,
-    /Unapplied changes/,
-  );
-  assert.match(
-    harness.elements.systemComparisonNotice.innerHTML,
-    /workerCapacity/,
-  );
-  assert.match(
-    harness.elements.systemContent.innerHTML,
-    /Configuration Source &amp; Provenance/,
-  );
-  assert.match(
-    harness.elements.systemContent.innerHTML,
-    /Validation &amp; Environment Checks/,
-  );
-  assert.match(
-    harness.elements.systemContent.innerHTML,
-    /Observed Runtime &amp; Worker State/,
-  );
-  assert.match(
-    harness.elements.systemContent.innerHTML,
-    /definitions redacted/,
-  );
-  assert.doesNotMatch(
-    harness.elements.systemContent.innerHTML,
-    /<script>|repo<xss>/,
-  );
+  assert.match(harness.elements.systemSummaryCards.innerHTML, /Workspaces/);
+  // workspace table rendered; XSS escaped
   assert.match(harness.elements.systemContent.innerHTML, /repo&lt;xss&gt;/);
+  assert.doesNotMatch(harness.elements.systemContent.innerHTML, /<script>|repo<xss>/);
+  // per-row remove command present
+  assert.match(harness.elements.systemContent.innerHTML, /muxlio workspace remove repo/);
+});
+
+test("system view merges configured workspace bindings with observed owner state", async () => {
+  const snapshot = {
+    serviceVersion: "0.2.0-test",
+    startedAt: "2026-12-11T19:00:00Z",
+    deploymentMode: "service",
+    observedAt: "2026-12-11T19:05:00Z",
+    source: {
+      mode: "service",
+      configPath: "/etc/muxlio/config.json",
+      configPathSource: "flag:--config",
+      fileExists: true,
+      fileStatus: "loaded",
+      envOverrides: [],
+      fieldProvenance: {},
+    },
+    effective: {
+      addr: "127.0.0.1:7600",
+      runtimeDir: "/var/lib/muxlio",
+      workspaces: [
+        {
+          workspaceId: "primary",
+          workerId: "worker-a",
+          path: "/srv/primary",
+          aliases: ["main"],
+          digestConfigured: true,
+          digest: "sha256:abc",
+        },
+        {
+          workspaceId: "secondary",
+          workerId: "worker-b",
+          path: "/srv/secondary",
+          digestConfigured: false,
+        },
+      ],
+      capabilities: [],
+      workerCapacity: 2,
+      effectiveAttemptTimeout: "45s",
+      effectiveShutdownGrace: "10s",
+      isolationBackends: [],
+      executors: [],
+      environmentProfiles: [],
+      protectedProfiles: { configured: false, count: 0, redacted: true },
+      workerEnv: { configured: false, keys: [] },
+      auth: {
+        tokenConfigured: false,
+        tokenSource: "",
+        tokenFileConfigured: false,
+        workerTokenConfigured: false,
+        scopedGrantsCount: 0,
+        tlsEnabled: false,
+        tlsCertConfigured: false,
+        tlsKeyConfigured: false,
+      },
+      mcp: { configured: false, tlsEnabled: false, tokenFileConfigured: false },
+      admission: { configured: false },
+    },
+    comparison: {
+      status: "in_sync",
+      unappliedChanges: false,
+      changedSections: [],
+      summary: "Configuration matches the running service.",
+    },
+    validation: {
+      static: { status: "valid", summary: "", checks: [] },
+      runtime: { status: "ready", summary: "", checks: [] },
+    },
+    observed: {
+      observedAt: "2026-12-11T19:05:00Z",
+      uptimeSeconds: 60,
+      registeredWorkers: 2,
+      connectedWorkers: 1,
+      drainingWorkers: 0,
+      totalCapacity: 2,
+      activeAssignments: 0,
+      subsystems: [],
+    },
+  };
+  const catalog = {
+    workspaces: [
+      {
+        workspaceId: "primary",
+        aliases: ["main", "prod"],
+        aliasesOmitted: 1,
+        workerId: "worker-a",
+        digestConfigured: true,
+        digest: "sha256:abc",
+        ownerConnected: true,
+        status: "ready",
+      },
+      {
+        workspaceId: "secondary",
+        workerId: "worker-b",
+        digestConfigured: false,
+        ownerConnected: false,
+        status: "owner_offline",
+      },
+    ],
+    observedAt: "2026-12-11T19:05:00Z",
+    hasMore: false,
+    limit: 200,
+  };
+
+  const harness = createSystemHarness(async () => snapshot);
+  harness.renderSystemConfig(snapshot, catalog);
+
+  assert.match(harness.elements.systemSummaryCards.innerHTML, /Workers online/);
+  assert.match(harness.elements.systemSummaryCards.innerHTML, /1 \/ 2/);
+  assert.match(harness.elements.systemContent.innerHTML, /\bonline\b/);
+  assert.match(harness.elements.systemContent.innerHTML, /owner_offline/);
+  assert.match(harness.elements.systemContent.innerHTML, /\+1 more/);
+  assert.match(harness.elements.systemContent.innerHTML, /abc/);
+  // unpinned digest shown as — when no digest configured
+  assert.match(harness.elements.systemContent.innerHTML, /—/);
 });
 
 test("system view handles unauthorized errors cleanly", async () => {
@@ -244,6 +338,43 @@ test("system view handles unauthorized errors cleanly", async () => {
   assert.match(
     harness.elements.systemContent.innerHTML,
     /Operator authorization is required/,
+  );
+});
+
+test("system view does not offer removal of the reserved default workspace", () => {
+  const snapshot = {
+    serviceVersion: "0.2.0-test",
+    source: { configPath: "/etc/muxlio/config.json" },
+    effective: {
+      workspaces: [
+        {
+          workspaceId: "default",
+          workerId: "local",
+          path: "/srv/default",
+          aliases: [],
+          digestConfigured: false,
+        },
+        {
+          workspaceId: "primary",
+          workerId: "local",
+          path: "/srv/primary",
+          aliases: [],
+          digestConfigured: false,
+        },
+      ],
+    },
+    observed: { uptimeSeconds: 60, registeredWorkers: 1, connectedWorkers: 1 },
+  };
+  const harness = createSystemHarness(async () => snapshot);
+  harness.renderSystemConfig(snapshot, null);
+  assert.match(harness.elements.systemContent.innerHTML, /<code>default<\/code>/);
+  assert.doesNotMatch(
+    harness.elements.systemContent.innerHTML,
+    /muxlio workspace remove default/,
+  );
+  assert.match(
+    harness.elements.systemContent.innerHTML,
+    /muxlio workspace remove primary/,
   );
 });
 
@@ -325,11 +456,13 @@ test("restart control accepts, reports draining work and deadline, then confirms
     /durable execution recovery is ready/,
   );
   assert.equal(harness.elements.restartServiceBtn.disabled, false);
-  assert.deepEqual(
-    calls.map((call) => call.path),
-    ["/v1/system/restart", "/v1/system/restart", "/v1/system/config"],
-  );
+  assert.equal(calls[0].path, "/v1/system/restart");
   assert.equal(calls[0].opts?.method, "POST");
+  assert.equal(calls[1].path, "/v1/system/restart");
+  // After restart confirms, loadSystemConfig fires two parallel requests
+  const reloadPaths = new Set(calls.slice(2).map((c) => c.path));
+  assert.ok(reloadPaths.has("/v1/system/config"), "should reload config");
+  assert.ok(reloadPaths.has("/v1/workspaces?limit=200"), "should reload workspaces");
 });
 
 test("restart control surfaces failure and keeps the action available", async () => {

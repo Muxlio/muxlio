@@ -6,7 +6,7 @@ import test from "node:test";
 function makeContext(overrides: Record<string, unknown> = {}) {
   const templates: Record<string, string> = {
     "workspace-picker":
-      "<div class=\"workspace-picker\" data-workspace-picker=\"{{name}}\"><label>{{label}}<select name=\"{{name}}\" aria-label=\"{{ariaLabel}}\" data-workspace-preferred=\"{{preferred}}\">{{options}}</select></label><input type=\"search\" class=\"workspace-picker-search\" placeholder=\"Search by ID or alias\" aria-label=\"Search workspaces by ID or alias\" data-workspace-search=\"{{name}}\"{{searchHidden}} /><span class=\"subtle\" data-workspace-status=\"{{name}}\" role=\"status\"{{statusHidden}}>{{status}}</span></div>",
+      "<div class=\"workspace-picker\" data-workspace-picker=\"{{name}}\"><label>{{label}}<select name=\"{{name}}\" aria-label=\"{{ariaLabel}}\" data-workspace-preferred=\"{{preferred}}\">{{options}}</select></label><span class=\"subtle\" data-workspace-status=\"{{name}}\" role=\"status\"{{statusHidden}}>{{status}}</span></div>",
     "workspace-manual-field":
       "<label>{{label}}<input name=\"{{name}}\" type=\"text\" value=\"{{value}}\" placeholder=\"Use workflow or server default\" aria-describedby=\"{{name}}Help\" /><span class=\"subtle\" id=\"{{name}}Help\">{{hint}}</span></label>",
   };
@@ -121,12 +121,12 @@ test("preferredWorkspaceId: falls back to default when no filter is active", () 
   assert.equal(result, "default");
 });
 
-test("preferredWorkspaceId: does not auto-select a sole workspace", () => {
+test("preferredWorkspaceId: selects first workspace when no default", () => {
   const ctx = makeContext();
   loadPicker(ctx);
   const workspaces = [{ workspaceId: "only-workspace", status: "configured" }];
   const result = vm.runInContext(`preferredWorkspaceId(${JSON.stringify(workspaces)})`, ctx);
-  assert.equal(result, "");
+  assert.equal(result, "only-workspace");
 });
 
 test("preferredWorkspaceId: filter not in catalog returns empty", () => {
@@ -151,7 +151,6 @@ test("renderWorkspaceOptions: includes default option and catalog entries", () =
     { workspaceId: "staging", status: "owner_offline" },
   ];
   const html = vm.runInContext(`renderWorkspaceOptions(${JSON.stringify(workspaces)})`, ctx) as string;
-  assert.match(html, /value="">Use workflow or server default/);
   assert.match(html, /value="default"/);
   assert.match(html, /value="staging"/);
   assert.match(html, /owner offline/);
@@ -189,11 +188,11 @@ test("renderWorkspacePickerField: renders select with only default for empty res
   const result = { kind: "empty" };
   const html = vm.runInContext(`renderWorkspacePickerField(${JSON.stringify(result)})`, ctx) as string;
   assert.match(html, /<select/);
-  assert.match(html, /Use workflow or server default/);
+  assert.match(html, /No workspaces are configured/);
   assert.doesNotMatch(html, /value="[^"]+"/);
-  // No workspace-specific options beyond the default.
+  // No workspace-specific options.
   const optionCount = (html.match(/<option/g) ?? []).length;
-  assert.equal(optionCount, 1);
+  assert.equal(optionCount, 0);
 });
 
 test("renderWorkspacePickerField: renders manual input for unauthorized result", () => {
@@ -372,7 +371,7 @@ test("fetchWorkspaceCatalog: returns unavailable on invalid pagination", async (
   assert.match((result as { message: string }).message, /invalid page/);
 });
 
-test("renderWorkspaceOptions: supports workerId and filters by ID or alias", () => {
+test("renderWorkspaceOptions: supports workerId and aliases when present", () => {
   const ctx = makeContext();
   loadPicker(ctx);
   const workspaces = [
@@ -395,12 +394,6 @@ test("renderWorkspaceOptions: supports workerId and filters by ID or alias", () 
   ) as string;
   assert.match(full, /worker: worker-1/);
   assert.match(full, /team-a/);
-  const byAlias = vm.runInContext(
-    `renderWorkspaceOptions(${JSON.stringify(workspaces)}, { query: "TEAM-B" })`,
-    ctx,
-  ) as string;
-  assert.doesNotMatch(byAlias, /value="ws-alpha"/);
-  assert.match(byAlias, /value="ws-beta"/);
 });
 
 test("renderWorkspaceOptions: preserves deleted workspace as missingId", () => {
@@ -414,15 +407,14 @@ test("renderWorkspaceOptions: preserves deleted workspace as missingId", () => {
   assert.match(html, /value="deleted-ws">deleted-ws · not in catalog</);
 });
 
-test("renderWorkspacePickerField: empty catalog shows distinct notice and hides search", () => {
+test("renderWorkspacePickerField: empty catalog shows distinct notice", () => {
   const ctx = makeContext();
   loadPicker(ctx);
   const html = vm.runInContext(
     `renderWorkspacePickerField({ kind: "empty" })`,
     ctx,
   ) as string;
-  assert.match(html, /No workspaces are configured in the catalog/);
-  assert.match(html, /data-workspace-search="workspaceId" hidden/);
+  assert.match(html, /No workspaces are configured/);
 });
 
 test("renderWorkspacePickerField: unauthorized preserves currentValue in manual input", () => {

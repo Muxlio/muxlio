@@ -40,7 +40,6 @@ type serviceConfig struct {
 	Workspaces                 workers.WorkspaceRegistry              `json:"workspaces,omitempty"`
 	EnvironmentProfiles        map[string]environments.RuntimeProfile `json:"environmentProfiles,omitempty"`
 	ProtectedProfiles          map[string]workers.ProtectedProfile    `json:"protectedProfiles,omitempty"`
-	Workspace                  string                                 `json:"workspace"`
 	Capabilities               []string                               `json:"capabilities"`
 	Executors                  map[string]workers.ExecutorConfig      `json:"executors,omitempty"`
 	WorkerEnv                  map[string]string                      `json:"workerEnv,omitempty"`
@@ -183,7 +182,6 @@ func loadServiceConfigWithMeta(path string) (serviceConfig, serviceConfigMeta, e
 		{"MUXLIO_ADDR", "addr", &c.Addr},
 		{"MUXLIO_ADAPTERS", "adaptersDir", &c.Adapters},
 		{"MUXLIO_UI", "uiDir", &c.UI},
-		{"MUXLIO_WORKSPACE", "workspace", &c.Workspace},
 		{"MUXLIO_TLS_CERT", "tls", &c.TLSCert},
 		{"MUXLIO_TLS_KEY", "tls", &c.TLSKey},
 	}
@@ -293,7 +291,17 @@ func validateServiceConfig(c serviceConfig) error {
 const (
 	defaultShutdownGracePeriod = 10 * time.Second
 	shutdownTeardownTimeout    = 5 * time.Second
+	// defaultWorkspaceID is the reserved workspace ID for the Muxlio-managed
+	// temporary directory. It is always present and cannot be removed.
+	defaultWorkspaceID = "default"
 )
+
+// defaultWorkspacePath returns the Muxlio-owned temporary workspace path.
+// It is derived from os.TempDir() so it resolves to the canonical location on
+// each platform: /private/tmp/muxlio on macOS, /tmp/muxlio on Linux.
+func defaultWorkspacePath() string {
+	return filepath.Join(os.TempDir(), "muxlio")
+}
 
 func (c serviceConfig) drainDeadline() time.Duration {
 	if c.ShutdownGracePeriodSeconds == nil {
@@ -491,16 +499,13 @@ func cmdServiceStartRun(args []string) int {
 			return 1
 		}
 	}
-	if !filepath.IsAbs(c.RuntimeDir) || (len(c.Workspaces) == 0 && !filepath.IsAbs(c.Workspace)) {
-		fmt.Fprintln(os.Stderr, "runtimeDir and workspace must be absolute paths; configure an authorized workspace")
+	if !filepath.IsAbs(c.RuntimeDir) || len(c.Workspaces) == 0 {
+		fmt.Fprintln(os.Stderr, "runtimeDir must be an absolute path and workspaces must configure at least one authorized workspace")
 		return 2
 	}
 	_, workspaceErr := c.Workspaces.LocalBindings("local")
-	if len(c.Workspaces) == 0 {
-		_, workspaceErr = workers.CanonicalWorkspace(c.Workspace)
-	}
 	if workspaceErr != nil {
-		fmt.Fprintln(os.Stderr, "workspace must be an existing directory")
+		fmt.Fprintln(os.Stderr, "workspaces must contain valid authorized directory bindings")
 		return 2
 	}
 	if len(c.Capabilities) == 0 {

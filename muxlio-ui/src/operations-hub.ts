@@ -499,7 +499,7 @@ async function editOperationalSchedule(id: string) {
     form.elements.kind.value = 'once';
   }
   bindScheduleModeFields(form);
-  initWorkspacePicker(form, catalogResult, { name: 'workspaceId', currentValue: currentWs });
+  initWorkspacePicker(form, 'workspaceId');
 
   const submitBtn = form.querySelector<HTMLButtonElement>('[type=submit]');
   const syncEditLock = () => {
@@ -666,18 +666,18 @@ async function createOperationalAutomation(){
     hubJSON(input, "Run input");
     const workspaceId = getFormWorkspaceId(f);
     const environmentProfile = v.environmentProfile?.value?.trim() || '';
-    const definition = JSON.stringify({...body, ...scheduleRequest(f, defaultStart), ...(workspaceId ? {workspaceId} : {}), ...(environmentProfile ? {environmentProfile} : {})});
+    const definition = JSON.stringify({...body, ...scheduleRequest(f, defaultStart), workspaceId, ...(environmentProfile ? {environmentProfile} : {})});
     // Send the original JSON so numeric literals reach the coordinator intact.
     await hubPostJSON("/v1/schedules", `{"input":${input},${definition.slice(1)}`);
   } else {
-    if(kind==='triggers'){Object.assign(body,{workflowDigest:v.workflowDigest.value,secret:v.secret.value,deduplicationSeconds:Number(v.dedup.value),enabled:true});if(v.mapping.value.trim())body.inputMapping=hubJSON(v.mapping.value,'Input mapping');const wsId=getFormWorkspaceId(f);if(wsId)body.workspaceId=wsId;const envProfile=v.environmentProfile?.value?.trim()||'';if(envProfile)body.environmentProfile=envProfile;}
+    if(kind==='triggers'){Object.assign(body,{workflowDigest:v.workflowDigest.value,secret:v.secret.value,deduplicationSeconds:Number(v.dedup.value),enabled:true});if(v.mapping.value.trim())body.inputMapping=hubJSON(v.mapping.value,'Input mapping');const wsId=getFormWorkspaceId(f);body.workspaceId=wsId;const envProfile=v.environmentProfile?.value?.trim()||'';if(envProfile)body.environmentProfile=envProfile;}
     if(kind==='subscriptions')Object.assign(body,{target:v.target.value,secret:v.secret.value,eventTypes:v.events.value.split(',').map(s=>s.trim()).filter(Boolean),redactFields:v.redact.value.split(',').map(s=>s.trim()).filter(Boolean),maxRetries:Number(v.retries.value),enabled:true});
     await hubPost(`/v1/${kind}`,body);
     if(v.secret)v.secret.value='';
   }
   await loadAutomation();
  },'Create');
- if(catalogResult)initWorkspacePicker(form, catalogResult, { name: 'workspaceId' });
+ if(catalogResult)initWorkspacePicker(form, 'workspaceId');
  if(kind==='schedules'){
   form.elements.startAt.value = scheduleLocalMinute(defaultStart);
   bindScheduleModeFields(form);

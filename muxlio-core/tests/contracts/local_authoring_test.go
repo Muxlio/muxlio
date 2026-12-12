@@ -127,6 +127,7 @@ fi
 			t.Fatal(err)
 		}
 		delete(fixturePlan, "digest") // The fixture changes the executor contract.
+		fixturePlan["workspaceId"] = "default" // The fixture service provides a "default" workspace.
 		planBytes, err = json.Marshal(fixturePlan)
 		if err != nil {
 			t.Fatal(err)
@@ -140,7 +141,9 @@ fi
 		listener.Close()
 		base := "http://" + addr
 		config, _ := json.Marshal(map[string]any{
-			"runtimeDir": dir, "addr": addr, "workspace": t.TempDir(), "adapters": adapters,
+			"runtimeDir": dir, "addr": addr,
+			"workspaces": map[string]any{"default": map[string]any{"workerId": "local", "path": t.TempDir()}},
+			"adapters": adapters,
 			"capabilities": []string{"command", "test/summary"}, "token": "local-test",
 			"workerEnv": map[string]string{"PATH": os.Getenv("PATH")},
 			"executors": map[string]any{"command": map[string]bool{"allow": true}},

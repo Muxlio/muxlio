@@ -325,7 +325,7 @@ navigate=function(){
   if(typeof stopLivePoll==='function')stopLivePoll();
   if(typeof stopTranscriptPage==='function')stopTranscriptPage();
   stopTranscriptPoll();stopInspectorSnapshotPoll();
-  closeCancelRunModal(false);closeRetryRunModal(false);closePlanModal();
+  closeCancelRunModal(false);closeRetryRunModal(false);closePlanModal();closePublishPlanModal(null);
   cancelWorkflowRunForNavigation();
   if((document.getElementById('outputModal') as UIElement)?.hidden===false)closeArtifactOutput();
   (document.getElementById('runControls') as UIElement)?.remove();
@@ -410,7 +410,13 @@ async function loadWorkflows() {
   }
 }
 
-function renderWorkflowVersionRow(version: RegisteredWorkflowVersion, historyButton = '', workflowId = '') {
+function renderWorkflowVersionRow(
+  version: RegisteredWorkflowVersion,
+  historyButton = '',
+  workflowId = '',
+  namedRevision: string | number = '',
+  hasPublish = false,
+) {
   const { digest, retired } = version;
   const name = version.name || workflowId || 'Unnamed';
   const actions = [historyButton];
@@ -419,6 +425,12 @@ function renderWorkflowVersionRow(version: RegisteredWorkflowVersion, historyBut
       renderViewTemplate('workspace/wf-run-btn', [esc(digest)]),
       renderViewTemplate('workspace/wf-view-btn', [esc(digest), esc(name)]),
     );
+  } else {
+    // retired versions still get View plan
+    actions.unshift(renderViewTemplate('workspace/wf-view-btn', [esc(digest), esc(name)]));
+  }
+  if (hasPublish) {
+    actions.push(renderViewTemplate('workspace/wf-publish-btn', [esc(workflowId), esc(String(namedRevision))]));
   }
   const pinned = workflowPlanPins.has(digest);
   actions.push(renderViewTemplate('workspace/wf-pin-btn', [esc(digest), String(!pinned), pinned ? 'Unpin plan' : 'Pin plan']));
@@ -430,6 +442,7 @@ function renderWorkflowVersionRow(version: RegisteredWorkflowVersion, historyBut
     esc(workflowId === name ? '' : workflowId),
     esc(digest),
     esc(digest.replace(/^sha256:/, '').slice(0, 12)),
+    esc(namedRevision != null && namedRevision !== '' ? String(namedRevision) : '—'),
     retired ? renderStatusBadge('cancelled', 'Retired') : renderStatusBadge('succeeded', 'Active'),
     esc(version.irVersion || '—'),
     esc(date(version.createdAt)),
@@ -440,15 +453,28 @@ function renderWorkflowVersionRow(version: RegisteredWorkflowVersion, historyBut
 function renderWorkflowList() {
   if (!workflowList) return;
   if (openRunWorkflowButton) openRunWorkflowButton.disabled = !activeWorkflowVersions().length;
-  const namedMarkup = namedWorkflows.length ? renderViewTemplate('workspace/named-workflows', [namedWorkflows.map(workflow => renderViewTemplate('workspace/named-workflow-row', [esc(workflow.workflowId), String(workflow.currentRevision), esc(workflow.currentDigest), esc(workflow.workflowId)])).join('')]) : '';
-  const markup = namedMarkup + (workflowGroups.length
+
+  // Build a lookup from workflowId → named binding so each group row
+  // can include the revision and publish action inline.
+  const namedById = new Map<string, { currentRevision: number; currentDigest: string }>(
+    namedWorkflows.map(w => [w.workflowId, w])
+  );
+
+  const markup = workflowGroups.length
     ? renderViewTemplate('workspace/workflow-table', [workflowGroups.map((group, index) => {
         const previous = group.versions.filter(version => version !== group.current);
         const id = 'workflow-history-' + index;
         const button = previous.length ? renderViewTemplate('workspace/wf-history-btn', [
           esc(group.key), id, String(previous.length),
         ]) : '';
-        const row = renderWorkflowVersionRow(group.current, button, group.workflowId);
+        const named = group.workflowId ? namedById.get(group.workflowId) : undefined;
+        const row = renderWorkflowVersionRow(
+          group.current,
+          button,
+          group.workflowId,
+          named?.currentRevision ?? '',
+          !!named,
+        );
         const current = renderViewTemplate('workspace/workflow-current', [row]);
         if (!previous.length) return current;
         return current + renderViewTemplate('workspace/workflow-history', [
@@ -456,27 +482,25 @@ function renderWorkflowList() {
           previous.map(version => renderWorkflowVersionRow(version)).join(''),
         ]);
       }).join('')])
-    : renderEmptyState('No immutable versions registered', 'Publish a compiled Plan IR or run a workflow to register an immutable version.'));
+    : renderEmptyState('No immutable versions registered', 'Publish a compiled Plan IR or run a workflow to register an immutable version.');
   if (markup === workflowListMarkup) return;
   workflowListMarkup = markup;
   workflowList.innerHTML = markup;
   for (const button of workflowList.querySelectorAll<HTMLButtonElement>('[data-wf-history]')) {
     if (expandedWorkflowHistory.has(button.dataset.wfHistory)) setWorkflowHistory(button, true);
   }
-  workflowList.querySelectorAll<HTMLButtonElement>('[data-named-inspect]').forEach(button => button.onclick = async () => {
-    try { const workflow = await api(`/v1/workflows/${encodeURIComponent(button.dataset.namedInspect!)}`); const history = (workflow.versions || []).map(v => `${v.digest}${v.retired ? ' (retired)' : ''}`).join('\n'); message(`${workflow.workflowId} · revision ${workflow.currentRevision}\n${history || 'No versions'}`); }
-    catch (err) { message(err.message || String(err), true); }
-  });
-  workflowList.querySelectorAll<HTMLButtonElement>('[data-named-plan]').forEach(button => button.onclick = () => openPlanModal(button.dataset.namedPlan, button.dataset.namedName));
-  workflowList.querySelectorAll<HTMLButtonElement>('[data-named-publish]').forEach(button => button.onclick = async () => {
-    const workflowId = button.dataset.namedPublish!, expectedCurrentRevision = Number(button.dataset.revision);
-    const planText = window.prompt('Paste the compiled Plan IR JSON to publish, or enter a previously published digest to select it.');
-    if (!planText) return;
-    let body: any;
-    try { body = planText.trim().startsWith('{') ? { expectedCurrentRevision, plan: JSON.parse(planText) } : { expectedCurrentRevision, planDigest: planText.trim() }; }
-    catch { message('Plan IR must be valid JSON.', true); return; }
-    try { await api(`/v1/workflows/${encodeURIComponent(workflowId)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); message(`Updated ${workflowId}; schedules and triggers remain pinned to their selected digest.`); await loadWorkflows(); }
-    catch (err) { message(err.message || String(err), true); }
+  workflowList.querySelectorAll<HTMLButtonElement>('[data-wf-publish]').forEach(button => {
+    button.onclick = async () => {
+      const workflowId = button.dataset.wfPublish!;
+      const expectedCurrentRevision = Number(button.dataset.revision);
+      const planText = await openPublishPlanModal(workflowId);
+      if (!planText) return;
+      let body: any;
+      try { body = planText.trim().startsWith('{') ? { expectedCurrentRevision, plan: JSON.parse(planText) } : { expectedCurrentRevision, planDigest: planText.trim() }; }
+      catch { message('Plan IR must be valid JSON.', true); return; }
+      try { await api(`/v1/workflows/${encodeURIComponent(workflowId)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); message(`Updated ${workflowId}; schedules and triggers remain pinned to their selected digest.`); await loadWorkflows(); }
+      catch (err) { message(err.message || String(err), true); }
+    };
   });
 }
 
@@ -585,6 +609,55 @@ async function toggleWorkflowPlanPin(button){
     button.disabled=false;
   }
 }
+let publishPlanResolve: null | ((text: string | null) => void) = null;
+
+function openPublishPlanModal(workflowId: string): Promise<string | null> {
+  if (publishPlanResolve) return Promise.resolve(null);
+  return new Promise<string | null>(resolve => {
+    const modal = document.getElementById('publishPlanModal') as UIElement;
+    const idEl = document.getElementById('publishPlanModalWorkflowId') as UIElement;
+    const inputEl = document.getElementById('publishPlanModalInput') as HTMLTextAreaElement;
+    const statusEl = document.getElementById('publishPlanModalStatus') as UIElement;
+    if (!modal) { resolve(null); return; }
+    if (idEl) idEl.textContent = workflowId;
+    if (inputEl) inputEl.value = '';
+    if (statusEl) statusEl.textContent = '';
+    publishPlanResolve = resolve;
+    modal.hidden = false;
+    modal.style.display = '';
+    if (inputEl) inputEl.focus();
+  });
+}
+
+function closePublishPlanModal(text: string | null) {
+  const modal = document.getElementById('publishPlanModal') as UIElement;
+  if (modal) modal.hidden = true;
+  const resolve = publishPlanResolve;
+  publishPlanResolve = null;
+  if (resolve) resolve(text);
+}
+
+(document.getElementById('publishPlanModalCancel') as UIElement)?.addEventListener('click', () => closePublishPlanModal(null));
+(document.getElementById('publishPlanModal') as UIElement)?.addEventListener('click', e => {
+  if ((e.target as UIElement) === e.currentTarget) closePublishPlanModal(null);
+});
+(document.getElementById('publishPlanModalConfirm') as UIElement)?.addEventListener('click', () => {
+  const inputEl = document.getElementById('publishPlanModalInput') as HTMLTextAreaElement;
+  const text = inputEl?.value?.trim() || '';
+  if (!text) {
+    const statusEl = document.getElementById('publishPlanModalStatus') as UIElement;
+    if (statusEl) statusEl.textContent = 'Paste Plan IR JSON or a sha256:… digest.';
+    return;
+  }
+  closePublishPlanModal(text);
+});
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  const modal = document.getElementById('publishPlanModal') as UIElement;
+  if (!modal || modal.hidden || !publishPlanResolve) return;
+  e.preventDefault();
+  closePublishPlanModal(null);
+});
 (document.getElementById('retireWorkflowModalCancel') as UIElement)?.addEventListener('click',()=>closeRetireWorkflowModal(false));
 (document.getElementById('retireWorkflowModalConfirm') as UIElement)?.addEventListener('click',()=>closeRetireWorkflowModal(true));
 (document.getElementById('retireWorkflowModal') as UIElement)?.addEventListener('click',e=>{

@@ -31,7 +31,7 @@ const MuxlioFormat=Object.freeze({
   if(value==null||value===''||String(value).startsWith('0001-01-01T'))return 'Unavailable';
   const stamp=new Date(value);
   if(!Number.isFinite(stamp.getTime()))return 'Unavailable';
-  return timeOnly?stamp.toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}):stamp.toLocaleString();
+  return timeOnly?stamp.toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}):stamp.toLocaleString('en-US');
  },
  elapsed(start,end){
   if(start==null||end==null||start===''||end==='')return 'Unavailable';

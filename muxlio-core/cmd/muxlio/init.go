@@ -77,7 +77,7 @@ func cmdInit(args []string, globalDataDir string, globalJSON bool) int {
 
 	ws := *workspace
 	if ws == "" {
-		ws, _ = os.Getwd()
+		ws = defaultWorkspacePath()
 	}
 	absWS, err := filepath.Abs(ws)
 	if err != nil {
@@ -105,15 +105,26 @@ func cmdInit(args []string, globalDataDir string, globalJSON bool) int {
 		}
 	}
 	_ = os.Chmod(root, 0o700)
+	// Ensure the workspace directory exists; for the default /private/tmp/muxlio
+	// it may not have been created yet.
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		fmt.Fprintf(os.Stderr, "error: creating workspace directory %s: %v\n", ws, err)
+		return 1
+	}
 
 	// 2. Write config.json if not present
 	configPath := filepath.Join(root, "config.json")
 	configCreated := false
 	if _, err := os.Stat(configPath); os.IsNotExist(err) {
 		cfg := map[string]any{
-			"runtimeDir":            root,
-			"addr":                  "127.0.0.1:7600",
-			"workspace":             ws,
+			"runtimeDir": root,
+			"addr":       "127.0.0.1:7600",
+			"workspaces": map[string]any{
+				defaultWorkspaceID: map[string]any{
+					"workerId": "local",
+					"path":     ws,
+				},
+			},
 			"capabilities":          BundledExecutorCapabilities,
 			"attemptTimeoutSeconds": 600,
 		}
@@ -166,19 +177,43 @@ func cmdInit(args []string, globalDataDir string, globalJSON bool) int {
 		config["executors"], _ = json.Marshal(executors)
 		configChanged = true
 	}
-	if setWorkspace {
-		value, _ := json.Marshal(ws)
-		if !bytes.Equal(bytes.TrimSpace(config["workspace"]), value) {
-			config["workspace"] = value
-			configChanged = true
-		}
-	} else if raw := config["workspace"]; len(raw) > 0 {
-		// Repeated setup preserves the selected workspace and installs skills
-		// there, even when invoked from a different working directory.
-		if err := json.Unmarshal(raw, &ws); err != nil {
-			fmt.Fprintln(os.Stderr, "error: workspace must be a string")
+	workspaces := map[string]json.RawMessage{}
+	if raw := config["workspaces"]; len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &workspaces); err != nil || workspaces == nil {
+			fmt.Fprintln(os.Stderr, "error: workspaces must be a JSON object")
 			return 1
 		}
+	}
+	if setWorkspace {
+		entry, _ := json.Marshal(map[string]string{
+			"workerId": "local",
+			"path":     ws,
+		})
+		if !bytes.Equal(bytes.TrimSpace(workspaces[defaultWorkspaceID]), entry) {
+			workspaces[defaultWorkspaceID] = entry
+			config["workspaces"], _ = json.Marshal(workspaces)
+			configChanged = true
+		}
+	} else if raw := workspaces[defaultWorkspaceID]; len(raw) > 0 {
+		// Repeated setup preserves the selected muxlio workspace path and installs
+		// skills there, even when invoked from a different working directory.
+		var binding struct {
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal(raw, &binding); err != nil || binding.Path == "" {
+			fmt.Fprintln(os.Stderr, "error: workspaces.muxlio must specify a path")
+			return 1
+		}
+		ws = binding.Path
+	} else {
+		// No muxlio workspace in config yet — add it now (fresh config or migration).
+		entry, _ := json.Marshal(map[string]string{
+			"workerId": "local",
+			"path":     ws,
+		})
+		workspaces[defaultWorkspaceID] = entry
+		config["workspaces"], _ = json.Marshal(workspaces)
+		configChanged = true
 	}
 	if _, exists := config["mcp"]; !exists || setMCPListen {
 		mcpConfig := map[string]json.RawMessage{}
@@ -353,7 +388,7 @@ func cmdInit(args []string, globalDataDir string, globalJSON bool) int {
 		res := map[string]any{
 			"initialized":     true,
 			"runtimeDir":      root,
-			"workspace":       ws,
+			"workspacePath":   ws,
 			"configPath":      configPath,
 			"configCreated":   configCreated,
 			"mcpEndpoint":     mcpEndpoint,

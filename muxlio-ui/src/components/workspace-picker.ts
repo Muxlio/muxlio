@@ -1,12 +1,3 @@
-type WorkspaceCatalogEntry = {
-  workspaceId: string;
-  status: string;
-  workerId?: string;
-  ownerWorker?: string;
-  aliases?: string[];
-  aliasesOmitted?: number;
-};
-
 type WorkspaceCatalogResult =
   | { kind: "ok"; workspaces: WorkspaceCatalogEntry[] }
   | { kind: "unauthorized" }
@@ -69,11 +60,8 @@ async function fetchWorkspaceCatalog(
  *
  * Priority:
  *   1. The active workspace filter (from the runs filter bar or the URL).
- *   2. A workspace named "default", if no filter is active.
- *
- * A sole workspace is intentionally not auto-selected: doing so would silently
- * convert an omitted workspace into an explicit override when the user has not
- * expressed a preference.
+ *   2. A workspace named "default" (the reserved workspace).
+ *   3. The first workspace in the catalog.
  */
 function preferredWorkspaceId(workspaces: WorkspaceCatalogEntry[]): string {
   if (!workspaces.length) return "";
@@ -90,7 +78,7 @@ function preferredWorkspaceId(workspaces: WorkspaceCatalogEntry[]): string {
     return filter;
   if (workspaces.some((entry) => entry.workspaceId === "default"))
     return "default";
-  return "";
+  return workspaces[0].workspaceId;
 }
 
 /**
@@ -109,49 +97,25 @@ function workspaceEntryLabel(entry: WorkspaceCatalogEntry): string {
   return parts.join(" · ");
 }
 
-/** Return true if a workspace entry matches a search query by canonical ID or alias. */
-function workspaceMatchesQuery(
-  entry: WorkspaceCatalogEntry,
-  query: string,
-): boolean {
-  const q = query.trim().toLowerCase();
-  if (!q) return true;
-  if (entry.workspaceId.toLowerCase().includes(q)) return true;
-  return (entry.aliases ?? []).some((alias) =>
-    alias.toLowerCase().includes(q),
-  );
-}
-
 /**
  * Render workspace catalog options for use inside a <select> element.
  *
- * The first option is always "Use workflow or server default" (value "").
- * Remaining options use the canonical workspaceId as the value and display
- * the ID, any aliases, the owning worker, and the catalog-reported status.
+ * Always pre-selects "default" (the reserved workspace) when it exists.
+ * No empty option — workspace is always required, with "default" as the
+ * guaranteed fallback.
  */
 function renderWorkspaceOptions(
   workspaces: WorkspaceCatalogEntry[],
-  {
-    missingId = "",
-    query = "",
-  }: { missingId?: string; query?: string } = {},
+  { missingId = "" }: { missingId?: string } = {},
 ): string {
-  const defaultOption = renderViewTemplate("shared/select-option", [
-    viewValue(""),
-    viewValue("Use workflow or server default"),
-  ]);
-  const q = query.trim().toLowerCase();
   const missingOption =
-    missingId &&
-    !workspaces.some((entry) => entry.workspaceId === missingId) &&
-    (!q || missingId.toLowerCase().includes(q))
+    missingId && !workspaces.some((entry) => entry.workspaceId === missingId)
       ? renderViewTemplate("shared/select-option", [
           viewValue(esc(missingId)),
           viewValue(esc(`${missingId} · not in catalog`)),
         ])
       : "";
   const catalogOptions = workspaces
-    .filter((entry) => workspaceMatchesQuery(entry, query))
     .map((entry) =>
       renderViewTemplate("shared/select-option", [
         viewValue(esc(entry.workspaceId)),
@@ -159,13 +123,13 @@ function renderWorkspaceOptions(
       ]),
     )
     .join("");
-  return defaultOption + missingOption + catalogOptions;
+  return missingOption + catalogOptions;
 }
 
 /**
  * Render a workspace selection field for use inside a form-dialog.
  *
- * Returns a picker wrapping a <select> + search input (catalog mode) or a text
+ * Returns a picker wrapping a <select> (catalog mode) or a text
  * <input> (manual fallback). The `name` attribute is used for form submission.
  *
  * Pass `result` from `fetchWorkspaceCatalog`. When the catalog is unavailable
@@ -189,10 +153,9 @@ function renderWorkspacePickerField(
         ? currentValue
         : "";
     const options = renderWorkspaceOptions(workspaces, { missingId });
-    const hasSearch = workspaces.length > 0;
     const emptyStatus =
       result.kind === "empty" && !missingId
-        ? "No workspaces are configured in the catalog. The workflow or server default will be used."
+        ? "No workspaces are configured. Add a workspace before submitting a run."
         : "";
     return renderComponent("workspace-picker", {
       label: "Workspace",
@@ -200,7 +163,6 @@ function renderWorkspacePickerField(
       ariaLabel: "Authorized workspace",
       preferred: currentValue || preferred,
       options: componentBody(options),
-      searchHidden: componentBody(hasSearch ? "" : " hidden"),
       statusHidden: componentBody(emptyStatus ? "" : " hidden"),
       status: emptyStatus,
     });
@@ -211,7 +173,7 @@ function renderWorkspacePickerField(
       ? "Workspace list is not accessible with the current credential."
       : "Workspace list is temporarily unavailable. Enter a workspace ID if needed.";
   return renderComponent("workspace-manual-field", {
-    label: "Workspace ID (optional)",
+    label: "Workspace ID",
     name,
     value: currentValue || preferred,
     hint,
@@ -239,100 +201,14 @@ function applyWorkspacePickerPreferred(
 }
 
 /**
- * Wire search-by-ID-or-alias filtering onto a workspace <select> and search <input>.
- */
-function bindWorkspaceSearch(
-  select: HTMLSelectElement,
-  searchInput: HTMLInputElement | null,
-  statusEl: HTMLElement | null,
-  workspaces: WorkspaceCatalogEntry[],
-  {
-    missingId = "",
-    emptyMessage = "",
-  }: { missingId?: string; emptyMessage?: string } = {},
-): void {
-  if (!searchInput) return;
-  searchInput.oninput = () => {
-    const selected = select.value;
-    const query = searchInput.value;
-    let options = renderWorkspaceOptions(workspaces, {
-      missingId,
-      query,
-    });
-    // Keep an explicit selection available while filtering. Rebuilding the
-    // select without it would silently change the submitted workspace to the
-    // empty (workflow/server default) option.
-    if (
-      selected &&
-      workspaces.some((entry) => entry.workspaceId === selected) &&
-      !workspaceMatchesQuery(
-        workspaces.find((entry) => entry.workspaceId === selected)!,
-        query,
-      )
-    ) {
-      const selectedEntry = workspaces.find(
-        (entry) => entry.workspaceId === selected,
-      )!;
-      options += renderViewTemplate("shared/select-option", [
-        viewValue(esc(selectedEntry.workspaceId)),
-        viewValue(esc(workspaceEntryLabel(selectedEntry))),
-      ]);
-    }
-    select.innerHTML = options;
-    if (selected && [...select.options].some((o) => o.value === selected)) {
-      select.value = selected;
-    }
-    const matches = workspaces.filter((entry) =>
-      workspaceMatchesQuery(entry, query),
-    );
-    if (statusEl) {
-      if (query.trim() && matches.length === 0 && !missingId) {
-        statusEl.textContent = "No workspaces match the search.";
-        statusEl.hidden = false;
-      } else if (emptyMessage) {
-        statusEl.textContent = emptyMessage;
-        statusEl.hidden = false;
-      } else {
-        statusEl.textContent = "";
-        statusEl.hidden = true;
-      }
-    }
-  };
-}
-
-/**
  * Initialize a rendered `renderWorkspacePickerField` in the DOM:
- * applies the preferred selection and binds search filtering.
+ * applies the preferred selection.
  */
 function initWorkspacePicker(
   container: HTMLElement,
-  result: WorkspaceCatalogResult,
-  {
-    name = "workspaceId",
-    currentValue = "",
-  }: { name?: string; currentValue?: string } = {},
+  name = "workspaceId",
 ): void {
   applyWorkspacePickerPreferred(container, name);
-  if (result.kind !== "ok") return;
-  const escaped = CSS.escape(name);
-  const select = container.querySelector<HTMLSelectElement>(
-    `select[name="${escaped}"]`,
-  );
-  if (!select) return;
-  const searchInput = container.querySelector<HTMLInputElement>(
-    `[data-workspace-search="${escaped}"]`,
-  );
-  const statusEl = container.querySelector<HTMLElement>(
-    `[data-workspace-status="${escaped}"]`,
-  );
-  const missingId =
-    currentValue &&
-    !result.workspaces.some((entry) => entry.workspaceId === currentValue)
-      ? currentValue
-      : "";
-  bindWorkspaceSearch(select, searchInput, statusEl, result.workspaces, {
-    missingId,
-  });
 }
 
 /**

@@ -217,8 +217,8 @@ test("workspace selection is consistent across workflow launch, schedule creatio
   const catalogSelect = dialog.getByLabel("Authorized workspace");
   // Wait for pagination to complete: prod is on page 2.
   await catalogSelect.locator('option[value="prod"]').waitFor({ state: "attached" });
-  // All three workspaces plus the default option.
-  assert.equal(await catalogSelect.locator("option").count(), 4);
+  // All three workspaces; there is no empty default option.
+  assert.equal(await catalogSelect.locator("option").count(), 3);
   // "default" should be pre-selected.
   assert.equal(await catalogSelect.inputValue(), "default");
   // staging shows the status.
@@ -232,7 +232,7 @@ test("workspace selection is consistent across workflow launch, schedule creatio
     /advertised/,
   );
   // Manual entry input is not visible when catalog is available.
-  await expect_hidden(dialog.getByLabel("Workspace ID (optional)"));
+  await expect_hidden(dialog.getByLabel("Workspace ID"));
 
   // Start a run with the selected workspace.
   await catalogSelect.selectOption("staging");
@@ -255,14 +255,14 @@ test("workspace selection is consistent across workflow launch, schedule creatio
   assert.equal(await catalogSelect.inputValue(), "staging");
   await page.keyboard.press("Escape");
 
-  // ── Workflow launch: sole workspace is NOT auto-selected ─────────────
+  // ── Workflow launch: sole workspace is auto-selected ─────────────
   catalog = "single";
   await page.goto(base + "/workflows");
   await page.getByRole("button", { name: "Run workflow" }).click();
   await dialog.waitFor();
   await catalogSelect.locator('option[value="prod"]').waitFor({ state: "attached" });
-  // Single workspace "prod" should NOT be auto-selected; default option stays.
-  assert.equal(await catalogSelect.inputValue(), "");
+  // With no "default" workspace, the first (only) workspace is pre-selected.
+  assert.equal(await catalogSelect.inputValue(), "prod");
   await page.keyboard.press("Escape");
 
   // ── Workflow launch: denied catalog shows manual entry ───────────────
@@ -270,7 +270,7 @@ test("workspace selection is consistent across workflow launch, schedule creatio
   await page.goto(base + "/workflows");
   await page.getByRole("button", { name: "Run workflow" }).click();
   await dialog.waitFor();
-  const manualInput = dialog.getByLabel("Workspace ID (optional)");
+  const manualInput = dialog.getByLabel("Workspace ID");
   await manualInput.waitFor();
   assert.equal(await catalogSelect.isVisible(), false);
   // Error message does not leak authorization failure details to the DOM.
@@ -284,18 +284,17 @@ test("workspace selection is consistent across workflow launch, schedule creatio
   assert.equal(deniedBody.workspaceId, "my-workspace");
   await page.goBack();
 
-  // ── Workflow launch: empty catalog shows only default option + notice ─
+  // ── Workflow launch: empty catalog shows no options + notice ─
   catalog = "empty";
   await page.goto(base + "/workflows");
   await page.getByRole("button", { name: "Run workflow" }).click();
   await dialog.waitFor();
-  await catalogSelect.getByText("Use workflow or server default").waitFor({ state: "attached" });
-  assert.equal(await catalogSelect.locator("option").count(), 1);
+  await dialog.getByText("No workspaces are configured. Add a workspace before submitting a run.").waitFor();
+  assert.equal(await catalogSelect.locator("option").count(), 0);
   assert.equal(await catalogSelect.inputValue(), "");
-  await dialog.getByText("No workspaces are configured in the catalog").waitFor();
   await page.keyboard.press("Escape");
 
-  // ── Workflow launch: aliases, ownerWorker, and search by alias ───────
+  // ── Workflow launch: aliases and ownerWorker ───────
   catalog = "with-aliases";
   await page.goto(base + "/workflows");
   await page.getByRole("button", { name: "Run workflow" }).click();
@@ -305,10 +304,6 @@ test("workspace selection is consistent across workflow launch, schedule creatio
   assert.match(aliasText!, /my-alias/);
   assert.match(aliasText!, /secondary-alias/);
   assert.match(aliasText!, /worker: worker-7/);
-  const searchInput = dialog.getByLabel("Search workspaces by ID or alias");
-  await searchInput.fill("no-such-alias");
-  await dialog.getByText("No workspaces match the search.").waitFor();
-  await searchInput.fill("my-alias");
   assert.equal(await catalogSelect.locator('option[value="ws-canonical"]').count(), 1);
   await page.keyboard.press("Escape");
 
@@ -351,7 +346,7 @@ test("workspace selection is consistent across workflow launch, schedule creatio
   await page.locator("#createAutomation").click();
   const deniedScheduleDialog = page.getByRole("dialog", { name: "Create schedule" });
   await deniedScheduleDialog.waitFor();
-  const scheduleManual = deniedScheduleDialog.getByLabel("Workspace ID (optional)");
+  const scheduleManual = deniedScheduleDialog.getByLabel("Workspace ID");
   await scheduleManual.waitFor();
   await expect_hidden(deniedScheduleDialog.getByLabel("Authorized workspace"));
   await scheduleManual.fill("manual-ws");
@@ -367,9 +362,7 @@ test("workspace selection is consistent across workflow launch, schedule creatio
   await page.locator("#createAutomation").click();
   const emptyTriggerDialog = page.getByRole("dialog", { name: "Create webhook" });
   await emptyTriggerDialog.waitFor();
-  await emptyTriggerDialog.getByLabel("Authorized workspace")
-    .getByText("Use workflow or server default")
-    .waitFor({ state: "attached" });
+  await emptyTriggerDialog.getByText("No workspaces are configured. Add a workspace before submitting a run.").waitFor();
   await emptyTriggerDialog.getByLabel("Name").fill("empty-catalog-webhook");
   await emptyTriggerDialog.locator('[name="secret"]').fill("another-secret-at-least-16");
   await emptyTriggerDialog.getByRole("button", { name: "Create", exact: true }).click();
@@ -378,7 +371,7 @@ test("workspace selection is consistent across workflow launch, schedule creatio
   const emptyCatalogBody = JSON.parse(submittedBodies.at(-1)!);
   assert.ok(!Object.hasOwn(emptyCatalogBody, "workspaceId") || emptyCatalogBody.workspaceId === "");
 
-  // ── Schedule editing: preserves deleted workspace and omitted default ─
+  // ── Schedule editing: preserves deleted workspace; omitted workspace resolves to the first catalog option ─
   catalog = "multiple";
   await page.getByRole("button", { name: "Schedules", exact: true }).click();
   await page.locator('[data-ops-action="edit-schedule"][data-id="sched-deleted"]').click();
@@ -392,16 +385,16 @@ test("workspace selection is consistent across workflow launch, schedule creatio
   const editDeletedBody = JSON.parse(submittedBodies.at(-1)!);
   assert.equal(editDeletedBody.workspaceId, "staging");
 
-  // Schedule with omitted workspaceId preserves "" (does not override with "default").
+  // Schedule with omitted workspaceId selects the first catalog option ("default").
   await page.locator('[data-ops-action="edit-schedule"][data-id="sched-omitted"]').click();
   const editOmittedDialog = page.getByRole("dialog", { name: "Edit schedule · sched-omitted" });
   await editOmittedDialog.waitFor();
   const editOmittedWorkspace = editOmittedDialog.getByLabel("Authorized workspace");
-  assert.equal(await editOmittedWorkspace.inputValue(), "");
+  assert.equal(await editOmittedWorkspace.inputValue(), "default");
   await editOmittedDialog.getByRole("button", { name: "Save", exact: true }).click();
   await editOmittedDialog.waitFor({ state: "detached" });
   const editOmittedBody = JSON.parse(submittedBodies.at(-1)!);
-  assert.equal(editOmittedBody.workspaceId, "");
+  assert.equal(editOmittedBody.workspaceId, "default");
 
   // ── Runs workspace filter: datalist populated from catalog ───────────
   catalog = "with-aliases";

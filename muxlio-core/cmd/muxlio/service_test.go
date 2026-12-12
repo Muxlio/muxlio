@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/muxlio/muxlio-core/internal/identity"
+	"github.com/muxlio/muxlio-core/internal/workers"
 	"io"
 	"net"
 	"net/http"
@@ -74,7 +75,7 @@ func TestServiceRemoteLifecycle(t *testing.T) {
 	mcpAddr := mcpPort.Addr().String()
 	mcpPort.Close()
 	write(filepath.Join(root, "mcp-token"), "listener-secret", 0600)
-	config := serviceConfig{WorkerCapacity: 2, RuntimeDir: runtimeDir, Addr: addr, Adapters: adapters, UI: ui, Workspace: workspace, Capabilities: []string{"fake/slow", "fake/timeout", "fake/barrier"}, WorkerEnv: map[string]string{"PATH": tools + ":/usr/bin:/bin"}, AttemptTimeoutSeconds: 15, MCP: &serviceMCPConfig{Listen: mcpAddr, TokenFile: "mcp-token"}}
+	config := serviceConfig{WorkerCapacity: 2, RuntimeDir: runtimeDir, Addr: addr, Adapters: adapters, UI: ui, Workspaces: workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: workspace}}, Capabilities: []string{"fake/slow", "fake/timeout", "fake/barrier"}, WorkerEnv: map[string]string{"PATH": tools + ":/usr/bin:/bin"}, AttemptTimeoutSeconds: 15, MCP: &serviceMCPConfig{Listen: mcpAddr, TokenFile: "mcp-token"}}
 	// Each admitted adapter records a start and waits for an explicit release.
 	// No duration comparison is needed to prove that executions overlap.
 	barrierDir := filepath.Join(root, "barrier")
@@ -213,7 +214,11 @@ func TestServiceRemoteLifecycle(t *testing.T) {
 	if !strings.Contains(string(page), "Installed UI") {
 		t.Fatalf("UI missing: %s", page)
 	}
-	p := `{"irVersion":"1.0","name":"overnight","root":"root","subgraphs":{"root":{"nodes":[{"id":"work","kind":"execute","executor":"fake/slow","outputs":{"result":{}}}]}}}`
+	// workspaceId:"default" is included at the plan level so that the
+	// shared-write barrier subtest (which replaces workspaceMode) can resolve
+	// the workspace binding. For the empty-mode primary run it is harmless:
+	// AuthorizePlanWorkspace skips availability checks when no node needs a workspace.
+	p := `{"irVersion":"1.0","name":"overnight","root":"root","workspaceId":"default","subgraphs":{"root":{"nodes":[{"id":"work","kind":"execute","executor":"fake/slow","workspaceMode":"empty","outputs":{"result":{}}}]}}}`
 	planPath, inputPath := filepath.Join(root, "plan.json"), filepath.Join(root, "input.json")
 	write(planPath, p, 0600)
 	write(inputPath, "{}", 0600)
@@ -265,7 +270,7 @@ func TestServiceRemoteLifecycle(t *testing.T) {
 	waitSuccess(id)
 	for _, mode := range []string{"empty", "shared-write"} {
 		t.Run(mode, func(t *testing.T) {
-			barrierPlan := strings.Replace(p, `"executor":"fake/slow"`, `"executor":"fake/barrier","workspaceMode":"`+mode+`"`, 1)
+			barrierPlan := strings.Replace(p, `"executor":"fake/slow","workspaceMode":"empty"`, `"executor":"fake/barrier","workspaceMode":"`+mode+`"`, 1)
 			write(planPath, barrierPlan, 0600)
 			first, second := submit(), submit()
 			want := 2
@@ -377,7 +382,7 @@ func testServiceRestartCapacity(t *testing.T, capacity int, force, upgrade bool)
 	}
 	mcpAddr := mcpPort.Addr().String()
 	mcpPort.Close()
-	config := serviceConfig{WorkerCapacity: capacity, RuntimeDir: runtimeDir, Addr: addr, Adapters: adapters, UI: ui, Workspace: workspace, Capabilities: []string{"fake/slow"}, MCP: &serviceMCPConfig{Listen: mcpAddr}}
+	config := serviceConfig{WorkerCapacity: capacity, RuntimeDir: runtimeDir, Addr: addr, Adapters: adapters, UI: ui, Workspaces: workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: workspace}}, Capabilities: []string{"fake/slow"}, MCP: &serviceMCPConfig{Listen: mcpAddr}}
 	if force {
 		seconds := 0.3
 		config.ShutdownGracePeriodSeconds = &seconds
@@ -473,7 +478,12 @@ func testServiceRestartCapacity(t *testing.T, capacity int, force, upgrade bool)
 	}
 	write(planPath, fmt.Sprintf(`{"irVersion":"1.0","name":"restart","root":"root","subgraphs":{"root":{"nodes":[{"id":"work","kind":"execute","executor":"fake/slow","workspaceMode":%q,"outputs":{"result":{"schema":{"type":"string"}}}}],"output":{"result":{"ref":{"node":"work","port":"result"}}}}}}`, workspaceMode), 0600)
 	write(inputPath, `{}`, 0600)
-	submit := exec.Command(os.Args[0], "-test.run=TestCLIProcess", "--", "submit", "--server", base, planPath, inputPath)
+	submitArgs := []string{"-test.run=TestCLIProcess", "--", "submit", "--server", base}
+	if force {
+		submitArgs = append(submitArgs, "--workspace-id", "default")
+	}
+	submitArgs = append(submitArgs, planPath, inputPath)
+	submit := exec.Command(os.Args[0], submitArgs...)
 	submit.Dir, submit.Env = root, env
 	submitted, err := submit.CombinedOutput()
 	if err != nil {
@@ -764,7 +774,7 @@ func TestServiceMCPStartupFailureReleasesCoordinator(t *testing.T) {
 			if err := os.MkdirAll(filepath.Join(root, "data"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			c := serviceConfig{RuntimeDir: root, Addr: addr, Workspace: root, MCP: &tc.mcp}
+			c := serviceConfig{RuntimeDir: root, Addr: addr, Workspaces: workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: root}}, MCP: &tc.mcp}
 			if code := serve(root, addr, false, &c); code != 1 {
 				t.Fatalf("startup succeeded despite invalid MCP: %d", code)
 			}

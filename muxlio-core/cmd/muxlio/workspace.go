@@ -119,14 +119,7 @@ func cmdWorkspace(args []string, dataDir string, jsonOut bool) int {
 		binding.Path = fs.Arg(1)
 		err = addWorkspace(path, explicitConfig, fs.Arg(0), binding)
 	case "remove":
-		err = editWorkspaceConfig(path, explicitConfig, false, func(config *workspaceConfig) (workspaceEntry, error) {
-			id, binding, err := config.registry.Resolve(fs.Arg(0))
-			if err != nil {
-				return workspaceEntry{}, err
-			}
-			delete(config.rawBindings, id)
-			return workspaceEntry{id, binding}, nil
-		})
+		_, err = removeWorkspaceQuiet(path, explicitConfig, fs.Arg(0))
 	default:
 		err = readWorkspaces(path, explicitConfig, action, fs.Arg(0), jsonOut)
 	}
@@ -302,6 +295,80 @@ func decodeConfigObject(raw []byte) (map[string]json.RawMessage, error) {
 		fields[key] = value
 	}
 	return fields, nil
+}
+
+func addWorkspaceQuiet(path string, explicit bool, id string, binding workers.WorkspaceBinding) (workers.WorkspaceBinding, error) {
+	if err := api.ValidateWorkerID(binding.WorkerID); err != nil {
+		return binding, err
+	}
+	for _, name := range append([]string{id}, binding.Aliases...) {
+		if !utf8.ValidString(name) || strings.ContainsFunc(name, unicode.IsControl) {
+			return binding, fmt.Errorf("invalid workspace identity %q", name)
+		}
+	}
+	if err := (workers.WorkspaceRegistry{id: binding}).Validate(); err != nil {
+		return binding, err
+	}
+	if !utf8.ValidString(binding.Path) || strings.ContainsRune(binding.Path, 0) {
+		return binding, fmt.Errorf("invalid workspace path %q", binding.Path)
+	}
+	if binding.WorkerID == "local" {
+		canonical, err := workers.CanonicalWorkspace(binding.Path)
+		if err != nil {
+			return binding, err
+		}
+		binding.Path = canonical
+	}
+	err := editWorkspaceConfig(path, explicit, true, func(config *workspaceConfig) (workspaceEntry, error) {
+		if _, exists := config.registry[id]; exists {
+			return workspaceEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeInvalidJSON, Message: fmt.Sprintf("workspace %q already exists", id)}
+		}
+		if config.registry == nil {
+			config.registry = make(workers.WorkspaceRegistry)
+		}
+		config.registry[id] = binding
+		if err := config.registry.Validate(); err != nil {
+			return workspaceEntry{}, err
+		}
+		for otherID, other := range config.registry {
+			if otherID == id || other.WorkerID != binding.WorkerID {
+				continue
+			}
+			otherPath := other.Path
+			if binding.WorkerID == "local" {
+				if canonical, err := workers.CanonicalWorkspace(other.Path); err == nil {
+					otherPath = canonical
+				}
+			}
+			if otherPath == binding.Path {
+				return workspaceEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeInvalidJSON, Message: fmt.Sprintf("workspaces %q and %q use the same directory on worker %q; configure aliases on one identity", otherID, id, binding.WorkerID)}
+			}
+		}
+		raw, err := json.Marshal(binding)
+		if err != nil {
+			return workspaceEntry{}, err
+		}
+		config.rawBindings[id] = raw
+		return workspaceEntry{id, binding}, nil
+	})
+	return binding, err
+}
+
+func removeWorkspaceQuiet(path string, explicit bool, target string) (string, error) {
+	var removedID string
+	err := editWorkspaceConfig(path, explicit, false, func(config *workspaceConfig) (workspaceEntry, error) {
+		id, binding, err := config.registry.Resolve(target)
+		if err != nil {
+			return workspaceEntry{}, api.WorkspaceHTTPError{Status: http.StatusNotFound, Code: api.CodeNotFound, Message: err.Error()}
+		}
+		if id == defaultWorkspaceID {
+			return workspaceEntry{}, api.WorkspaceHTTPError{Status: http.StatusForbidden, Code: api.CodeUnauthorized, Message: fmt.Sprintf("the %q workspace is reserved and cannot be removed", defaultWorkspaceID)}
+		}
+		delete(config.rawBindings, id)
+		removedID = id
+		return workspaceEntry{id, binding}, nil
+	})
+	return removedID, err
 }
 
 func addWorkspace(path string, explicit bool, id string, binding workers.WorkspaceBinding) error {

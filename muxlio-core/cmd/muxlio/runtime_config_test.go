@@ -37,7 +37,7 @@ func TestRuntimeConfigRedactionProvenanceValidationAndUnappliedChanges(t *testin
 		Addr:                       "127.0.0.1:7600",
 		Adapters:                   adaptersDir,
 		UI:                         uiDir,
-		Workspace:                  workspaceDir,
+		Workspaces:                 workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: workspaceDir}},
 		Capabilities:               []string{"codex"},
 		WorkerCapacity:             2,
 		AttemptTimeoutSeconds:      45,

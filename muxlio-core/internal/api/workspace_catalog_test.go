@@ -50,10 +50,11 @@ func readWorkspaceCatalog(t *testing.T, handler http.Handler, query string) Work
 func TestWorkspaceCatalogAuthorization(t *testing.T) {
 	store := state.New()
 	coordinator := NewCoordinator(store)
-	coordinator.Workspace = "/private/legacy"
+	coordinator.Workspaces = workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: "/private/legacy"}}
 	router := NewRouter(store, workspaceCatalogRunner{Coordinator: coordinator})
 	handler := WithAuth(router, "admin", "worker",
 		AccessGrant{Token: "catalog", Permissions: []string{"workspaces:read"}},
+		AccessGrant{Token: "ws-admin", Permissions: []string{workspaceAdminPermission}},
 		AccessGrant{Token: "revoked", Revoked: true, Permissions: []string{"workspaces:read"}},
 		AccessGrant{Token: "expired", ExpiresAt: "2000-01-01T00:00:00Z", Permissions: []string{"workspaces:read"}},
 		AccessGrant{Token: "reader", RunID: "run", Permissions: []string{"read"}},
@@ -67,7 +68,7 @@ func TestWorkspaceCatalogAuthorization(t *testing.T) {
 		token  string
 		status int
 	}{
-		{"admin", 200}, {"catalog", 200}, {"", 401}, {"unknown", 401},
+		{"admin", 200}, {"catalog", 200}, {"ws-admin", 200}, {"", 401}, {"unknown", 401},
 		{"reader", 403}, {"submitter", 403}, {"worker", 403}, {"scoped-worker", 403},
 		{"mixed-worker", 403}, {"mixed-run", 403}, {"revoked", 403}, {"expired", 403},
 	} {
@@ -81,8 +82,11 @@ func TestWorkspaceCatalogAuthorization(t *testing.T) {
 	if got := requestWorkspaceCatalog(router, http.MethodGet, "", "admin"); got.Code != http.StatusForbidden {
 		t.Fatalf("unwrapped router allowed unauthenticated access: %d", got.Code)
 	}
-	if got := requestWorkspaceCatalog(handler, http.MethodPost, "", "admin"); got.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("POST returned %d", got.Code)
+	if got := requestWorkspaceCatalog(handler, http.MethodPut, "", "admin"); got.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("PUT returned %d", got.Code)
+	}
+	if got := requestWorkspaceCatalog(handler, http.MethodPost, "", "catalog"); got.Code != http.StatusForbidden {
+		t.Fatalf("read-only catalog grant allowed POST: %d", got.Code)
 	}
 	if got := requestWorkspaceCatalog(handler, http.MethodGet, "/other", "catalog"); got.Code != http.StatusForbidden {
 		t.Fatalf("catalog grant authorized another resource: %d", got.Code)
@@ -91,8 +95,96 @@ func TestWorkspaceCatalogAuthorization(t *testing.T) {
 	req.RemoteAddr = "127.0.0.1:1234"
 	response := httptest.NewRecorder()
 	WithAuth(router, "", "").ServeHTTP(response, req)
-	if response.Code != http.StatusUnauthorized {
-		t.Fatalf("accepted implicit loopback operator credential: %d", response.Code)
+	if response.Code != http.StatusOK {
+		t.Fatalf("rejected implicit loopback operator credential for catalog: %d", response.Code)
+	}
+}
+
+type workspaceMutatorRunner struct {
+	workspaceCatalogRunner
+}
+
+func (r workspaceMutatorRunner) AddWorkspace(req WorkspaceCreateRequest) (WorkspaceCatalogEntry, error) {
+	if _, exists := r.workspaceRegistry()[req.ID]; exists {
+		return WorkspaceCatalogEntry{}, WorkspaceHTTPError{Status: http.StatusConflict, Code: CodeInvalidJSON, Message: "already exists"}
+	}
+	workerID := req.WorkerID
+	if workerID == "" {
+		workerID = "local"
+	}
+	r.BindDynamicWorkspace(req.ID, workers.WorkspaceBinding{WorkerID: workerID, Path: req.Path, Aliases: req.Aliases, Digest: req.Digest})
+	return WorkspaceCatalogEntry{WorkspaceID: req.ID, WorkerID: workerID, Aliases: req.Aliases, Digest: req.Digest, DigestConfigured: req.Digest != "", Status: "configured"}, nil
+}
+
+func (r workspaceMutatorRunner) RemoveWorkspace(id string) (string, error) {
+	if _, exists := r.workspaceRegistry()[id]; !exists {
+		return "", WorkspaceHTTPError{Status: http.StatusNotFound, Code: CodeNotFound, Message: "workspace not found"}
+	}
+	r.RemoveWorkspaceBinding(id)
+	return id, nil
+}
+
+func TestWorkspaceCatalogPostAndDelete(t *testing.T) {
+	store := state.New()
+	coordinator := NewCoordinator(store)
+	router := NewRouter(store, workspaceMutatorRunner{workspaceCatalogRunner{Coordinator: coordinator}})
+	handler := WithAuth(router, "admin", "",
+		AccessGrant{Token: "ws-admin", Permissions: []string{workspaceAdminPermission}},
+		AccessGrant{Token: "ws-read", Permissions: []string{workspaceCatalogPermission}},
+	)
+
+	// POST without admin permission -> 403
+	req := httptest.NewRequest(http.MethodPost, "/v1/workspaces", strings.NewReader(`{"id":"demo","path":"/tmp/demo"}`))
+	req.Header.Set("Authorization", "Bearer ws-read")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("read grant POST got %d, want 403", rec.Code)
+	}
+
+	// POST with admin grant -> 201
+	req = httptest.NewRequest(http.MethodPost, "/v1/workspaces", strings.NewReader(`{"id":"demo","path":"/tmp/demo","aliases":["d"]}`))
+	req.Header.Set("Authorization", "Bearer ws-admin")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("admin POST got %d, want 201: %s", rec.Code, rec.Body)
+	}
+
+	// Duplicate POST -> 409
+	req = httptest.NewRequest(http.MethodPost, "/v1/workspaces", strings.NewReader(`{"id":"demo","path":"/tmp/demo"}`))
+	req.Header.Set("Authorization", "Bearer ws-admin")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate POST got %d, want 409: %s", rec.Code, rec.Body)
+	}
+
+	// DELETE with read grant -> 403
+	req = httptest.NewRequest(http.MethodDelete, "/v1/workspaces/demo", nil)
+	req.Header.Set("Authorization", "Bearer ws-read")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("read grant DELETE got %d, want 403", rec.Code)
+	}
+
+	// DELETE with admin grant -> 200
+	req = httptest.NewRequest(http.MethodDelete, "/v1/workspaces/demo", nil)
+	req.Header.Set("Authorization", "Bearer ws-admin")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin DELETE got %d, want 200: %s", rec.Code, rec.Body)
+	}
+
+	// DELETE missing -> 404
+	req = httptest.NewRequest(http.MethodDelete, "/v1/workspaces/demo", nil)
+	req.Header.Set("Authorization", "Bearer ws-admin")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing DELETE got %d, want 404: %s", rec.Code, rec.Body)
 	}
 }
 
@@ -107,11 +199,11 @@ func TestWorkspaceCatalogEmptyAndLegacy(t *testing.T) {
 	if page := readWorkspaceCatalog(t, handler, "?limit=201"); len(page.Workspaces) != 0 || page.Limit != 50 || page.HasMore {
 		t.Fatalf("empty catalog: %+v", page)
 	}
-	coordinator.Workspace = "/private/legacy"
+	coordinator.Workspaces = workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: "/private/legacy"}}
 	page := readWorkspaceCatalog(t, handler, "")
 	if len(page.Workspaces) != 1 || page.Workspaces[0].WorkspaceID != "default" || page.Workspaces[0].WorkerID != "local" ||
 		page.Workspaces[0].Status != "configured" || page.Workspaces[0].OwnerConnected || page.Workspaces[0].DigestConfigured {
-		t.Fatalf("legacy catalog: %+v", page)
+		t.Fatalf("single-workspace catalog: %+v", page)
 	}
 }
 
@@ -132,7 +224,7 @@ func TestWorkspaceCatalogObservationAndRecovery(t *testing.T) {
 		"draining": {WorkerID: "draining", Path: "/private/draining"},
 	}
 	coordinator := NewCoordinator(store)
-	coordinator.Workspace, coordinator.Workspaces = "/private/ignored-legacy", registry
+	coordinator.Workspaces = registry
 	handler := WithAuth(NewRouter(store, workspaceCatalogRunner{Coordinator: coordinator}), "admin", "")
 
 	if page := readWorkspaceCatalog(t, handler, ""); len(page.Workspaces) != len(registry) || page.Workspaces[3].Status != "owner_offline" {
