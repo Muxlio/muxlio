@@ -15,27 +15,27 @@ import (
 	"github.com/muxlio/muxlio-core/internal/api"
 	"github.com/muxlio/muxlio-core/internal/diagnostic"
 	"github.com/muxlio/muxlio-core/internal/environments"
-	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 	"github.com/muxlio/muxlio-core/internal/state"
+	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
 
 type runtimeConfigInit struct {
-	StartedAt        time.Time
-	ServiceVersion   string
-	DeploymentMode   string
-	DataDir          string
-	Addr             string
-	RawConfig        *serviceConfig
-	EffectiveConfig  *serviceConfig
-	AuthToken        string
-	TokenSource      string
-	WorkerToken      string
-	GrantsCount      int
-	TLSCert          string
-	TLSKey           string
-	Workspaces       workers.WorkspaceRegistry
-	Store            *sqlite.Store
+	StartedAt       time.Time
+	ServiceVersion  string
+	DeploymentMode  string
+	DataDir         string
+	Addr            string
+	RawConfig       *serviceConfig
+	EffectiveConfig *serviceConfig
+	AuthToken       string
+	TokenSource     string
+	WorkerToken     string
+	GrantsCount     int
+	TLSCert         string
+	TLSKey          string
+	Workspaces      workers.WorkspaceRegistry
+	Store           *sqlite.Store
 }
 
 type runtimeConfigInspector struct {
@@ -52,6 +52,16 @@ type runtimeConfigInspector struct {
 	activeWorkerTokenDigest [32]byte
 	hasActiveWorkerToken    bool
 	store                   *sqlite.Store
+}
+
+// syncWorkspaces adopts a newly persisted workspace registry as the
+// comparison baseline after a live catalog add/remove rewrote the config
+// file, so server-applied changes do not forever report as unapplied.
+func (ins *runtimeConfigInspector) syncWorkspaces(reg workers.WorkspaceRegistry) {
+	if !ins.hasConfig {
+		return
+	}
+	ins.rawConfig.Workspaces = reg
 }
 
 func newRuntimeConfigInspector(init runtimeConfigInit) *runtimeConfigInspector {
@@ -191,7 +201,7 @@ func (i *runtimeConfigInspector) inspect(_ context.Context) api.RuntimeConfigSna
 
 func (i *runtimeConfigInspector) buildStaticChecks(candidate serviceConfig, meta serviceConfigMeta, loadErr error) api.RuntimeConfigValidationGroup {
 	checks := make([]api.RuntimeConfigValidationCheck, 0, 4)
-	if loadErr != nil && (meta.FileStatus == "missing" || meta.FileStatus == "unreadable" || meta.FileStatus == "invalid_json") {
+	if loadErr != nil {
 		checks = append(checks, api.RuntimeConfigValidationCheck{
 			Name:    "config_source",
 			Scope:   "static",
@@ -211,14 +221,7 @@ func (i *runtimeConfigInspector) buildStaticChecks(candidate serviceConfig, meta
 		})
 	}
 
-	if loadErr != nil && meta.FileStatus == "invalid_config" {
-		checks = append(checks, api.RuntimeConfigValidationCheck{
-			Name:    "service_schema_and_policies",
-			Scope:   "static",
-			Status:  "fail",
-			Message: meta.FileError,
-		})
-	} else if loadErr == nil {
+	if loadErr == nil {
 		checks = append(checks, api.RuntimeConfigValidationCheck{
 			Name:    "service_schema_and_policies",
 			Scope:   "static",
@@ -459,18 +462,18 @@ func projectEffectiveConfig(c serviceConfig, init runtimeConfigInit) api.Runtime
 
 func projectStandaloneEffectiveConfig(init runtimeConfigInit) api.RuntimeConfigEffective {
 	return api.RuntimeConfigEffective{
-		Addr:                   init.Addr,
-		RuntimeDir:             init.DataDir,
-		Workspaces:             projectWorkspaces(init.Workspaces),
-		Capabilities:           []string{},
+		Addr:                    init.Addr,
+		RuntimeDir:              init.DataDir,
+		Workspaces:              projectWorkspaces(init.Workspaces),
+		Capabilities:            []string{},
 		EffectiveAttemptTimeout: "default",
-		EffectiveShutdownGrace: defaultShutdownGracePeriod.String(),
-		IsolationBackends:      []string{},
-		Admission:              api.RuntimeConfigAdmissionSummary{},
-		Executors:              []api.RuntimeConfigExecutorSummary{},
-		EnvironmentProfiles:    []api.RuntimeConfigEnvironmentProfileSummary{},
-		ProtectedProfiles:      api.RuntimeConfigProtectedProfilesSummary{Redacted: true},
-		WorkerEnv:              api.RuntimeConfigWorkerEnvSummary{Keys: []string{}},
+		EffectiveShutdownGrace:  defaultShutdownGracePeriod.String(),
+		IsolationBackends:       []string{},
+		Admission:               api.RuntimeConfigAdmissionSummary{},
+		Executors:               []api.RuntimeConfigExecutorSummary{},
+		EnvironmentProfiles:     []api.RuntimeConfigEnvironmentProfileSummary{},
+		ProtectedProfiles:       api.RuntimeConfigProtectedProfilesSummary{Redacted: true},
+		WorkerEnv:               api.RuntimeConfigWorkerEnvSummary{Keys: []string{}},
 		Auth: api.RuntimeConfigAuthSummary{
 			TokenConfigured:       init.AuthToken != "",
 			TokenSource:           init.TokenSource,
@@ -670,20 +673,78 @@ func compareServiceConfigs(active, candidate serviceConfig, activeTokenDigest [3
 }
 
 func authChanged(active, candidate serviceConfig, activeTokenDigest [32]byte, hasActiveToken bool, activeWorkerTokenDigest [32]byte, hasActiveWorkerToken bool) bool {
-	if active.TokenFile != candidate.TokenFile || active.Token != candidate.Token {
-		return true
-	}
+	// Compare resolved credentials (env, then literal, then token-file
+	// contents) exactly as startup resolves them, so token-file rotation is
+	// detected and tokenFile setups do not false-positive on source shape.
 	if envTok := loadToken("", ""); envTok != "" {
 		if !hasActiveToken || sha256.Sum256([]byte(envTok)) != activeTokenDigest {
 			return true
 		}
+	} else if resolved := readConfiguredAuthToken(candidate.configPath); resolved != "" {
+		if !hasActiveToken || sha256.Sum256([]byte(resolved)) != activeTokenDigest {
+			return true
+		}
+	} else if active.TokenFile != candidate.TokenFile || active.Token != candidate.Token {
+		return true
+	} else if candidate.TokenFile != "" && hasActiveToken {
+		// A configured token file that no longer resolves (deleted or
+		// emptied) changes the credential a restart would load.
+		return true
 	}
 	if envWorkerTok := strings.TrimSpace(os.Getenv("MUXLIO_WORKER_TOKEN")); envWorkerTok != "" {
 		if !hasActiveWorkerToken || sha256.Sum256([]byte(envWorkerTok)) != activeWorkerTokenDigest {
 			return true
 		}
+	} else if resolved := readConfiguredWorkerToken(candidate.configPath); resolved != "" {
+		if !hasActiveWorkerToken || sha256.Sum256([]byte(resolved)) != activeWorkerTokenDigest {
+			return true
+		}
+	} else {
+		// The worker credential is not a serviceConfig field; compare the
+		// configured sources in the raw files. A source that was resolvable
+		// at startup (hasActiveWorkerToken) but no longer resolves, or a
+		// source that appears/disappears/changes, is a change. The same
+		// source unresolved at both ends means the active token was
+		// generated at startup and the file is unchanged: not evidence.
+		candSrc, candOK := configuredWorkerTokenSource(candidate.configPath)
+		actSrc, actOK := configuredWorkerTokenSource(active.configPath)
+		switch {
+		case candOK && actOK && candSrc == actSrc && !hasActiveWorkerToken:
+			// unchanged, never persisted
+		case candOK != actOK || candSrc != actSrc:
+			return true
+		case candOK && hasActiveWorkerToken:
+			return true
+		}
 	}
 	return false
+}
+
+// configuredWorkerTokenSource reports the worker credential source named in
+// the raw config file ("workerToken:<value>" or "workerTokenFile:<path>").
+func configuredWorkerTokenSource(configPath string) (string, bool) {
+	if configPath == "" {
+		return "", false
+	}
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return "", false
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(raw, &top) != nil {
+		return "", false
+	}
+	for _, key := range []string{"workerToken", "workerTokenFile"} {
+		v, ok := top[key]
+		if !ok {
+			continue
+		}
+		var s string
+		if json.Unmarshal(v, &s) == nil && strings.TrimSpace(s) != "" {
+			return key + ":" + s, true
+		}
+	}
+	return "", false
 }
 
 func detectStandaloneEnvOverrides() []api.RuntimeConfigEnvOverride {

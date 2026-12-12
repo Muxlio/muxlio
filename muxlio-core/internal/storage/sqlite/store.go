@@ -3513,6 +3513,15 @@ func (s *Store) RetireWorkflowVersion(digest string) error {
 		return err
 	}
 	defer tx.Rollback()
+	var pins int
+	if err := tx.QueryRow(`SELECT
+		(SELECT COUNT(*) FROM schedules WHERE json_extract(CAST(definition_json AS TEXT), '$.workflowDigest') = ? AND COALESCE(json_extract(CAST(definition_json AS TEXT), '$.archived'), 0) = 0) +
+		(SELECT COUNT(*) FROM triggers WHERE json_extract(CAST(definition_json AS TEXT), '$.workflowDigest') = ? AND COALESCE(json_extract(CAST(definition_json AS TEXT), '$.archived'), 0) = 0)`, digest, digest).Scan(&pins); err != nil {
+		return err
+	}
+	if pins > 0 {
+		return fmt.Errorf("%w: %d active schedule(s)/trigger(s) pin digest %q", state.ErrWorkflowVersionPinned, pins, digest)
+	}
 	result, err := tx.Exec(`UPDATE workflow_versions SET retired=1 WHERE digest=?
 		AND NOT EXISTS (SELECT 1 FROM named_workflows WHERE current_digest=?)`, digest, digest)
 	if err != nil {

@@ -119,7 +119,7 @@ func cmdWorkspace(args []string, dataDir string, jsonOut bool) int {
 		binding.Path = fs.Arg(1)
 		err = addWorkspace(path, explicitConfig, fs.Arg(0), binding)
 	case "remove":
-		_, err = removeWorkspaceQuiet(path, explicitConfig, fs.Arg(0))
+		_, err = removeWorkspaceQuiet(path, explicitConfig, fs.Arg(0), false)
 	default:
 		err = readWorkspaces(path, explicitConfig, action, fs.Arg(0), jsonOut)
 	}
@@ -319,7 +319,7 @@ func addWorkspaceQuiet(path string, explicit bool, id string, binding workers.Wo
 		}
 		binding.Path = canonical
 	}
-	err := editWorkspaceConfig(path, explicit, true, func(config *workspaceConfig) (workspaceEntry, error) {
+	err := editWorkspaceConfig(path, explicit, true, true, func(config *workspaceConfig) (workspaceEntry, error) {
 		if _, exists := config.registry[id]; exists {
 			return workspaceEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeInvalidJSON, Message: fmt.Sprintf("workspace %q already exists", id)}
 		}
@@ -354,9 +354,9 @@ func addWorkspaceQuiet(path string, explicit bool, id string, binding workers.Wo
 	return binding, err
 }
 
-func removeWorkspaceQuiet(path string, explicit bool, target string) (string, error) {
+func removeWorkspaceQuiet(path string, explicit bool, target string, quiet bool) (string, error) {
 	var removedID string
-	err := editWorkspaceConfig(path, explicit, false, func(config *workspaceConfig) (workspaceEntry, error) {
+	err := editWorkspaceConfig(path, explicit, false, quiet, func(config *workspaceConfig) (workspaceEntry, error) {
 		id, binding, err := config.registry.Resolve(target)
 		if err != nil {
 			return workspaceEntry{}, api.WorkspaceHTTPError{Status: http.StatusNotFound, Code: api.CodeNotFound, Message: err.Error()}
@@ -394,7 +394,7 @@ func addWorkspace(path string, explicit bool, id string, binding workers.Workspa
 		binding.Path = canonical
 	}
 
-	return editWorkspaceConfig(path, explicit, true, func(config *workspaceConfig) (workspaceEntry, error) {
+	return editWorkspaceConfig(path, explicit, true, false, func(config *workspaceConfig) (workspaceEntry, error) {
 		if _, exists := config.registry[id]; exists {
 			return workspaceEntry{}, fmt.Errorf("workspace %q already exists", id)
 		}
@@ -428,7 +428,7 @@ func addWorkspace(path string, explicit bool, id string, binding workers.Workspa
 	})
 }
 
-func editWorkspaceConfig(path string, explicit, adding bool, edit func(*workspaceConfig) (workspaceEntry, error)) error {
+func editWorkspaceConfig(path string, explicit, adding, quiet bool, edit func(*workspaceConfig) (workspaceEntry, error)) error {
 	if _, err := os.Lstat(path); err == nil {
 		// Replace the selected config target, preserving a symlink to it.
 		path, err = filepath.EvalSymlinks(path)
@@ -472,6 +472,9 @@ func editWorkspaceConfig(path string, explicit, adding bool, edit func(*workspac
 	}
 	if err := writeRuntimeConfig(path, append(raw, '\n')); err != nil {
 		return fmt.Errorf("writing config %q: %w", path, err)
+	}
+	if quiet {
+		return nil
 	}
 	action := "Added"
 	if !adding {

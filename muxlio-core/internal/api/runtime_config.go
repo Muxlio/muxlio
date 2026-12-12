@@ -2,8 +2,10 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/muxlio/muxlio-core/internal/diagnostic"
@@ -23,15 +25,15 @@ type RuntimeConfigProvider interface {
 // GET /v1/system/config. It never includes raw secrets, credentials, protected
 // profile bodies, or raw environment variable values.
 type RuntimeConfigSnapshot struct {
-	ServiceVersion string                      `json:"serviceVersion"`
-	StartedAt      time.Time                   `json:"startedAt"`
-	DeploymentMode string                      `json:"deploymentMode"` // "service" | "standalone"
-	ObservedAt     time.Time                   `json:"observedAt"`
-	Source         RuntimeConfigSource         `json:"source"`
-	Effective      RuntimeConfigEffective      `json:"effective"`
-	Comparison     RuntimeConfigComparison     `json:"comparison"`
-	Validation     RuntimeConfigValidation     `json:"validation"`
-	Observed       RuntimeConfigObservedState  `json:"observed"`
+	ServiceVersion string                     `json:"serviceVersion"`
+	StartedAt      time.Time                  `json:"startedAt"`
+	DeploymentMode string                     `json:"deploymentMode"` // "service" | "standalone"
+	ObservedAt     time.Time                  `json:"observedAt"`
+	Source         RuntimeConfigSource        `json:"source"`
+	Effective      RuntimeConfigEffective     `json:"effective"`
+	Comparison     RuntimeConfigComparison    `json:"comparison"`
+	Validation     RuntimeConfigValidation    `json:"validation"`
+	Observed       RuntimeConfigObservedState `json:"observed"`
 }
 
 // RuntimeConfigSource describes where configuration was loaded from and which
@@ -58,26 +60,26 @@ type RuntimeConfigEnvOverride struct {
 // RuntimeConfigEffective is the explicitly allowlisted projection of the
 // running coordinator's static configuration.
 type RuntimeConfigEffective struct {
-	Addr                       string                                 `json:"addr"`
-	RuntimeDir                 string                                 `json:"runtimeDir"`
-	AgentHome                  string                                 `json:"agentHome,omitempty"`
-	AdaptersDir                string                                 `json:"adaptersDir,omitempty"`
-	UIDir                      string                                 `json:"uiDir,omitempty"`
-	Workspaces                 []RuntimeConfigWorkspaceSummary        `json:"workspaces"`
-	Capabilities               []string                               `json:"capabilities"`
-	WorkerCapacity             int                                    `json:"workerCapacity"`
-	AttemptTimeoutSeconds      int                                    `json:"attemptTimeoutSeconds"`
-	EffectiveAttemptTimeout    string                                 `json:"effectiveAttemptTimeout"`
-	ShutdownGracePeriodSeconds *float64                               `json:"shutdownGracePeriodSeconds,omitempty"`
-	EffectiveShutdownGrace     string                                 `json:"effectiveShutdownGrace"`
-	IsolationBackends          []string                               `json:"isolationBackends"`
-	Admission                  RuntimeConfigAdmissionSummary          `json:"admission"`
+	Addr                       string                                   `json:"addr"`
+	RuntimeDir                 string                                   `json:"runtimeDir"`
+	AgentHome                  string                                   `json:"agentHome,omitempty"`
+	AdaptersDir                string                                   `json:"adaptersDir,omitempty"`
+	UIDir                      string                                   `json:"uiDir,omitempty"`
+	Workspaces                 []RuntimeConfigWorkspaceSummary          `json:"workspaces"`
+	Capabilities               []string                                 `json:"capabilities"`
+	WorkerCapacity             int                                      `json:"workerCapacity"`
+	AttemptTimeoutSeconds      int                                      `json:"attemptTimeoutSeconds"`
+	EffectiveAttemptTimeout    string                                   `json:"effectiveAttemptTimeout"`
+	ShutdownGracePeriodSeconds *float64                                 `json:"shutdownGracePeriodSeconds,omitempty"`
+	EffectiveShutdownGrace     string                                   `json:"effectiveShutdownGrace"`
+	IsolationBackends          []string                                 `json:"isolationBackends"`
+	Admission                  RuntimeConfigAdmissionSummary            `json:"admission"`
 	Executors                  []RuntimeConfigExecutorSummary           `json:"executors"`
 	EnvironmentProfiles        []RuntimeConfigEnvironmentProfileSummary `json:"environmentProfiles"`
-	ProtectedProfiles          RuntimeConfigProtectedProfilesSummary  `json:"protectedProfiles"`
-	WorkerEnv                  RuntimeConfigWorkerEnvSummary          `json:"workerEnv"`
-	Auth                       RuntimeConfigAuthSummary               `json:"auth"`
-	MCP                        RuntimeConfigMCPSummary                `json:"mcp"`
+	ProtectedProfiles          RuntimeConfigProtectedProfilesSummary    `json:"protectedProfiles"`
+	WorkerEnv                  RuntimeConfigWorkerEnvSummary            `json:"workerEnv"`
+	Auth                       RuntimeConfigAuthSummary                 `json:"auth"`
+	MCP                        RuntimeConfigMCPSummary                  `json:"mcp"`
 }
 
 type RuntimeConfigWorkspaceSummary struct {
@@ -90,14 +92,14 @@ type RuntimeConfigWorkspaceSummary struct {
 }
 
 type RuntimeConfigAdmissionSummary struct {
-	Configured    bool                               `json:"configured"`
-	GlobalCap     int                                `json:"globalCap,omitempty"`
-	PerRunCap     int                                `json:"perRunCap,omitempty"`
-	ExecutorCaps  map[string]int                     `json:"executorCaps,omitempty"`
-	KeyCaps       map[string]int                     `json:"keyCaps,omitempty"`
-	ProviderCaps  map[string]int                     `json:"providerCaps,omitempty"`
-	ProviderRates map[string]state.AdmissionRate     `json:"providerRates,omitempty"`
-	Executors     map[string]state.AdmissionDemand   `json:"executors,omitempty"`
+	Configured    bool                             `json:"configured"`
+	GlobalCap     int                              `json:"globalCap,omitempty"`
+	PerRunCap     int                              `json:"perRunCap,omitempty"`
+	ExecutorCaps  map[string]int                   `json:"executorCaps,omitempty"`
+	KeyCaps       map[string]int                   `json:"keyCaps,omitempty"`
+	ProviderCaps  map[string]int                   `json:"providerCaps,omitempty"`
+	ProviderRates map[string]state.AdmissionRate   `json:"providerRates,omitempty"`
+	Executors     map[string]state.AdmissionDemand `json:"executors,omitempty"`
 }
 
 type RuntimeConfigExecutorSummary struct {
@@ -235,6 +237,28 @@ func handleRuntimeConfig(w http.ResponseWriter, r *http.Request, runner Runner, 
 	writeJSON(w, http.StatusOK, snapshot)
 }
 
+// Observed worker/assignment counts are cached briefly: the underlying
+// listings scan the full run history, so recomputing them on every config
+// GET degrades monotonically with history size.
+type observedStateCacheEntry struct {
+	key     string
+	at      time.Time
+	ok      bool
+	workers bool
+	active  bool
+
+	registered int
+	connected  int
+	draining   int
+	capacity   int
+	activeAsg  int
+}
+
+var (
+	observedCacheMu sync.Mutex
+	observedCache   observedStateCacheEntry
+)
+
 func enrichObservedRuntimeState(snapshot *RuntimeConfigSnapshot, store state.Store, health SubsystemHealthProvider) {
 	now := time.Now().UTC()
 	snapshot.ObservedAt = now
@@ -250,44 +274,63 @@ func enrichObservedRuntimeState(snapshot *RuntimeConfigSnapshot, store state.Sto
 		snapshot.Observed.Subsystems = []RuntimeConfigSubsystemSummary{}
 	}
 	if store != nil {
-		if reg, ok := store.(workerRegistry); ok {
-			if workersList, err := reg.ListWorkers(time.Time{}); err == nil {
-				snapshot.Observed.RegisteredWorkers = len(workersList)
-				connected := 0
-				draining := 0
-				capacity := 0
-				for _, w := range workersList {
-					capacity += w.Capacity
-					if w.Draining {
-						draining++
-					}
-					if !w.LastSeen.IsZero() && now.Sub(w.LastSeen) <= 2*time.Minute {
-						connected++
-					}
-				}
-				snapshot.Observed.ConnectedWorkers = connected
-				snapshot.Observed.DrainingWorkers = draining
-				snapshot.Observed.TotalCapacity = capacity
+		cacheKey := fmt.Sprintf("%p", store)
+		observedCacheMu.Lock()
+		cached := observedCache
+		observedCacheMu.Unlock()
+		if cached.ok && cached.key == cacheKey && time.Since(cached.at) < 5*time.Second {
+			if cached.workers {
+				snapshot.Observed.RegisteredWorkers = cached.registered
+				snapshot.Observed.ConnectedWorkers = cached.connected
+				snapshot.Observed.DrainingWorkers = cached.draining
+				snapshot.Observed.TotalCapacity = cached.capacity
 			}
-		}
-		if assignStore, ok := store.(interface {
-			ListAssignments(string) ([]state.Assignment, error)
-		}); ok {
-			if runs, err := store.ListRuns(); err == nil {
-				active := 0
-				for _, run := range runs {
-					if run.State == "running" || run.State == "waiting" || run.State == "paused" {
-						if assignments, err := assignStore.ListAssignments(run.ID); err == nil {
-							for _, a := range assignments {
-								if a.State == "active" || a.State == "leased" || a.State == "dispatched" {
-									active++
+			if cached.active {
+				snapshot.Observed.ActiveAssignments = cached.activeAsg
+			}
+		} else {
+			fresh := observedStateCacheEntry{key: cacheKey, at: now, ok: true}
+			if reg, ok := store.(workerRegistry); ok {
+				if workersList, err := reg.ListWorkers(time.Time{}); err == nil {
+					fresh.workers = true
+					fresh.registered = len(workersList)
+					for _, w := range workersList {
+						fresh.capacity += w.Capacity
+						if w.Draining {
+							fresh.draining++
+						}
+						if !w.LastSeen.IsZero() && now.Sub(w.LastSeen) <= 2*time.Minute {
+							fresh.connected++
+						}
+					}
+					snapshot.Observed.RegisteredWorkers = fresh.registered
+					snapshot.Observed.ConnectedWorkers = fresh.connected
+					snapshot.Observed.DrainingWorkers = fresh.draining
+					snapshot.Observed.TotalCapacity = fresh.capacity
+				}
+			}
+			if assignStore, ok := store.(interface {
+				ListAssignments(string) ([]state.Assignment, error)
+			}); ok {
+				if runs, err := store.ListRuns(); err == nil {
+					fresh.active = true
+					for _, run := range runs {
+						if run.State == "running" || run.State == "waiting" || run.State == "paused" {
+							if assignments, err := assignStore.ListAssignments(run.ID); err == nil {
+								for _, a := range assignments {
+									if a.State == "active" || a.State == "leased" || a.State == "dispatched" {
+										fresh.activeAsg++
+									}
 								}
 							}
 						}
 					}
+					snapshot.Observed.ActiveAssignments = fresh.activeAsg
 				}
-				snapshot.Observed.ActiveAssignments = active
 			}
+			observedCacheMu.Lock()
+			observedCache = fresh
+			observedCacheMu.Unlock()
 		}
 	}
 	if health != nil {

@@ -192,7 +192,9 @@ func newRouterWithQuota(store state.Store, runner Runner, artifactDriver artifac
 		}
 		if r.Method == http.MethodDelete {
 			if err := store.RetireWorkflowVersion(digest); err != nil {
-				if errors.Is(err, state.ErrWorkflowVersionCurrent) {
+				if errors.Is(err, state.ErrWorkflowVersionPinned) {
+					writeError(w, http.StatusConflict, CodeWorkflowVersionPinned, err.Error())
+				} else if errors.Is(err, state.ErrWorkflowVersionCurrent) {
 					writeError(w, http.StatusConflict, CodeWorkflowVersionCurrent, err.Error())
 				} else {
 					writeError(w, http.StatusNotFound, CodeNotFound, err.Error())

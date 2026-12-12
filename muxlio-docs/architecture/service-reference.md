@@ -265,7 +265,7 @@ directory (`/private/tmp/muxlio` on macOS, `/tmp/muxlio` on Linux) as the
 reserved `muxlio` workspace bound to the local worker. This workspace is always
 present and **cannot be removed** via the API or CLI. The directory is cleared
 on reboot; set `MUXLIO_WORKSPACE` or configure `workspaces` explicitly when
-persistence is needed. The reserved workspace ID is `muxlio`; use that in
+persistence is needed. The reserved workspace ID is `default`; use that in
 `workspaceId` when submitting runs that should execute in the shared temp
 directory.
 

@@ -862,11 +862,13 @@ func inspectWorkspaceDependencies(root string) (backupDependencies, error) {
 		return deps, err
 	}
 	var config *struct {
+		Workspace  string                     `json:"workspace"`
 		Workspaces map[string]json.RawMessage `json:"workspaces"`
 	}
 	if err := json.Unmarshal(raw, &config); err != nil || config == nil {
 		return deps, fmt.Errorf("runtime config must be a JSON object")
 	}
+	deps.LegacyWorkspace = config.Workspace != ""
 	for id := range config.Workspaces {
 		deps.WorkspaceIDs = append(deps.WorkspaceIDs, id)
 	}

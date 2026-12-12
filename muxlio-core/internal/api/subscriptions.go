@@ -52,7 +52,11 @@ func registerSubscriptions(mux *http.ServeMux, store state.Store) {
 					writeError(w, 500, CodeStoreError, "could not list subscriptions")
 					return
 				}
-				writeJSON(w, 200, map[string]any{"subscriptions": items})
+				if items == nil {
+					items = []subscription.Subscription{}
+				}
+				page, total, hasMore := paginateQuery(items, r)
+				writeJSON(w, 200, map[string]any{"subscriptions": page, "total": total, "hasMore": hasMore})
 			case http.MethodPost:
 				var req subscriptionWriteRequest
 				dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
@@ -67,6 +71,7 @@ func registerSubscriptions(mux *http.ServeMux, store state.Store) {
 					return
 				}
 				sub := req.Subscription
+				sub.ManagedBy = ""
 				sub.Secret = req.Secret
 				sub.Enabled = req.Enabled == nil || *req.Enabled
 				sub.MaxRetries = subscription.DefaultMaxRetries
@@ -184,6 +189,9 @@ func registerSubscriptions(mux *http.ServeMux, store state.Store) {
 				}
 				sub := base.Subscription
 				sub.ID = id
+				sub.ManagedBy = cur.ManagedBy
+				sub.Archived = cur.Archived
+				sub.ArchivedAt = cur.ArchivedAt
 				if base.Secret != "" {
 					sub.Secret = base.Secret
 				} else {

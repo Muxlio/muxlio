@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // WorkspaceBinding is operator authority, never a client-supplied path. A
@@ -199,4 +201,83 @@ func ApplyAuthorizedWorkspace(req ExecuteRequest, workerID string, registry Work
 	inputs["workspace"] = path
 	req.Inputs = inputs
 	return req, nil
+}
+
+// SharedWorkspaceRegistry is a concurrency-safe WorkspaceRegistry for a
+// worker that runs in-process with the coordinator. Bindings added through
+// Set are visible to Resolve/Snapshot/LocalBindings immediately and bump
+// Version so the worker can re-advertise its workspace identity labels.
+type SharedWorkspaceRegistry struct {
+	mu       sync.RWMutex
+	bindings WorkspaceRegistry
+	version  atomic.Uint64
+}
+
+func NewSharedWorkspaceRegistry(bindings WorkspaceRegistry) *SharedWorkspaceRegistry {
+	clone := make(WorkspaceRegistry, len(bindings))
+	for id, binding := range bindings {
+		clone[id] = binding
+	}
+	return &SharedWorkspaceRegistry{bindings: clone}
+}
+
+func (s *SharedWorkspaceRegistry) Snapshot() WorkspaceRegistry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	clone := make(WorkspaceRegistry, len(s.bindings))
+	for id, binding := range s.bindings {
+		clone[id] = binding
+	}
+	return clone
+}
+
+func (s *SharedWorkspaceRegistry) Resolve(idOrAlias string) (string, WorkspaceBinding, error) {
+	return s.Snapshot().Resolve(idOrAlias)
+}
+
+func (s *SharedWorkspaceRegistry) LocalBindings(workerID string) (WorkspaceRegistry, error) {
+	return s.Snapshot().LocalBindings(workerID)
+}
+
+// LocalBindingsWithVersion snapshots the local bindings together with the
+// registry version they correspond to, atomically. Callers that advertise
+// the snapshot must record exactly this version as registered: a version
+// read separately from the snapshot can name a later state whose bindings
+// the snapshot does not contain.
+func (s *SharedWorkspaceRegistry) LocalBindingsWithVersion(workerID string) (WorkspaceRegistry, uint64, error) {
+	s.mu.RLock()
+	clone := make(WorkspaceRegistry, len(s.bindings))
+	for id, binding := range s.bindings {
+		clone[id] = binding
+	}
+	version := s.version.Load()
+	s.mu.RUnlock()
+	bindings, err := clone.LocalBindings(workerID)
+	return bindings, version, err
+}
+
+func (s *SharedWorkspaceRegistry) Set(id string, binding WorkspaceBinding) {
+	s.mu.Lock()
+	if s.bindings == nil {
+		s.bindings = WorkspaceRegistry{}
+	}
+	s.bindings[id] = binding
+	// Bump under the lock so a snapshot+version pair can never observe the
+	// new binding with the old version (or vice versa).
+	s.version.Add(1)
+	s.mu.Unlock()
+}
+
+func (s *SharedWorkspaceRegistry) Delete(id string) {
+	s.mu.Lock()
+	_, existed := s.bindings[id]
+	if existed {
+		delete(s.bindings, id)
+		s.version.Add(1)
+	}
+	s.mu.Unlock()
+}
+
+func (s *SharedWorkspaceRegistry) Version() uint64 {
+	return s.version.Load()
 }

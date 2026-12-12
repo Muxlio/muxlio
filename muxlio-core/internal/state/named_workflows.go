@@ -13,6 +13,7 @@ var (
 	ErrNamedWorkflowConflict       = errors.New("muxlio: workflow current revision changed or ID already exists")
 	ErrWorkflowVersionNotPublished = errors.New("muxlio: digest is not published in this workflow")
 	ErrWorkflowVersionCurrent      = errors.New("muxlio: workflow version is current for a named workflow")
+	ErrWorkflowVersionPinned       = errors.New("muxlio: workflow version is pinned by an active schedule or trigger")
 )
 
 type NamedWorkflowVersion struct {

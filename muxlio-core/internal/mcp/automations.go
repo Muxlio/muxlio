@@ -3,14 +3,13 @@ package mcp
 // automations.go exposes inbound webhook triggers and outbound event
 // subscriptions through MCP tools. It reuses the existing REST API contracts
 // without interpreting domain-specific fields; all business logic lives in the
-// coordinator. Secret-dependent operations (create, rotate-secret) require the
-// caller to provision secrets through the existing operator-side --secret-file
-// mechanism before calling the MCP tool; the MCP layer never accepts raw secret
-// material through conversational prompts.
+// coordinator. HMAC secrets supplied to create/update tools are forwarded
+// directly to the coordinator and are never included in tool results.
 
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -30,6 +29,7 @@ func triggerDefinitionFields() map[string]any {
 		"workflowDigest":       map[string]any{"type": "string"},
 		"workspaceId":          map[string]any{"type": "string"},
 		"environmentProfile":   map[string]any{"type": "string"},
+		"secret":               map[string]any{"type": "string", "minLength": 16, "description": "HMAC signing secret (at least 16 bytes). Forwarded only to the coordinator and never returned in results."},
 		"enabled":              map[string]any{"type": "boolean"},
 		"signatureScheme":      map[string]any{"type": "string"},
 		"signatureHeader":      map[string]any{"type": "string"},
@@ -52,7 +52,9 @@ func triggerDefinitionFields() map[string]any {
 func triggerCreateSchema() map[string]any {
 	p := triggerDefinitionFields()
 	delete(p, "expectedRevision")
-	s := objectSchema(p, "id")
+	// The coordinator always requires the signing secret on create;
+	// requiring it here keeps schema-trusting clients from always failing.
+	s := objectSchema(p, "id", "secret")
 	return s
 }
 
@@ -79,6 +81,7 @@ func subscriptionDefinitionFields() map[string]any {
 		"eventTypes":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "description": "Event type filters. Use * for all, category.* for a category, or exact types like run.succeeded."},
 		"payloadMode":       map[string]any{"type": "string", "enum": []string{"event", "notification"}},
 		"enabled":           map[string]any{"type": "boolean"},
+		"secret":            map[string]any{"type": "string", "minLength": 16, "description": "HMAC signing secret (at least 16 bytes). Forwarded only to the coordinator and never returned in results."},
 		"maxRetries":        map[string]any{"type": "integer", "minimum": 0, "maximum": 50},
 		"redactFields":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Payload fields to redact from outbound deliveries."},
 		"signatureScheme":   map[string]any{"type": "string"},
@@ -94,7 +97,7 @@ func subscriptionCreateSchema() map[string]any {
 	p := subscriptionDefinitionFields()
 	delete(p, "expectedRevision")
 	delete(p, "cancelPending")
-	return objectSchema(p, "id", "target", "eventTypes")
+	return objectSchema(p, "id", "target", "eventTypes", "secret")
 }
 
 func subscriptionUpdateSchema() map[string]any {
@@ -120,8 +123,8 @@ func triggerTools() []toolDef {
 	return []toolDef{
 		{
 			Name:        "list_triggers",
-			Description: "List all inbound webhook triggers. Returns trigger definitions without signing secrets, previous secrets, or authorization tokens. Requires automations:read.",
-			InputSchema: objectSchema(map[string]any{}),
+			Description: "List inbound webhook triggers (paginated with limit/offset, default limit 200). Returns trigger definitions without signing secrets, previous secrets, or authorization tokens. Requires automations:read.",
+			InputSchema: objectSchema(map[string]any{"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}, "offset": map[string]any{"type": "integer", "minimum": 0}}),
 		},
 		{
 			Name:        "get_trigger",
@@ -130,16 +133,15 @@ func triggerTools() []toolDef {
 		},
 		{
 			Name: "create_trigger",
-			Description: "Create an inbound webhook trigger. Supply all definition fields except the HMAC secret. " +
-				"The secret must be provisioned through the operator-side --secret-file mechanism before calling this tool. " +
-				"Do not paste secrets into conversational prompts. Requires automations:admin and submission authority.",
+			Description: "Create an inbound webhook trigger. Supply all definition fields including the HMAC secret (at least 16 bytes); " +
+				"the secret is forwarded only to the coordinator and never returned. Requires automations:admin and submission authority.",
 			InputSchema: triggerCreateSchema(),
 		},
 		{
 			Name: "update_trigger",
 			Description: "Update a trigger definition with optimistic concurrency. Omitted fields retain their current values. " +
-				"expectedRevision is required to prevent lost-update conflicts. The secret is not updated here; " +
-				"use the CLI `muxlio triggers rotate-secret --secret-file FILE --expected-revision N` command for secret rotation. " +
+				"expectedRevision is required to prevent lost-update conflicts. Supply secret to rotate the signing secret; " +
+				"secrets are never returned. " +
 				"Cannot modify deployment-managed triggers. Requires automations:admin.",
 			InputSchema: triggerUpdateSchema(),
 		},
@@ -179,8 +181,8 @@ func subscriptionTools() []toolDef {
 	return []toolDef{
 		{
 			Name:        "list_subscriptions",
-			Description: "List all outbound event subscriptions. Returns subscription definitions without signing secrets or authorization tokens. Requires automations:read.",
-			InputSchema: objectSchema(map[string]any{}),
+			Description: "List outbound event subscriptions (paginated with limit/offset, default limit 200). Returns subscription definitions without signing secrets or authorization tokens. Requires automations:read.",
+			InputSchema: objectSchema(map[string]any{"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}, "offset": map[string]any{"type": "integer", "minimum": 0}}),
 		},
 		{
 			Name:        "get_subscription",
@@ -189,17 +191,15 @@ func subscriptionTools() []toolDef {
 		},
 		{
 			Name: "create_subscription",
-			Description: "Create an outbound event subscription. Supply all definition fields except the HMAC signing secret. " +
-				"The secret must be provisioned through the operator-side --secret-file mechanism before calling this tool. " +
-				"Do not paste secrets into conversational prompts. target must be an https://, http://, or local:<hookname> URL. " +
+			Description: "Create an outbound event subscription. Supply all definition fields including the HMAC signing secret (at least 16 bytes); " +
+				"the secret is forwarded only to the coordinator and never returned. target must be an https://, http://, or local:<hookname> URL. " +
 				"Destination validation and delivery security controls are enforced by the coordinator. Requires automations:admin.",
 			InputSchema: subscriptionCreateSchema(),
 		},
 		{
 			Name: "update_subscription",
 			Description: "Update a subscription definition with optimistic concurrency. Omitted fields retain their current values. " +
-				"expectedRevision is required. The signing secret is not updated here; " +
-				"use the CLI `muxlio subscriptions rotate-secret --secret-file FILE --expected-revision N` command for secret rotation. Requires automations:admin.",
+				"expectedRevision is required. Supply secret to rotate the signing secret; secrets are never returned. Requires automations:admin.",
 			InputSchema: subscriptionUpdateSchema(),
 		},
 		{
@@ -247,11 +247,7 @@ func subscriptionTools() []toolDef {
 func (s *server) dispatchTriggerTool(name string, args json.RawMessage) toolCallResult {
 	switch name {
 	case "list_triggers":
-		resp, err := s.api.get("/v1/triggers", nil)
-		if err != nil {
-			return errResult("coordinator request failed: " + err.Error())
-		}
-		return apiResultOrError(resp)
+		return s.collectionPageRequest("/v1/triggers", "triggers", args)
 
 	case "get_trigger":
 		var p struct {
@@ -267,18 +263,15 @@ func (s *server) dispatchTriggerTool(name string, args json.RawMessage) toolCall
 		return apiResultOrError(resp)
 
 	case "create_trigger":
-		// The coordinator's create endpoint accepts the full trigger definition
-		// plus an optional "secret" field. MCP never supplies the secret; the
-		// operator provisions it through the --secret-file mechanism before
-		// calling this tool. The body is forwarded verbatim, which correctly
-		// omits the secret — the coordinator will reject the request if the
-		// secret has not been embedded by an operator-side pipeline.
+		// The definition (including any secret) is forwarded verbatim to the
+		// coordinator, which validates and stores it; secrets are never
+		// present in REST responses or MCP results.
 		body, err := parseAutomationObject(args)
 		if err != nil {
 			return errResult("trigger definition must be a JSON object")
 		}
-		if hasAutomationSecretField(body) {
-			return errResult("trigger secrets cannot be supplied through MCP; provision the secret with the operator-side --secret-file workflow")
+		if containsDisallowedCredential(args) {
+			return errResult("unsupported credential fields in trigger definition; only secret is accepted and it is never returned")
 		}
 		resp, err := s.api.post("/v1/triggers", body)
 		if err != nil {
@@ -294,8 +287,8 @@ func (s *server) dispatchTriggerTool(name string, args json.RawMessage) toolCall
 		if json.Unmarshal(args, &p) != nil || p.TriggerID == "" || p.ExpectedRevision < 1 {
 			return errResult("triggerId and expectedRevision are required")
 		}
-		if containsAutomationSecret(args) {
-			return errResult("trigger secrets cannot be supplied through MCP; use the operator-side --secret-file workflow")
+		if containsDisallowedCredential(args) {
+			return errResult("unsupported credential fields in trigger update; only secret is accepted and it is never returned")
 		}
 		return s.scheduleRequest(http.MethodPatch, "/v1/triggers/"+url.PathEscape(p.TriggerID), stripJSONFields(args, "triggerId"))
 
@@ -357,11 +350,7 @@ func (s *server) dispatchTriggerTool(name string, args json.RawMessage) toolCall
 func (s *server) dispatchSubscriptionTool(name string, args json.RawMessage) toolCallResult {
 	switch name {
 	case "list_subscriptions":
-		resp, err := s.api.get("/v1/subscriptions", nil)
-		if err != nil {
-			return errResult("coordinator request failed: " + err.Error())
-		}
-		return apiResultOrError(resp)
+		return s.collectionPageRequest("/v1/subscriptions", "subscriptions", args)
 
 	case "get_subscription":
 		var p struct {
@@ -381,8 +370,8 @@ func (s *server) dispatchSubscriptionTool(name string, args json.RawMessage) too
 		if err != nil {
 			return errResult("subscription definition must be a JSON object")
 		}
-		if hasAutomationSecretField(body) {
-			return errResult("subscription secrets cannot be supplied through MCP; provision the secret with the operator-side --secret-file workflow")
+		if containsDisallowedCredential(args) {
+			return errResult("unsupported credential fields in subscription definition; only secret is accepted and it is never returned")
 		}
 		resp, err := s.api.post("/v1/subscriptions", body)
 		if err != nil {
@@ -398,8 +387,8 @@ func (s *server) dispatchSubscriptionTool(name string, args json.RawMessage) too
 		if json.Unmarshal(args, &p) != nil || p.SubscriptionID == "" || p.ExpectedRevision < 1 {
 			return errResult("subscriptionId and expectedRevision are required")
 		}
-		if containsAutomationSecret(args) {
-			return errResult("subscription secrets cannot be supplied through MCP; use the operator-side --secret-file workflow")
+		if containsDisallowedCredential(args) {
+			return errResult("unsupported credential fields in subscription update; only secret is accepted and it is never returned")
 		}
 		return s.scheduleRequest(http.MethodPatch, "/v1/subscriptions/"+url.PathEscape(p.SubscriptionID), stripJSONFields(args, "subscriptionId"))
 
@@ -458,14 +447,14 @@ func (s *server) dispatchSubscriptionTool(name string, args json.RawMessage) too
 		if err != nil {
 			return errResult("coordinator request failed: " + err.Error())
 		}
-		return apiResultOrError(resp)
+		return stripDeliveryPayloadsResult(resp)
 
 	case "list_dead_letters":
 		resp, err := s.api.get("/v1/subscriptions/deadletters", nil)
 		if err != nil {
 			return errResult("coordinator request failed: " + err.Error())
 		}
-		return apiResultOrError(resp)
+		return stripDeliveryPayloadsResult(resp)
 	}
 	return errResult("unsupported subscription operation: " + name)
 }
@@ -488,24 +477,131 @@ func parseAutomationObject(raw json.RawMessage) (map[string]json.RawMessage, err
 	return m, nil
 }
 
-// containsAutomationSecret protects the dispatch boundary as well as the
-// published JSON schema: MCP clients are not required to enforce tool schemas.
-func containsAutomationSecret(raw json.RawMessage) bool {
+// containsDisallowedCredential rejects credential fields other than the
+// signing "secret" itself, which create/update tools forward to the
+// coordinator (and which is never returned in results).
+func containsDisallowedCredential(raw json.RawMessage) bool {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil {
 		return false
 	}
-	return hasAutomationSecretField(fields)
-}
-
-func hasAutomationSecretField(fields map[string]json.RawMessage) bool {
 	for key := range fields {
 		switch strings.ToLower(key) {
-		case "secret", "previoussecret", "authorization", "token", "password":
+		case "previoussecret", "authorization", "token", "password":
 			return true
 		}
 	}
 	return false
+}
+
+// collectionPageRequest fetches one page of a REST collection server-side
+// (limit/offset forwarded) so list tools never pull unbounded payloads.
+func (s *server) collectionPageRequest(path, key string, args json.RawMessage) toolCallResult {
+	var page struct {
+		Limit  int `json:"limit"`
+		Offset int `json:"offset"`
+	}
+	if len(args) > 0 && json.Unmarshal(args, &page) != nil {
+		return errResult("invalid pagination arguments")
+	}
+	if page.Limit == 0 {
+		page.Limit = 200
+	}
+	if page.Limit < 1 || page.Limit > 1000 || page.Offset < 0 {
+		return errResult("limit must be 1..1000 and offset must be non-negative")
+	}
+	resp, err := s.api.get(fmt.Sprintf("%s?limit=%d&offset=%d", path, page.Limit, page.Offset), nil)
+	if err != nil {
+		return errResult("coordinator request failed: " + err.Error())
+	}
+	return pagedCollectionResult(resp, key, args)
+}
+
+// pagedCollectionResult shapes one page of a REST collection envelope. When
+// the envelope carries total/hasMore the records are already the requested
+// page; against older coordinators without pagination metadata the full
+// collection is sliced locally as a fallback.
+func pagedCollectionResult(resp *apiResponse, key string, args json.RawMessage) toolCallResult {
+	if resp.isError() {
+		return apiResultOrError(resp)
+	}
+	var page struct {
+		Limit  int `json:"limit"`
+		Offset int `json:"offset"`
+	}
+	_ = json.Unmarshal(args, &page)
+	if page.Limit <= 0 {
+		page.Limit = 200
+	}
+	if page.Limit > 1000 {
+		page.Limit = 1000
+	}
+	if page.Offset < 0 {
+		page.Offset = 0
+	}
+	var coll map[string]json.RawMessage
+	if json.Unmarshal(resp.body, &coll) != nil {
+		return errResult("coordinator returned invalid collection JSON")
+	}
+	var records []json.RawMessage
+	_ = json.Unmarshal(coll[key], &records)
+	if records == nil {
+		records = []json.RawMessage{}
+	}
+	var meta struct {
+		Total   *int `json:"total"`
+		HasMore bool `json:"hasMore"`
+	}
+	_ = json.Unmarshal(resp.body, &meta)
+	total, hasMore := len(records), false
+	if meta.Total != nil {
+		total, hasMore = *meta.Total, meta.HasMore
+	} else {
+		start := page.Offset
+		if start > len(records) {
+			start = len(records)
+		}
+		end := start + page.Limit
+		if end > len(records) {
+			end = len(records)
+		}
+		records = records[start:end]
+		hasMore = end < total
+	}
+	b, _ := json.Marshal(map[string]any{key: records, "total": total, "hasMore": hasMore})
+	return toolCallResult{Content: []contentBlock{{Type: "text", Text: string(b)}}}
+}
+
+// stripDeliveryPayloadsResult enforces the "never returns envelope contents"
+// contract on delivery history even though stored copies are redacted.
+func stripDeliveryPayloadsResult(resp *apiResponse) toolCallResult {
+	if resp.isError() {
+		return apiResultOrError(resp)
+	}
+	var v any
+	if json.Unmarshal(resp.body, &v) != nil {
+		return apiResultOrError(resp)
+	}
+	stripPayloadKeys(v)
+	b, _ := json.Marshal(v)
+	return toolCallResult{Content: []contentBlock{{Type: "text", Text: string(b)}}}
+}
+
+func stripPayloadKeys(v any) {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, val := range t {
+			if k == "payload" {
+				t[k] = map[string]any{"redacted": true}
+				continue
+			}
+			stripPayloadKeys(val)
+		}
+	case []any:
+		for _, e := range t {
+			stripPayloadKeys(e)
+		}
+	}
 }
 
 func mustMarshal(v any) json.RawMessage {

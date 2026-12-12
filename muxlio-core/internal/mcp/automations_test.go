@@ -192,20 +192,44 @@ func TestCreateTriggerForwardsRequest(t *testing.T) {
 	}
 }
 
-func TestCreateTriggerNeverForwardsSecret(t *testing.T) {
-	// The published schema and dispatch boundary both reject conversational secrets.
-	_, srv := triggerServer(t, newTriggerMux())
-	res := srv.dispatchTool("create_trigger", json.RawMessage(`{"id":"t1","secret":"do-not-forward"}`))
-	if !res.IsError || strings.Contains(res.Content[0].Text, "do-not-forward") {
-		t.Fatalf("secret must be rejected without being echoed: %+v", res)
+func TestCreateTriggerForwardsSecretWithoutEcho(t *testing.T) {
+	// The secret is forwarded to the coordinator (which requires it) and
+	// must never appear in the tool result.
+	const secret = "do-not-forward-0123456789"
+	var gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(`{"id":"t1","revision":1}`))
+	}))
+	defer ts.Close()
+	srv := &server{api: newAPIClient(ts.URL)}
+	res := srv.dispatchTool("create_trigger", json.RawMessage(`{"id":"t1","secret":"`+secret+`"}`))
+	if res.IsError || strings.Contains(res.Content[0].Text, secret) {
+		t.Fatalf("secret must be forwarded without being echoed: %+v", res)
+	}
+	if !strings.Contains(gotBody, `"secret":"`+secret+`"`) {
+		t.Fatalf("create_trigger must forward the secret to the coordinator, got body %s", gotBody)
 	}
 	for _, tool := range tools {
 		if tool.Name != "create_trigger" {
 			continue
 		}
 		props, _ := tool.InputSchema["properties"].(map[string]any)
-		if _, hasSecret := props["secret"]; hasSecret {
-			t.Fatal("create_trigger schema must not expose a secret field")
+		if _, hasSecret := props["secret"]; !hasSecret {
+			t.Fatal("create_trigger schema must expose the secret field required by the coordinator")
+		}
+		required, _ := tool.InputSchema["required"].([]string)
+		found := false
+		for _, r := range required {
+			if r == "secret" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("create_trigger schema must require the secret field")
 		}
 	}
 }
@@ -536,25 +560,35 @@ func TestCreateSubscriptionForwardsRequest(t *testing.T) {
 	}
 }
 
-func TestCreateSubscriptionRejectsConversationalSecret(t *testing.T) {
-	_, srv := triggerServer(t, newSubscriptionMux())
-	res := srv.dispatchTool("create_subscription", json.RawMessage(`{"id":"s1","target":"https://example.com/hook","eventTypes":["run.succeeded"],"secret":"do-not-forward"}`))
-	if !res.IsError || strings.Contains(res.Content[0].Text, "do-not-forward") {
-		t.Fatalf("secret must be rejected without being echoed: %+v", res)
+func TestCreateSubscriptionForwardsSecretWithoutEcho(t *testing.T) {
+	const secret = "do-not-forward-0123456789"
+	var gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(`{"id":"s1","revision":1}`))
+	}))
+	defer ts.Close()
+	srv := &server{api: newAPIClient(ts.URL)}
+	res := srv.dispatchTool("create_subscription", json.RawMessage(`{"id":"s1","target":"https://example.com/hook","eventTypes":["run.succeeded"],"secret":"`+secret+`"}`))
+	if res.IsError || strings.Contains(res.Content[0].Text, secret) {
+		t.Fatalf("secret must be forwarded to the coordinator without being echoed: %+v", res)
+	}
+	if !strings.Contains(gotBody, `"secret":"`+secret+`"`) {
+		t.Fatalf("create_subscription must forward the secret to the coordinator, got body %s", gotBody)
 	}
 }
 
-func TestCreateSubscriptionSchemaHasNoSecretField(t *testing.T) {
+func TestCreateSubscriptionSchemaHasSecretField(t *testing.T) {
 	for _, tool := range tools {
 		if tool.Name != "create_subscription" {
 			continue
 		}
 		props, _ := tool.InputSchema["properties"].(map[string]any)
-		if _, hasSecret := props["secret"]; hasSecret {
-			t.Fatal("create_subscription schema must not expose a secret field")
-		}
-		if _, hasPrevSecret := props["previousSecret"]; hasPrevSecret {
-			t.Fatal("create_subscription schema must not expose a previousSecret field")
+		if _, hasSecret := props["secret"]; !hasSecret {
+			t.Fatal("create_subscription schema must expose the secret field required by the coordinator")
 		}
 		return
 	}
@@ -862,10 +896,10 @@ func TestAutomationToolsHaveDescriptions(t *testing.T) {
 		if tool.Description == "" {
 			t.Errorf("tool %q has no description", tool.Name)
 		}
-		// Secret-creating or rotation tools must call out the operator-side mechanism
+		// Secret-creating tools must call out that secrets are never returned.
 		if tool.Name == "create_trigger" || tool.Name == "create_subscription" {
-			if !strings.Contains(tool.Description, "secret-file") && !strings.Contains(tool.Description, "--secret-file") {
-				t.Errorf("tool %q description must mention --secret-file operator mechanism", tool.Name)
+			if !strings.Contains(tool.Description, "never returned") {
+				t.Errorf("tool %q description must state the secret is never returned", tool.Name)
 			}
 		}
 	}
@@ -881,7 +915,7 @@ func TestRotateSecretNotExposedAsMCPTool(t *testing.T) {
 	}
 }
 
-func TestCreateToolsDoNotAcceptSecretInSchema(t *testing.T) {
+func TestCreateToolsAcceptOnlySecretCredential(t *testing.T) {
 	createTools := []string{"create_trigger", "create_subscription"}
 	for _, toolName := range createTools {
 		for _, tool := range tools {
@@ -889,9 +923,12 @@ func TestCreateToolsDoNotAcceptSecretInSchema(t *testing.T) {
 				continue
 			}
 			props, _ := tool.InputSchema["properties"].(map[string]any)
+			if _, ok := props["secret"]; !ok {
+				t.Errorf("tool %q schema must accept the secret field the coordinator requires", toolName)
+			}
 			for field := range props {
 				lower := strings.ToLower(field)
-				if lower == "secret" || lower == "previoussecret" || lower == "token" || lower == "password" || lower == "authorization" {
+				if lower == "previoussecret" || lower == "token" || lower == "password" || lower == "authorization" {
 					t.Errorf("tool %q schema must not accept credential field %q", toolName, field)
 				}
 			}
@@ -979,22 +1016,24 @@ func TestCreateAutomationRejectsNonObjectJSON(t *testing.T) {
 	}
 }
 
-func TestUpdateAutomationRejectsSecretFields(t *testing.T) {
+func TestUpdateAutomationCredentialFields(t *testing.T) {
 	called := false
+	var bodies []string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		called = true
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer ts.Close()
 	srv := &server{api: newAPIClient(ts.URL)}
 
+	// Disallowed credential fields are rejected before calling the coordinator.
 	for _, tc := range []struct {
 		tool string
 		args string
 	}{
-		{"update_trigger", `{"triggerId":"t1","expectedRevision":1,"secret":"leaked-val"}`},
 		{"update_trigger", `{"triggerId":"t1","expectedRevision":1,"previousSecret":"leaked-val"}`},
-		{"update_subscription", `{"subscriptionId":"s1","expectedRevision":1,"secret":"leaked-val"}`},
 		{"update_subscription", `{"subscriptionId":"s1","expectedRevision":1,"authorization":"leaked-val"}`},
 	} {
 		res := srv.dispatchTool(tc.tool, json.RawMessage(tc.args))
@@ -1003,7 +1042,29 @@ func TestUpdateAutomationRejectsSecretFields(t *testing.T) {
 		}
 	}
 	if called {
-		t.Fatal("secret-bearing update must be rejected before calling coordinator")
+		t.Fatal("disallowed-credential update must be rejected before calling coordinator")
+	}
+
+	// The signing secret itself is forwarded for rotation, never echoed back.
+	for _, tc := range []struct {
+		tool string
+		args string
+	}{
+		{"update_trigger", `{"triggerId":"t1","expectedRevision":1,"secret":"leaked-val-0123456789"}`},
+		{"update_subscription", `{"subscriptionId":"s1","expectedRevision":1,"secret":"leaked-val-0123456789"}`},
+	} {
+		res := srv.dispatchTool(tc.tool, json.RawMessage(tc.args))
+		if res.IsError || strings.Contains(res.Content[0].Text, "leaked-val") {
+			t.Errorf("%s(%s): expected forwarded secret rotation without echo, got %+v", tc.tool, tc.args, res)
+		}
+	}
+	if !called {
+		t.Fatal("secret rotation update must reach the coordinator")
+	}
+	for _, b := range bodies[len(bodies)-2:] {
+		if !strings.Contains(b, `"secret":"leaked-val-0123456789"`) {
+			t.Fatalf("secret rotation must be forwarded to the coordinator, got body %s", b)
+		}
 	}
 }
 

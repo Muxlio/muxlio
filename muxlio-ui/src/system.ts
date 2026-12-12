@@ -253,6 +253,7 @@ document.getElementById("restartServiceBtn")?.addEventListener("click", async ()
   try {
     const accepted = await api("/v1/system/restart", { method: "POST" }) as any;
     const original = accepted?.operation?.instancePid;
+    const acceptedAt = accepted?.operation?.acceptedAt;
     const deadline = accepted?.operation?.drainDeadline || "configured drain deadline";
     status.textContent = `Accepted. Draining ${accepted?.activeExecutions ?? 0} active execution(s) with drain deadline ${deadline}; uncertain attempts may need reconciliation. Reconnecting…`;
     let attempts = 0;
@@ -260,7 +261,8 @@ document.getElementById("restartServiceBtn")?.addEventListener("click", async ()
       attempts++;
       try {
         const receipt = await api("/v1/system/restart") as any;
-        const renewed = typeof receipt?.newInstancePid === "number" && receipt.newInstancePid !== original;
+        const renewed = (typeof receipt?.newInstancePid === "number" && receipt.newInstancePid !== original)
+          || (Boolean(receipt?.updatedAt && acceptedAt) && new Date(receipt.updatedAt).getTime() > new Date(acceptedAt).getTime());
         if (receipt?.status === "ready" && (renewed || typeof receipt.newInstancePid !== "number")) {
           status.textContent = "Restarted and durable execution recovery is ready.";
           await loadSystemConfig();

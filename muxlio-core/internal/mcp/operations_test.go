@@ -67,6 +67,10 @@ func TestCoordinatorDiagnosticsStates(t *testing.T) {
 	body = `{"subsystems":[{"name":"storage","status":"ok"}],"admission":{"ready":true}}`
 	assertState(t, s.dispatchTool("coordinator_diagnostics", json.RawMessage(`{}`)), "operational_ready", "")
 
+	// Ready admission with no readings yet is partial, not degraded.
+	body = `{"subsystems":[],"admission":{"ready":true}}`
+	assertState(t, s.dispatchTool("coordinator_diagnostics", json.RawMessage(`{}`)), "diagnostics_partial", "diagnostics_partial")
+
 	// Missing admission data is partial, not healthy.
 	body = `{"subsystems":[{"name":"storage","status":"ok"}]}`
 	assertState(t, s.dispatchTool("coordinator_diagnostics", json.RawMessage(`{}`)), "degraded", "diagnostics_partial")

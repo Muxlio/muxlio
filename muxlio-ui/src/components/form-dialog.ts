@@ -30,11 +30,16 @@ function openFormDialog(options: FormDialogOptions): HTMLFormElement {
   );
   const form = dialog.querySelector<HTMLFormElement>("form")!;
   const submit = form.querySelector<HTMLButtonElement>("[type=submit]")!;
-  const status = form.querySelector<HTMLElement>("[role=status]")!;
+  const status = form.querySelector<HTMLElement>("[data-form-status]")!;
   form.onsubmit = async (event) => {
     event.preventDefault();
     if (busy) return;
     busy = true;
+    // Remember prior disabled state: callers may intentionally keep the
+    // submit button disabled (e.g. managed-schedule lock) and the finally
+    // block must not silently re-enable it after a failed submit.
+    const submitWasDisabled = submit.disabled;
+    const closeWasDisabled = closeButtons.map((button) => button.disabled);
     submit.disabled = true;
     closeButtons.forEach((button) => (button.disabled = true));
     status.textContent = "Saving…";
@@ -46,8 +51,8 @@ function openFormDialog(options: FormDialogOptions): HTMLFormElement {
         error instanceof Error ? error.message : String(error);
     } finally {
       busy = false;
-      submit.disabled = false;
-      closeButtons.forEach((button) => (button.disabled = false));
+      submit.disabled = submitWasDisabled;
+      closeButtons.forEach((button, i) => (button.disabled = closeWasDisabled[i]));
     }
   };
   dialog.showModal();

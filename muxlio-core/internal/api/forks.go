@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 
@@ -106,7 +107,7 @@ func handleForkRun(w http.ResponseWriter, r *http.Request, s state.Store, runner
 	}
 	if request.Start {
 		if err := starter.StartPersistedRun(id); err != nil {
-			writeError(w, 500, CodeRunError, err.Error())
+			writeError(w, 500, CodeRunError, fmt.Sprintf("fork created run %s but start failed: %v; the fork is persisted — call start_persisted_run with runId %s instead of forking again", id, err, id))
 			return
 		}
 	}

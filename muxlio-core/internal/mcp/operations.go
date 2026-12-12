@@ -42,6 +42,10 @@ func (s *server) toolCoordinatorDiagnostics() toolCallResult {
 		if admissionCause(data.Admission.Code, data.Admission.Reason) == "draining" {
 			state, reason = "draining", "coordinator_draining"
 		}
+	case len(data.Subsystems) == 0:
+		// Admission is ready but no subsystem has reported a reading yet
+		// (e.g. just after startup): partial information, not degraded.
+		state, reason = "diagnostics_partial", "diagnostics_partial"
 	default:
 		for _, subsystem := range data.Subsystems {
 			if subsystem.Status != "ok" {

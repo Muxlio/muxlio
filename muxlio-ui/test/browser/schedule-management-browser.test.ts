@@ -209,21 +209,14 @@ test("complete schedule management lifecycle in the browser", async (t) => {
       if (action === "run-now" && req.method === "POST") {
         recordedCalls.push({ method: req.method, path, body: raw });
         if (nextRunNowOutcome === "skipped") {
-          // NOTE: The real coordinator returns HTTP 409 (MUXLIO_RUN_CONTROL_REJECTED) for
-          // overlapping conflicts rather than a soft-skipped Fire with 201. This fixture
-          // models a potential future server shape where run-now returns state:"skipped"
-          // instead of an error. The UI handles both paths: a 409 is caught and shown as
-          // an error message, while a soft-skipped 201 displays the outcome inline.
+          // The real coordinator returns HTTP 409 (MUXLIO_RUN_CONTROL_REJECTED) for
+          // overlapping conflicts; the UI surfaces this as a skipped notice.
           return send(
             {
-              scheduleId: id,
-              revision: existing.revision,
-              triggerKind: "manual",
-              dueAt: "2026-12-01T01:00:00Z",
-              state: "skipped",
-              reason: "active overlapping run",
+              code: "MUXLIO_RUN_CONTROL_REJECTED",
+              message: "active overlapping run",
             },
-            201,
+            409,
           );
         }
         return send(
@@ -317,11 +310,11 @@ test("complete schedule management lifecycle in the browser", async (t) => {
   try {
     await dialog.locator("[data-schedule-reload-btn]").waitFor({ state: "visible", timeout: 5000 });
   } catch (err) {
-    const st = await dialog.locator('[role="status"]').last().innerText().catch((e) => String(e));
+    const st = await dialog.locator('[data-form-status]').last().innerText().catch((e) => String(e));
     const hiddenAttr = await dialog.locator("[data-schedule-reload-btn]").getAttribute("hidden").catch((e) => String(e));
     throw new Error(`Reload btn not visible; status=${JSON.stringify(st)}; hiddenAttr=${JSON.stringify(hiddenAttr)}; orig=${err}`);
   }
-  const conflictStatus = await dialog.locator('[role="status"]').innerText();
+  const conflictStatus = await dialog.locator('[data-form-status]').innerText();
   assert.match(conflictStatus, /Revision conflict/);
   // User edits must still be intact!
   assert.equal(await dialog.locator('input[name="cron"]').inputValue(), "45 */2 * * *");
@@ -400,5 +393,9 @@ test("complete schedule management lifecycle in the browser", async (t) => {
   await page.locator('[data-ops-action="edit-schedule"][data-id="cron-job"]').click();
   await dialog.waitFor();
   assert.match(await dialog.innerText(), /archived/i);
-  assert.equal(await dialog.locator('button[type="submit"]').isDisabled(), true);
+  // Archived schedules are read-only; the submit button acts as Close.
+  assert.equal(await dialog.locator('input[name="cron"]').isDisabled(), true);
+  assert.equal(await dialog.locator('button[type="submit"]').isDisabled(), false);
+  await dialog.locator('button[type="submit"]').click();
+  await dialog.waitFor({ state: "detached" });
 });

@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,10 +34,21 @@ func validateScheduleAndLaunch(
 	caller Caller,
 	d *schedule.Definition,
 ) ([]byte, bool) {
-	resolved, ok := resolveAutomationLaunchContext(
+	return validateScheduleAndLaunchOpts(w, store, runner, caller, d, false)
+}
+
+func validateScheduleAndLaunchOpts(
+	w http.ResponseWriter,
+	store state.Store,
+	runner Runner,
+	caller Caller,
+	d *schedule.Definition,
+	allowPinned bool,
+) ([]byte, bool) {
+	resolved, ok := resolveAutomationLaunchContextOpts(
 		w, store, runner, caller,
 		d.WorkflowID, d.WorkflowDigest, d.WorkspaceID, d.EnvironmentProfile,
-		d.Input, d.Authority,
+		d.Input, d.Authority, allowPinned,
 	)
 	if !ok {
 		return nil, false
@@ -62,12 +76,12 @@ func previewSchedule(w http.ResponseWriter, r *http.Request, store state.Store, 
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, CodeInvalidJSON, err.Error())
+		writeJSON(w, http.StatusOK, map[string]any{"valid": false, "error": err.Error()})
 		return
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
-		writeError(w, http.StatusBadRequest, CodeInvalidJSON, "expected exactly one JSON value")
+		writeJSON(w, http.StatusOK, map[string]any{"valid": false, "error": "expected exactly one JSON value"})
 		return
 	}
 	d := req.Definition
@@ -80,7 +94,16 @@ func previewSchedule(w http.ResponseWriter, r *http.Request, store state.Store, 
 			return
 		}
 	}
-	if _, ok := validateScheduleAndLaunch(w, store, runner, CallerFromRequest(r), &d); !ok {
+	// Preview always answers 200 {valid:false} for validation failures,
+	// including launch-resolution failures, so callers see one contract.
+	rec := httptest.NewRecorder()
+	if _, ok := validateScheduleAndLaunch(rec, store, runner, CallerFromRequest(r), &d); !ok {
+		var apiErr APIError
+		msg := "validation failed"
+		if err := json.Unmarshal(rec.Body.Bytes(), &apiErr); err == nil && apiErr.Message != "" {
+			msg = apiErr.Message
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"valid": false, "error": msg})
 		return
 	}
 	from := time.Now().UTC()
@@ -123,6 +146,33 @@ func writeScheduleMutationError(w http.ResponseWriter, err error) {
 	}
 }
 
+func paginateQuery[T any](items []T, r *http.Request) ([]T, int, bool) {
+	q := r.URL.Query()
+	if !q.Has("limit") && !q.Has("offset") {
+		return items, len(items), false
+	}
+	limit, limitErr := strconv.Atoi(q.Get("limit"))
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	if limit < 1 || limitErr != nil {
+		// Matches normalizePageOptions: an explicit but invalid/zero limit
+		// falls back to the default page size instead of the whole list.
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > len(items) {
+		offset = len(items)
+	}
+	// Clamp against the remaining length before adding so a huge limit
+	// cannot overflow offset+limit into a negative slice bound.
+	if remaining := len(items) - offset; limit > remaining {
+		limit = remaining
+	}
+	end := offset + limit
+	return items[offset:end], len(items), end < len(items)
+}
+
 func registerSchedules(mux *http.ServeMux, store state.Store, runners ...Runner) {
 	var runner Runner
 	if len(runners) > 0 {
@@ -146,7 +196,8 @@ func registerSchedules(mux *http.ServeMux, store state.Store, runners ...Runner)
 					writeError(w, 500, CodeStoreError, err.Error())
 					return
 				}
-				writeJSON(w, 200, map[string]any{"schedules": items})
+				page, total, hasMore := paginateQuery(items, r)
+				writeJSON(w, 200, map[string]any{"schedules": page, "total": total, "hasMore": hasMore})
 			case http.MethodPost:
 				var d schedule.Definition
 				dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20))
@@ -160,6 +211,9 @@ func registerSchedules(mux *http.ServeMux, store state.Store, runners ...Runner)
 					writeError(w, 400, CodeInvalidJSON, "expected exactly one JSON value")
 					return
 				}
+				d.ManagedBy = ""
+				d.Archived = false
+				d.ArchivedAt = nil
 				effPlanJSON, ok := validateScheduleAndLaunch(w, store, runner, CallerFromRequest(r), &d)
 				if !ok {
 					return
@@ -238,7 +292,77 @@ func registerSchedules(mux *http.ServeMux, store state.Store, runners ...Runner)
 				}
 				d := base.Definition
 				d.ID = id
-				effPlanJSON, ok := validateScheduleAndLaunch(w, store, runner, CallerFromRequest(r), &d)
+				var patchKeys map[string]json.RawMessage
+				_ = json.Unmarshal(rawBody, &patchKeys)
+				_, hasInterval := patchKeys["intervalSeconds"]
+				_, hasCron := patchKeys["cron"]
+				_, hasDigest := patchKeys["workflowDigest"]
+				_, hasWorkflowID := patchKeys["workflowId"]
+				// Kind fields are mutually exclusive: a PATCH that changes
+				// kind must not retain the previous kind's fields. An
+				// explicit kind in the body wins over key-presence
+				// inference from possibly stale echoed fields.
+				var explicitKind string
+				if rawKind, ok := patchKeys["kind"]; ok {
+					_ = json.Unmarshal(rawKind, &explicitKind)
+				}
+				switch {
+				case explicitKind != "":
+					d.Kind = explicitKind
+					switch explicitKind {
+					case "interval":
+						d.Cron = ""
+						d.Timezone = ""
+					case "cron":
+						d.IntervalSeconds = 0
+					case "once":
+						d.IntervalSeconds = 0
+						d.Cron = ""
+						d.Timezone = ""
+					}
+				case hasInterval && !hasCron:
+					d.Kind = "interval"
+					d.Cron = ""
+					d.Timezone = ""
+				case hasCron && !hasInterval:
+					d.Kind = "cron"
+					d.IntervalSeconds = 0
+				default:
+					switch d.Kind {
+					case "interval":
+						d.Cron = ""
+						d.Timezone = ""
+					case "cron":
+						d.IntervalSeconds = 0
+					case "once":
+						d.IntervalSeconds = 0
+						d.Cron = ""
+						d.Timezone = ""
+					}
+				}
+				// Retaining the stored pin verbatim permits unrelated edits
+				// after a newer version becomes current.
+				allowPinned := d.WorkflowID != "" && d.WorkflowID == cur.WorkflowID && d.WorkflowDigest == cur.WorkflowDigest
+				if hasDigest && !hasWorkflowID && d.WorkflowDigest != cur.WorkflowDigest {
+					d.WorkflowID = ""
+				}
+				if hasWorkflowID && !hasDigest && d.WorkflowID != cur.WorkflowID {
+					// Re-pointing at a different named workflow without a
+					// digest resolves to that workflow's current digest,
+					// not the stale pin of the previous workflow.
+					d.WorkflowDigest = ""
+				}
+				// ManagedBy is server-managed deployment ownership: clients
+				// cannot set or clear it, and edits preserve the stored
+				// owner (matching triggers/subscriptions).
+				d.ManagedBy = cur.ManagedBy
+				d.Archived = false
+				d.ArchivedAt = nil
+				if base.MissedFirePolicy != "" && base.MissedFirePolicy != "catch_up" && base.MissedFirePolicy != "skip" {
+					writeError(w, 400, CodeBadRequest, "missedFirePolicy must be catch_up or skip")
+					return
+				}
+				effPlanJSON, ok := validateScheduleAndLaunchOpts(w, store, runner, CallerFromRequest(r), &d, allowPinned)
 				if !ok {
 					return
 				}
@@ -291,7 +415,8 @@ func registerSchedules(mux *http.ServeMux, store state.Store, runners ...Runner)
 				writeError(w, 500, CodeStoreError, err.Error())
 				return
 			}
-			writeJSON(w, 200, map[string]any{"fires": fires})
+			page, total, hasMore := paginateQuery(fires, r)
+			writeJSON(w, 200, map[string]any{"fires": page, "total": total, "hasMore": hasMore})
 
 		case "pause", "resume":
 			if r.Method != http.MethodPost {
@@ -312,6 +437,10 @@ func registerSchedules(mux *http.ServeMux, store state.Store, runners ...Runner)
 					writeError(w, 400, CodeInvalidJSON, "invalid request JSON")
 					return
 				}
+			}
+			if req.MissedFirePolicy != "" && req.MissedFirePolicy != "catch_up" && req.MissedFirePolicy != "skip" {
+				writeError(w, 400, CodeBadRequest, "missedFirePolicy must be catch_up or skip")
+				return
 			}
 			updated, err := adminStore.SetSchedulePaused(id, action == "pause", req.ExpectedRevision, req.MissedFirePolicy, time.Now().UTC())
 			if err != nil {
@@ -412,14 +541,19 @@ func registerSchedules(mux *http.ServeMux, store state.Store, runners ...Runner)
 				return
 			}
 			var req struct {
-				Input         json.RawMessage `json:"input,omitempty"`
-				BypassOverlap bool            `json:"bypassOverlap,omitempty"`
+				Input            json.RawMessage `json:"input,omitempty"`
+				BypassOverlap    bool            `json:"bypassOverlap,omitempty"`
+				ExpectedRevision *int64          `json:"expectedRevision,omitempty"`
 			}
 			if r.ContentLength > 0 {
 				if decodeOperationalRequest(w, r, &req) != nil {
 					writeError(w, 400, CodeInvalidJSON, "invalid run-now request JSON")
 					return
 				}
+			}
+			if req.ExpectedRevision != nil && *req.ExpectedRevision != cur.Revision {
+				writeError(w, http.StatusConflict, CodeAutomationRevisionConflict, fmt.Sprintf("schedule changed (revision %d); reload before running", cur.Revision))
+				return
 			}
 			caller := CallerFromRequest(r)
 			if req.BypassOverlap && caller.ScopedGrant && !caller.IsAdmin {

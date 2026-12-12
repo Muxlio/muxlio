@@ -189,6 +189,8 @@ const coordinator = createServer(async (req, res) => {
           },
         ],
       });
+    if (path === "/v1/workflows")
+      return send({ workflows: [], hasMore: false });
     if (path === "/v1/workflow-versions")
       return send({
         workflowVersions: [
@@ -200,6 +202,16 @@ const coordinator = createServer(async (req, res) => {
           },
         ],
       });
+    const scheduleAction = path.match(/^\/v1\/schedules\/([^/]+)\/(pause|resume)$/);
+    if (scheduleAction) {
+      const item = schedules.find((r) => r.id === decodeURIComponent(scheduleAction[1]));
+      if (item) {
+        item.paused = scheduleAction[2] === "pause";
+        item.revision = (item.revision || 1) + 1;
+        return send(item);
+      }
+      return send({}, 404);
+    }
     if (path === "/v1/automation") {
       const rows = { schedules, triggers, subscriptions }[body.kind],
         item = rows.find((r) => r.id === body.id);
@@ -484,8 +496,9 @@ try {
     7200,
   );
   await page
-    .locator('#automationList [data-ops-action="automation-toggle"]')
+    .locator('#automationList [data-ops-action="schedule-pause"]')
     .click();
+  await page.locator("dialog button[type=submit]").click();
   await waitText("#automationList", "paused");
   await page
     .locator('#automationList [data-ops-action="automation-history"]')

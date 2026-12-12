@@ -195,18 +195,18 @@ func cmdInit(args []string, globalDataDir string, globalJSON bool) int {
 			configChanged = true
 		}
 	} else if raw := workspaces[defaultWorkspaceID]; len(raw) > 0 {
-		// Repeated setup preserves the selected muxlio workspace path and installs
+		// Repeated setup preserves the selected default workspace path and installs
 		// skills there, even when invoked from a different working directory.
 		var binding struct {
 			Path string `json:"path"`
 		}
 		if err := json.Unmarshal(raw, &binding); err != nil || binding.Path == "" {
-			fmt.Fprintln(os.Stderr, "error: workspaces.muxlio must specify a path")
+			fmt.Fprintln(os.Stderr, "error: workspaces.default must specify a path")
 			return 1
 		}
 		ws = binding.Path
 	} else {
-		// No muxlio workspace in config yet — add it now (fresh config or migration).
+		// No default workspace in config yet — add it now (fresh config or migration).
 		entry, _ := json.Marshal(map[string]string{
 			"workerId": "local",
 			"path":     ws,

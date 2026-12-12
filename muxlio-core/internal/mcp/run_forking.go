@@ -1,10 +1,18 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"strings"
 )
+
+func decodeStrictArgs(raw json.RawMessage, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(v)
+}
 
 // forkComparisonLimit bounds comparison projections returned to MCP clients.
 // Run inputs, outputs, and full plan documents stay behind the dedicated run,
@@ -21,7 +29,7 @@ func (s *server) toolForkRun(args json.RawMessage) toolCallResult {
 		ReuseActivations []string        `json:"reuseActivations,omitempty"`
 		Start            bool            `json:"start,omitempty"`
 	}
-	if err := json.Unmarshal(args, &p); err != nil {
+	if err := decodeStrictArgs(args, &p); err != nil {
 		return errResult("invalid arguments: " + err.Error())
 	}
 	p.PlanDigest = strings.TrimSpace(p.PlanDigest)
@@ -66,7 +74,11 @@ func (s *server) toolForkRun(args json.RawMessage) toolCallResult {
 		return errResult("fork request outcome is uncertain; inspect list_runs before retrying: " + err.Error())
 	}
 	if resp.isError() {
-		return apiResultOrError(resp)
+		if resp.statusCode >= 500 {
+			return errResult("fork request outcome is uncertain; if the fork was persisted its runId is in the coordinator message — inspect list_runs before retrying (fork creation is not idempotent): " + resp.asText())
+		}
+		// Deterministic 4xx rejections persist nothing; no retry guidance.
+		return errResult("fork request failed: " + resp.asText())
 	}
 	var created struct {
 		RunID   string `json:"runId"`
@@ -122,7 +134,7 @@ func (s *server) toolCompareRuns(args json.RawMessage) toolCallResult {
 		RunID      string `json:"runId"`
 		OtherRunID string `json:"otherRunId"`
 	}
-	if err := json.Unmarshal(args, &p); err != nil {
+	if err := decodeStrictArgs(args, &p); err != nil {
 		return errResult("invalid arguments: " + err.Error())
 	}
 	if p.RunID == "" || p.OtherRunID == "" {
@@ -162,9 +174,9 @@ func (s *server) toolCompareRuns(args json.RawMessage) toolCallResult {
 		} `json:"reusedOutputs"`
 	}
 	if err := json.Unmarshal(resp.body, &comparison); err != nil {
-		// Unrecognized comparison payloads pass through unchanged rather than
-		// being replaced by an opaque error.
-		return apiResultOrError(resp)
+		// Never pass raw comparison payloads (full runs/plans) through, and
+		// never report a truncated body as success.
+		return errResult(fmt.Sprintf("coordinator comparison payload could not be projected (%d bytes received; it may have been truncated at the client limit). Use the REST compare endpoint directly.", len(resp.body)))
 	}
 	rows := make([]map[string]any, 0, len(comparison.Activations))
 	for _, row := range comparison.Activations {

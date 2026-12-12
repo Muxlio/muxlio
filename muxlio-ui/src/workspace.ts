@@ -50,11 +50,14 @@ api=async function(path: string,opts: RequestInit={}){
   try{
     const response=await uiFetch(path,{...opts,signal:controller.signal});
     const data=await response.json().catch(()=>({}));
-    if(epoch!==refreshEpoch)throw Error('Navigation changed');
-    if(!response.ok)throw Error(data.message||data.error||`HTTP ${response.status}`);
+    // Preserve the server status/code even when navigation intervened, so
+    // callers can still classify real conflicts (e.g. HTTP 409).
+    if(!response.ok)throw Object.assign(Error(data.message||data.error||`HTTP ${response.status}`),{status:response.status,code:data.code});
+    if(epoch!==refreshEpoch)throw Object.assign(Error('Navigation changed'),{status:0,code:'navigation_changed'});
     if(epoch===refreshEpoch)connectionOK();
     return data;
   }catch(err){
+    if(err instanceof Error&&!('status' in err))Object.assign(err,{status:0,code:(err as any).name==='AbortError'?'aborted':'navigation_changed'});
     if(epoch===refreshEpoch)connectionError(err);
     throw err;
   }finally{
@@ -393,13 +396,24 @@ openRunWorkflowButton?.addEventListener('click', () =>
 async function loadWorkflows() {
   const epoch = refreshEpoch;
   try {
-    const [data, named] = await Promise.all([api('/v1/workflow-versions'), api('/v1/workflows?limit=200')]);
+    const [versionsResult, namedResult] = await Promise.allSettled([api('/v1/workflow-versions'), api('/v1/workflows?limit=200')]);
     const retention = await api('/v1/retention?limit=500').catch(() => null);
     if (epoch !== refreshEpoch) return;
+    if (versionsResult.status === 'rejected') throw versionsResult.reason;
+    const data = versionsResult.value;
+    const named = namedResult.status === 'fulfilled' ? namedResult.value : { workflows: [], hasMore: false };
     workflowGroups = groupWorkflowVersions(data.workflowVersions || []);
     namedWorkflows = named.workflows || [];
     workflowPlanPins = new Set((retention?.pins || []).filter(p => p.kind === 'plan').map(p => p.id));
-    renderWorkflowList();
+    // Notices ride inside the rendered markup (compared by
+    // renderWorkflowList's early-return) so refreshes neither stack
+    // duplicates nor leave a stale notice behind after recovery.
+    const noticeMarkup = namedResult.status === 'rejected'
+      ? renderNotice('Named workflow list unavailable; versions are shown without workflow names.', { error: true })
+      : (named as any).hasMore
+        ? renderNotice('Showing the first 200 named workflows.')
+        : '';
+    renderWorkflowList(noticeMarkup);
     connectionOK();
   } catch (err) {
     if (epoch !== refreshEpoch) return;
@@ -450,7 +464,7 @@ function renderWorkflowVersionRow(
   ]);
 }
 
-function renderWorkflowList() {
+function renderWorkflowList(noticeMarkup = '') {
   if (!workflowList) return;
   if (openRunWorkflowButton) openRunWorkflowButton.disabled = !activeWorkflowVersions().length;
 
@@ -483,9 +497,10 @@ function renderWorkflowList() {
         ]);
       }).join('')])
     : renderEmptyState('No immutable versions registered', 'Publish a compiled Plan IR or run a workflow to register an immutable version.');
-  if (markup === workflowListMarkup) return;
-  workflowListMarkup = markup;
-  workflowList.innerHTML = markup;
+  const fullMarkup = noticeMarkup + markup;
+  if (fullMarkup === workflowListMarkup) return;
+  workflowListMarkup = fullMarkup;
+  workflowList.innerHTML = fullMarkup;
   for (const button of workflowList.querySelectorAll<HTMLButtonElement>('[data-wf-history]')) {
     if (expandedWorkflowHistory.has(button.dataset.wfHistory)) setWorkflowHistory(button, true);
   }

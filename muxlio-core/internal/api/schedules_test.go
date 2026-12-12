@@ -117,6 +117,24 @@ func TestSchedulesRequireAdministrator(t *testing.T) {
 	}
 }
 
+func TestPaginateQueryOverflowAndInvalidLimit(t *testing.T) {
+	items := []int{1, 2, 3}
+	// A huge limit must not overflow offset+limit into a negative bound.
+	req := httptest.NewRequest(http.MethodGet, "/v1/schedules?limit=9223372036854775807&offset=1", nil)
+	page, total, hasMore := paginateQuery(items, req)
+	if total != 3 || hasMore || len(page) != 2 || page[0] != 2 {
+		t.Fatalf("overflow page = %v total=%d hasMore=%v", page, total, hasMore)
+	}
+	// Invalid/zero limits fall back to the default page size.
+	for _, q := range []string{"limit=0", "limit=abc", "limit=-5"} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/schedules?"+q, nil)
+		page, _, _ := paginateQuery(items, req)
+		if len(page) != 3 {
+			t.Fatalf("%s: page = %v, want all 3 (default 50 covers them)", q, page)
+		}
+	}
+}
+
 func TestScheduleLifecycleAndPreviewAPI(t *testing.T) {
 	s, err := sqlite.Open(filepath.Join(t.TempDir(), "coordinator.db"))
 	if err != nil {
@@ -199,13 +217,37 @@ func TestScheduleLifecycleAndPreviewAPI(t *testing.T) {
 		t.Fatalf("expected large integer preserved on GET, got %s", got)
 	}
 
-	// 3. PATCH updates cron and input while preserving managedBy and bumping revision; stale revision fails with 409.
+	// 3. PATCH updates cron and input while bumping revision; stale revision fails with 409.
+	// Client-supplied managedBy is server-managed and must not persist.
 	patchRaw := []byte(`{"expectedRevision":1,"cron":"15 */3 * * *","input":{"bigId":9007199254740995}}`)
 	patched := request(http.MethodPatch, "/v1/schedules/lifecycle-sched", patchRaw, http.StatusOK)
-	if !bytes.Contains(patched, []byte(`"revision":2`)) || !bytes.Contains(patched, []byte(`"managedBy":"deploy-a"`)) || !bytes.Contains(patched, []byte(`9007199254740995`)) {
+	if !bytes.Contains(patched, []byte(`"revision":2`)) || bytes.Contains(patched, []byte(`"managedBy":"deploy-a"`)) || !bytes.Contains(patched, []byte(`9007199254740995`)) {
 		t.Fatalf("unexpected PATCH response: %s", patched)
 	}
 	request(http.MethodPatch, "/v1/schedules/lifecycle-sched", patchRaw, http.StatusConflict)
+
+	// 3b. A stored deployment-managed schedule keeps its owner across PATCH
+	// (clients cannot set or clear it, and edits must not wipe it).
+	startAt, _ := time.Parse(time.RFC3339, "2026-12-01T00:00:00Z")
+	managedDef := schedule.Definition{
+		ID:             "managed-sched",
+		ManagedBy:      "deploy-a",
+		WorkflowDigest: digest,
+		Input:          json.RawMessage(`{}`),
+		Kind:           "cron",
+		StartAt:        startAt,
+		Cron:           "0 * * * *",
+		Timezone:       "UTC",
+		Overlap:        "skip",
+		MaxCatchUp:     1,
+	}
+	if err := s.CreateSchedule(managedDef); err != nil {
+		t.Fatal(err)
+	}
+	managedPatched := request(http.MethodPatch, "/v1/schedules/managed-sched", []byte(`{"expectedRevision":1,"cron":"30 * * * *"}`), http.StatusOK)
+	if !bytes.Contains(managedPatched, []byte(`"managedBy":"deploy-a"`)) {
+		t.Fatalf("PATCH must preserve stored managedBy, got %s", managedPatched)
+	}
 
 	// 4. Test persisted schedule occurrences.
 	testRes := request(http.MethodPost, "/v1/schedules/lifecycle-sched/test", []byte(`{"from":"2026-12-01T00:00:00Z","count":2}`), http.StatusOK)

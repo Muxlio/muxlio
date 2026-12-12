@@ -37,6 +37,23 @@ func resolveAutomationLaunchContext(
 	staticInput json.RawMessage,
 	explicitAuthority *state.ExecutionAuthority,
 ) (*resolvedAutomationLaunch, bool) {
+	return resolveAutomationLaunchContextOpts(w, store, runner, caller, workflowID, workflowDigest, workspaceID, environmentProfile, staticInput, explicitAuthority, false)
+}
+
+// resolveAutomationLaunchContextOpts resolves a launch target. When
+// allowPinned is set, a workflowId+workflowDigest pair that still names a
+// non-retired published version is retained even if a newer version is now
+// current (used when editing an automation without changing its pin).
+func resolveAutomationLaunchContextOpts(
+	w http.ResponseWriter,
+	store state.Store,
+	runner Runner,
+	caller Caller,
+	workflowID, workflowDigest, workspaceID, environmentProfile string,
+	staticInput json.RawMessage,
+	explicitAuthority *state.ExecutionAuthority,
+	allowPinned bool,
+) (*resolvedAutomationLaunch, bool) {
 	workflowID = strings.TrimSpace(workflowID)
 	workflowDigest = strings.TrimSpace(workflowDigest)
 	workspaceID = strings.TrimSpace(workspaceID)
@@ -56,11 +73,24 @@ func resolveAutomationLaunchContext(
 			}
 			return nil, false
 		}
+		pinned := false
 		if workflowDigest != "" && workflowDigest != nw.CurrentDigest {
-			writeError(w, http.StatusBadRequest, CodeBadRequest, fmt.Sprintf("workflowId %q current digest %q does not match workflowDigest %q", workflowID, nw.CurrentDigest, workflowDigest))
-			return nil, false
+			if allowPinned {
+				for _, v := range nw.Versions {
+					if v.Digest == workflowDigest && !v.Retired {
+						pinned = true
+						break
+					}
+				}
+			}
+			if !pinned {
+				writeError(w, http.StatusBadRequest, CodeBadRequest, fmt.Sprintf("workflowId %q current digest %q does not match workflowDigest %q", workflowID, nw.CurrentDigest, workflowDigest))
+				return nil, false
+			}
 		}
-		workflowDigest = nw.CurrentDigest
+		if !pinned {
+			workflowDigest = nw.CurrentDigest
+		}
 	}
 
 	authoredRaw, err := store.GetWorkflowVersion(workflowDigest)

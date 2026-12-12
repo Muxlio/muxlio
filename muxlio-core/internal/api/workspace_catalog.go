@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -102,6 +103,11 @@ func handleWorkspaceCatalog(w http.ResponseWriter, r *http.Request, runner Runne
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, CodeInvalidJSON, err.Error())
+			return
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			writeError(w, http.StatusBadRequest, CodeInvalidJSON, "expected exactly one JSON value")
 			return
 		}
 		req.ID = strings.TrimSpace(req.ID)

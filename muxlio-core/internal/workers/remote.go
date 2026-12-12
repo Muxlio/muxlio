@@ -133,7 +133,11 @@ type RemoteWorkerConfig struct {
 	ReceiptHealth          *subsystemhealth.Tracker
 	OnRegistered           func()
 	Workspaces             WorkspaceRegistry
-	Workspace              string
+	// SharedWorkspaces, when set, is the live registry this worker resolves
+	// workspace authority and identity labels from. Bindings added to it
+	// take effect without a restart (labels are re-advertised on heartbeat).
+	SharedWorkspaces *SharedWorkspaceRegistry
+	Workspace        string
 	// CapacityLimit optionally supplies a live admission limit (zero drains).
 	// It is read by the supervisor, never by executor goroutines.
 	CapacityLimit func() int
@@ -353,7 +357,13 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 	if len(cfg.Workspaces) == 0 && cfg.Workspace != "" {
 		cfg.Workspaces = WorkspaceRegistry{"default": {WorkerID: cfg.WorkerID, Path: cfg.Workspace}}
 	}
-	localBindings, err := cfg.Workspaces.LocalBindings(cfg.WorkerID)
+	var localBindings WorkspaceRegistry
+	var initialWorkspaceVersion uint64
+	if cfg.SharedWorkspaces != nil {
+		localBindings, initialWorkspaceVersion, err = cfg.SharedWorkspaces.LocalBindingsWithVersion(cfg.WorkerID)
+	} else {
+		localBindings, err = cfg.Workspaces.LocalBindings(cfg.WorkerID)
+	}
 	if err != nil {
 		return err
 	}
@@ -370,11 +380,17 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 	}
 	cfg.Labels = labels
 	instance := identity.New()
+	workspaceSnapshot := func() WorkspaceRegistry {
+		if cfg.SharedWorkspaces != nil {
+			return cfg.SharedWorkspaces.Snapshot()
+		}
+		return cfg.Workspaces
+	}
 	// Attempt runners must own sessions and workspaces as this worker.
 	bind := func(e Executor) Executor {
 		if script, ok := e.(*ScriptExecutor); ok && script != nil {
 			script.WorkerID = cfg.WorkerID
-			script.Workspaces = cfg.Workspaces
+			script.Workspaces = workspaceSnapshot()
 		}
 		return e
 	}
@@ -383,9 +399,9 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 			return bind(cfg.ExecutorFactory())
 		}
 		if factory, ok := executor.(interface{ NewAttempt() Executor }); ok {
-			return factory.NewAttempt()
+			return bind(factory.NewAttempt())
 		}
-		return executor
+		return bind(executor)
 	}
 	sample := executor
 	if sample == nil {
@@ -411,16 +427,20 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 	var advertised atomic.Int64
 	advertised.Store(int64(registration.Capacity))
 	var registered remoteRegistrationResult
+	// The initially registered version is the one the startup labels were
+	// built from, recorded only after the initial registration succeeds.
+	registeredWorkspaceVersion := initialWorkspaceVersion
 
 	// Helper function with retry logic for coordinator calls
 	call := func(method, path string, body any, target any) (int, error) {
 		return callWithTimeout(method, path, body, target, 30*time.Second)
 	}
-	reregister := func() {
+	reregister := func() bool {
 		current := registration
 		current.Capacity = int(advertised.Load())
 		var result remoteRegistrationResult
-		_, _ = call(http.MethodPost, "/v1/workers/register", current, &result)
+		status, err := call(http.MethodPost, "/v1/workers/register", current, &result)
+		return err == nil && status >= 200 && status < 300
 	}
 
 	retryableCall := func(method, path string, body any, target any) (int, error) {
@@ -697,7 +717,7 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		if executeReq.Session != nil && executeReq.SessionLogicalKey != "" {
 			executeReq.sessionAssignment = &assignment
 		}
-		executeReq, err = ApplyAuthorizedWorkspace(executeReq, cfg.WorkerID, cfg.Workspaces, cfg.Workspace)
+		executeReq, err = ApplyAuthorizedWorkspace(executeReq, cfg.WorkerID, workspaceSnapshot(), cfg.Workspace)
 		if err != nil {
 			return reject(fmt.Errorf("workspace: %w", err))
 		}
@@ -827,6 +847,32 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		}
 		heartbeating = true
 		updateLimit()
+		if cfg.SharedWorkspaces != nil && cfg.SharedWorkspaces.Version() != registeredWorkspaceVersion {
+			if bindings, snapshotVersion, err := cfg.SharedWorkspaces.LocalBindingsWithVersion(cfg.WorkerID); err == nil {
+				labels := make(map[string]string, len(cfg.Labels))
+				for key, value := range cfg.Labels {
+					if strings.HasPrefix(key, WorkspaceIdentityLabelPrefix) || strings.HasPrefix(key, WorkspaceDigestLabelPrefix) {
+						continue
+					}
+					labels[key] = value
+				}
+				for id, binding := range bindings {
+					if binding.Digest != "" {
+						labels[WorkspaceDigestLabelPrefix+id] = binding.Digest
+					}
+					labels[WorkspaceIdentityLabelPrefix+id] = "true"
+				}
+				cfg.Labels = labels
+				registration.Labels = labels
+				// Record the snapshot's own version only once the
+				// coordinator accepted the re-registration; marking it
+				// beforehand would suppress retries after a failed call
+				// and could name a state the labels never contained.
+				if reregister() {
+					registeredWorkspaceVersion = snapshotVersion
+				}
+			}
+		}
 		telemetry.Slots(ctx, cfg.WorkerID, len(active), limit)
 		for _, child := range active {
 			telemetry.LeaseAge(ctx, cfg.WorkerID, time.Since(child.leaseRenewedAt))

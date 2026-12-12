@@ -48,15 +48,26 @@ func validateTriggerConfigAndLaunch(
 	caller Caller,
 	tr *trigger.Trigger,
 ) ([]byte, bool) {
+	return validateTriggerConfigAndLaunchOpts(w, store, runner, caller, tr, false)
+}
+
+func validateTriggerConfigAndLaunchOpts(
+	w http.ResponseWriter,
+	store state.Store,
+	runner Runner,
+	caller Caller,
+	tr *trigger.Trigger,
+	allowPinned bool,
+) ([]byte, bool) {
 	mode := tr.EffectiveMode()
 	needsWorkflow := mode == trigger.RouteModeStart || mode == trigger.RouteModeStartOrSignal || mode == trigger.RouteModeStartOrAppend || tr.WorkflowID != "" || tr.WorkflowDigest != ""
 
 	var effPlanJSON []byte
 	if needsWorkflow {
-		resolved, ok := resolveAutomationLaunchContext(
+		resolved, ok := resolveAutomationLaunchContextOpts(
 			w, store, runner, caller,
 			tr.WorkflowID, tr.WorkflowDigest, tr.WorkspaceID, tr.EnvironmentProfile,
-			nil, tr.Authority,
+			nil, tr.Authority, allowPinned,
 		)
 		if !ok {
 			return nil, false
@@ -185,7 +196,8 @@ func registerTriggers(mux *http.ServeMux, store state.Store, runner Runner) {
 				if items == nil {
 					items = []trigger.Trigger{}
 				}
-				writeJSON(w, 200, map[string]any{"triggers": items})
+				page, total, hasMore := paginateQuery(items, r)
+				writeJSON(w, 200, map[string]any{"triggers": page, "total": total, "hasMore": hasMore})
 			case http.MethodPost:
 				var req triggerWriteRequest
 				dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
@@ -283,6 +295,21 @@ func registerTriggers(mux *http.ServeMux, store state.Store, runner Runner) {
 				tr := base.Trigger
 				tr.ID = id
 				tr.ManagedBy = cur.ManagedBy
+				// Archived state is server-managed via the archive endpoint;
+				// a PATCH cannot forge or clear it.
+				tr.Archived = cur.Archived
+				tr.ArchivedAt = cur.ArchivedAt
+				var patchKeys map[string]json.RawMessage
+				_ = json.Unmarshal(rawBody, &patchKeys)
+				_, hasDigest := patchKeys["workflowDigest"]
+				_, hasWorkflowID := patchKeys["workflowId"]
+				allowPinned := tr.WorkflowID != "" && tr.WorkflowID == cur.WorkflowID && tr.WorkflowDigest == cur.WorkflowDigest
+				if hasDigest && !hasWorkflowID && tr.WorkflowDigest != cur.WorkflowDigest {
+					tr.WorkflowID = ""
+				}
+				if hasWorkflowID && !hasDigest && tr.WorkflowID != cur.WorkflowID {
+					tr.WorkflowDigest = ""
+				}
 				if base.Secret != "" {
 					tr.Secret = base.Secret
 				} else {
@@ -293,7 +320,7 @@ func registerTriggers(mux *http.ServeMux, store state.Store, runner Runner) {
 				} else if r.Method == http.MethodPatch {
 					tr.Enabled = cur.Enabled
 				}
-				effPlanJSON, ok := validateTriggerConfigAndLaunch(w, store, runner, CallerFromRequest(r), &tr)
+				effPlanJSON, ok := validateTriggerConfigAndLaunchOpts(w, store, runner, CallerFromRequest(r), &tr, allowPinned)
 				if !ok {
 					return
 				}

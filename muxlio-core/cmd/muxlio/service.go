@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -149,8 +150,13 @@ func loadServiceConfigWithMeta(path string) (serviceConfig, serviceConfigMeta, e
 			}
 		}
 		if err := decodeServiceConfig(raw, configDir, &c); err != nil {
-			meta.FileStatus = "invalid_json"
-			if strings.Contains(err.Error(), "workerCapacity") || strings.Contains(err.Error(), "mcp.listen") {
+			// JSON syntax errors are invalid_json; well-formed JSON with
+			// wrong types/values is invalid_config (later validation may
+			// refine further). Classify by error type, not message text.
+			var synErr *json.SyntaxError
+			if errors.As(err, &synErr) {
+				meta.FileStatus = "invalid_json"
+			} else {
 				meta.FileStatus = "invalid_config"
 			}
 			meta.FileError = diagnostic.Redact(err.Error())
@@ -246,6 +252,17 @@ func decodeServiceConfig(raw []byte, configDir string, c *serviceConfig) error {
 	}
 	if err := json.Unmarshal(raw, c); err != nil {
 		return fmt.Errorf("config: %w", err)
+	}
+	// Migrate the legacy singular "workspace" key when no registry is
+	// configured; when both are present the registry wins and the legacy
+	// key is ignored.
+	var legacy struct {
+		Workspace string `json:"workspace"`
+	}
+	if err := json.Unmarshal(raw, &legacy); err == nil && legacy.Workspace != "" && len(c.Workspaces) == 0 {
+		c.Workspaces = workers.WorkspaceRegistry{
+			defaultWorkspaceID: {WorkerID: "local", Path: legacy.Workspace},
+		}
 	}
 	if c.TLSCert != "" && !filepath.IsAbs(c.TLSCert) {
 		c.TLSCert = filepath.Join(configDir, c.TLSCert)
@@ -570,6 +587,38 @@ func cmdServiceStop(args []string) int {
 	return stopRunningService(c, true)
 }
 
+// restartControllerRuntimeDir best-effort resolves the runtime directory of
+// the deployment a restart controller was pointed at, without trusting a
+// partially-loaded config. It returns "" when the directory cannot be known
+// positively (unreadable or undecodable config at an explicit path).
+func restartControllerRuntimeDir(path string) string {
+	resolved := path
+	if resolved == "" {
+		resolved = os.Getenv("MUXLIO_CONFIG")
+	}
+	explicit := resolved != ""
+	if resolved == "" {
+		resolved = filepath.Join(defaultRuntime(), "config.json")
+	}
+	raw, err := os.ReadFile(resolved)
+	if err != nil {
+		if explicit {
+			return ""
+		}
+		return defaultRuntime()
+	}
+	var probe struct {
+		RuntimeDir string `json:"runtimeDir"`
+	}
+	if json.Unmarshal(raw, &probe) != nil {
+		return ""
+	}
+	if probe.RuntimeDir != "" {
+		return probe.RuntimeDir
+	}
+	return defaultRuntime()
+}
+
 func cmdServiceRestart(args []string) int {
 	fs := flag.NewFlagSet("service restart", flag.ContinueOnError)
 	path := fs.String("config", "", "JSON configuration path")
@@ -579,11 +628,25 @@ func cmdServiceRestart(args []string) int {
 	c, err := loadServiceConfig(*path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		// Only mark the receipt when the runtime directory is positively
+		// known: a failed load returns the loader's default runtime dir,
+		// which may belong to a different deployment than the receipt's.
+		if dir := restartControllerRuntimeDir(*path); dir != "" {
+			markRestartOutcome(serviceConfig{RuntimeDir: dir}, "failed", "restart controller could not load configuration: "+diagnostic.Redact(err.Error()))
+		}
 		return 1
+	}
+	if receipt, ok := loadRestartReceipt(c.RuntimeDir); ok && receipt.ConfigDigest != "" && *path != "" {
+		current, derr := configFileDigest(*path)
+		if derr != nil || current != receipt.ConfigDigest {
+			markRestartOutcome(c, "failed", "configuration changed after restart was accepted; aborting restart")
+			fmt.Fprintln(os.Stderr, "restart aborted: configuration changed after acceptance")
+			return 1
+		}
 	}
 	if err := checkServiceRuntimeActivation(c); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		markRestartOutcome(c, "failed", "restart rejected before shutdown: "+err.Error())
+		markRestartOutcome(c, "failed", "restart rejected before shutdown: "+diagnostic.Redact(err.Error()))
 		return 1
 	}
 	if code := stopRunningService(c, false); code != 0 {

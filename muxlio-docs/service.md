@@ -59,7 +59,7 @@ and MCP HTTP listener as described under [Setup defaults](#setup-defaults).
 **Default workspace**: when you run `muxlio init` without `--workspace`, or start
 the service without any workspace configured, Muxlio automatically creates and
 uses the platform temp directory (`/private/tmp/muxlio` on macOS, `/tmp/muxlio`
-on Linux) as the reserved `muxlio` workspace. This workspace is always present,
+on Linux) as the reserved `default` workspace. This workspace is always present,
 owned by the local worker, and **cannot be removed**. It is cleared on reboot
 like all temp-directory content.
 
@@ -67,7 +67,7 @@ Use `--workspace` with a persistent path when your workflow needs files to
 survive restarts:
 
 ```sh
-# Pin a specific directory as the muxlio workspace
+# Pin a specific directory as the default workspace
 muxlio init --workspace /home/user/projects --client kiro
 ```
 
@@ -155,7 +155,7 @@ or the SDK workflow options. Remote CLI submissions accept `--workspace-id` on
 `muxlio submit` and `muxlio run … --server`.
 With a workspace registry configured, steps that need a source require an explicit
 ID. Aliases such as `web` are stored as the canonical ID (`frontend`) in the run
-and its attempts. `muxlio init` creates the initial binding as `muxlio` under `workspaces`.
+and its attempts. `muxlio init` creates the initial binding as `default` under `workspaces`.
 
 Each identity belongs to one worker. Configure the same identity and owner in
 that worker's runtime `config.json`, with a path that exists on that machine.

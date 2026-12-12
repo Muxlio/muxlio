@@ -156,7 +156,7 @@ async function loadAutomation(){
  document.querySelectorAll<UIElement>('[data-automation-tab]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.automationTab===kind)));
  return hubRead('automationList',async isCurrent=>{
   const offset=hubState.automationOffset||0,page=await api(kind==='deadletters'?`/v1/automation/history?kind=deadletters&offset=${offset}&limit=50`:`/v1/${kind}`),items=page[kind==='deadletters'?'records':kind]||[];
-  const [namedResult,versionResult]=kind==='schedules'||kind==='triggers'?await Promise.all([api('/v1/workflows?limit=200').catch(()=>({workflows:[]})),api('/v1/workflow-versions').catch(()=>({workflowVersions:[]}))]):[{workflows:[]},{workflowVersions:[]}];
+  const [namedResult,versionResult]=kind==='schedules'||kind==='triggers'?await Promise.all([api('/v1/workflows?limit=200').catch(()=>({workflows:[],unavailable:true})),api('/v1/workflow-versions').catch(()=>({workflowVersions:[]}))]):[{workflows:[]},{workflowVersions:[]}];
   const currentNamed=new Map((namedResult.workflows||[]).map((w:any)=>[w.workflowId,w]));
   const versions=versionResult.workflowVersions||[];
   if(!isCurrent())return '';
@@ -179,7 +179,8 @@ async function loadAutomation(){
     : (item.archived?'':hubButton('automation-toggle',enabled?'Pause':'Enable',renderViewTemplate("operations-hub/render-fragment-3", [viewValue(kind), viewValue(esc(item.id)), viewValue(!enabled)])));
    return renderViewTemplate("operations-hub/render-tr-2", [viewValue(esc(item.id)), viewValue(''), viewValue(hubStatus(item.archived?'archived':kind==='schedules'&&enabled&&!item.nextFire?'finished':enabled?'enabled':'paused')), viewValue(kind==='schedules'?esc(item.nextFire?date(item.nextFire):'No further occurrences'):kind==='triggers'?renderViewTemplate("operations-hub/render-code", [viewValue(esc(item.id))]):esc(item.target)), viewValue(esc(config)), viewValue(hubButton('automation-history','History',renderViewTemplate("operations-hub/render-fragment-2", [viewValue(kind), viewValue(esc(item.id))]))), viewValue(editButton+scheduleActions)]);
   }),`No ${automationNames[kind].toLowerCase()} configured`);
-  return kind==='deadletters'?render(items)+hubPager('deadletters',offset,page.hasMore):hubClientPage(`automation-list-${kind}`,items,render);
+  const truncatedNote = (namedResult as any).unavailable ? renderNotice('Named workflow list unavailable; newer-version annotations may be missing.', { error: true }) : namedResult.hasMore ? renderNotice('Showing automation pins for the first 200 named workflows; older pins may be missing.') : '';
+  return truncatedNote + (kind==='deadletters'?render(items)+hubPager('deadletters',offset,page.hasMore):hubClientPage(`automation-list-${kind}`,items,render));
  });
 }
 
@@ -447,7 +448,9 @@ async function editOperationalSchedule(id: string) {
   const defaultStart = currentSchedule.startAt ? new Date(currentSchedule.startAt) : new Date(Date.now() + 60_000);
   const form = hubDialog(`${currentSchedule.archived ? 'Inspect' : 'Edit'} schedule · ${id}`, fields, async f => {
     if (currentSchedule.archived) {
-      throw Error('Archived schedules cannot be modified.');
+      // The submit button is a Close affordance for archived schedules:
+      // fields are locked, so submitting simply dismisses the inspector.
+      return;
     }
     if (currentSchedule.managedBy && !f.elements.overrideManaged?.checked) {
       throw Error(`This schedule is managed by deployment "${currentSchedule.managedBy}". Check the override confirmation to apply out-of-band changes.`);
@@ -468,7 +471,7 @@ async function editOperationalSchedule(id: string) {
       await hubPatchJSON(`/v1/schedules/${hubID(id)}`, rawBody);
       await loadAutomation();
     } catch (err: any) {
-      if (err?.code === 'automation_revision_conflict' || err?.status === 409) {
+      if (err?.code === 'MUXLIO_AUTOMATION_REVISION_CONFLICT' || err?.status === 409) {
         const reloadBtn = f.querySelector('[data-schedule-reload-btn]') as HTMLButtonElement | null;
         if (reloadBtn) reloadBtn.hidden = false;
         throw Error('Revision conflict: this schedule was modified elsewhere. Your edits are preserved. Click "Reload latest state" to refresh the revision before saving.');
@@ -477,29 +480,32 @@ async function editOperationalSchedule(id: string) {
     }
   }, currentSchedule.archived ? 'Close' : 'Save');
 
-  if (form.elements.workflowDigest && currentSchedule.workflowDigest) {
-    form.elements.workflowDigest.value = currentSchedule.workflowDigest;
-  }
-  form.elements.input.value = inputText;
-  form.elements.startAt.value = scheduleLocalMinute(defaultStart);
-  if (form.elements.overlap && currentSchedule.overlap) form.elements.overlap.value = currentSchedule.overlap;
-  if (form.elements.maxCatchUp && currentSchedule.maxCatchUp != null) form.elements.maxCatchUp.value = String(currentSchedule.maxCatchUp);
-  if (form.elements.environmentProfile) form.elements.environmentProfile.value = currentSchedule.environmentProfile || '';
-  if (currentSchedule.kind === 'interval' && currentSchedule.intervalSeconds) {
-    form.elements.kind.value = 'interval';
-    const units: [string, number][] = [['days', 86400], ['hours', 3600], ['minutes', 60], ['seconds', 1]];
-    const match = units.find(([, s]) => currentSchedule.intervalSeconds % s === 0) ?? ['seconds', 1];
-    form.elements.unit.value = match[0];
-    form.elements.interval.value = String(currentSchedule.intervalSeconds / match[1]);
-  } else if (currentSchedule.kind === 'cron') {
-    form.elements.kind.value = 'cron';
-    form.elements.cron.value = currentSchedule.cron || '0 * * * *';
-    if (currentSchedule.timezone) form.elements.timezone.value = currentSchedule.timezone;
-  } else {
-    form.elements.kind.value = 'once';
-  }
-  bindScheduleModeFields(form);
-  initWorkspacePicker(form, 'workspaceId');
+  const populateScheduleForm = (sched: any, text: string) => {
+    if (form.elements.workflowDigest && sched.workflowDigest) {
+      form.elements.workflowDigest.value = sched.workflowDigest;
+    }
+    form.elements.input.value = text;
+    form.elements.startAt.value = scheduleLocalMinute(sched.startAt ? new Date(sched.startAt) : defaultStart);
+    if (form.elements.overlap && sched.overlap) form.elements.overlap.value = sched.overlap;
+    if (form.elements.maxCatchUp && sched.maxCatchUp != null) form.elements.maxCatchUp.value = String(sched.maxCatchUp);
+    if (form.elements.environmentProfile) form.elements.environmentProfile.value = sched.environmentProfile || '';
+    if (sched.kind === 'interval' && sched.intervalSeconds) {
+      form.elements.kind.value = 'interval';
+      const units: [string, number][] = [['days', 86400], ['hours', 3600], ['minutes', 60], ['seconds', 1]];
+      const match = units.find(([, s]) => sched.intervalSeconds % s === 0) ?? ['seconds', 1];
+      form.elements.unit.value = match[0];
+      form.elements.interval.value = String(sched.intervalSeconds / match[1]);
+    } else if (sched.kind === 'cron') {
+      form.elements.kind.value = 'cron';
+      form.elements.cron.value = sched.cron || '0 * * * *';
+      if (sched.timezone) form.elements.timezone.value = sched.timezone;
+    } else {
+      form.elements.kind.value = 'once';
+    }
+    bindScheduleModeFields(form);
+    initWorkspacePicker(form, 'workspaceId');
+  };
+  populateScheduleForm(currentSchedule, inputText);
 
   const submitBtn = form.querySelector<HTMLButtonElement>('[type=submit]');
   const syncEditLock = () => {
@@ -509,7 +515,9 @@ async function editOperationalSchedule(id: string) {
       const el = form.elements.namedItem(name) as HTMLInputElement | HTMLSelectElement | null;
       if (el && 'disabled' in el) el.disabled = locked;
     }
-    if (submitBtn) submitBtn.disabled = Boolean(currentSchedule.archived || (currentSchedule.managedBy && !form.elements.overrideManaged?.checked));
+    // Archived schedules submit as Close, so the managed override only
+    // gates the button for live managed schedules.
+    if (submitBtn) submitBtn.disabled = Boolean(currentSchedule.managedBy && !currentSchedule.archived && !form.elements.overrideManaged?.checked);
     if (!locked) bindScheduleModeFields(form);
   };
   if (form.elements.overrideManaged) {
@@ -549,13 +557,34 @@ async function editOperationalSchedule(id: string) {
         if (summaryEl) {
           summaryEl.outerHTML = renderScheduleInspectionSummary(currentSchedule);
         }
+        // Ownership/archived transitions must be reflected immediately:
+        // retitle the dialog, relabel submit (Close when archived), and
+        // inject the managed-override control if the schedule became
+        // deployment-managed after this dialog opened.
+        const dialogEl = form.closest('dialog');
+        const titleText = `${currentSchedule.archived ? 'Inspect' : 'Edit'} schedule · ${id}`;
+        if (dialogEl) dialogEl.setAttribute('aria-label', titleText);
+        const headingEl = form.querySelector<HTMLElement>('.ops-dialog-head h2');
+        if (headingEl) headingEl.textContent = titleText;
+        const submitEl = form.querySelector<HTMLButtonElement>('[type=submit]');
+        if (submitEl) submitEl.textContent = currentSchedule.archived ? 'Close' : 'Save';
+        if (currentSchedule.managedBy && !currentSchedule.archived && !form.elements.overrideManaged) {
+          form.insertAdjacentHTML('afterbegin', renderViewTemplate('operations-hub/schedule-managed-warning', [
+            viewValue(esc(`Managed by deployment "${currentSchedule.managedBy}". Manage definition changes via the deployment to avoid drift.`)),
+          ]));
+          if (form.elements.overrideManaged) form.elements.overrideManaged.onchange = syncEditLock;
+        }
+        // Refresh the revision baseline only: unsaved edits stay in the
+        // form (the conflict notice promised they are preserved), and the
+        // next save applies them against the latest revision.
+        syncEditLock();
         reloadBtn.hidden = true;
-        const statusEl = form.querySelector<HTMLElement>('[role="status"]');
+        const statusEl = form.querySelector<HTMLElement>('[data-form-status]');
         if (statusEl) {
           statusEl.textContent = `Reloaded revision r${currentSchedule.revision || 1}. Your unsaved edits remain in the form.`;
         }
       } catch (err: any) {
-        const statusEl = form.querySelector<HTMLElement>('[role="status"]');
+        const statusEl = form.querySelector<HTMLElement>('[data-form-status]');
         if (statusEl) statusEl.textContent = err?.message || 'Failed to reload schedule.';
       } finally {
         reloadBtn.disabled = false;
@@ -566,8 +595,22 @@ async function editOperationalSchedule(id: string) {
 
 async function previewPersistedSchedule(id: string) {
   const result = await hubPost(`/v1/schedules/${hubID(id)}/test`, { count: 5 });
-  const content = renderSchedulePreviewOccurrences(result);
+  const stateNote = result.archived
+    ? 'Archived — this schedule will not fire.'
+    : result.paused
+      ? 'Paused — this schedule will not fire until resumed.'
+      : '';
+  const content = (stateNote ? renderNotice(stateNote, { error: Boolean(result.archived) }) : '') + renderSchedulePreviewOccurrences(result);
   hubDialog(`Schedule preview · ${id}`, content, async () => {}, 'Close');
+}
+
+async function refreshedScheduleRevision(id: string): Promise<number | null> {
+  try {
+    const { schedule } = await fetchExactSchedule(id);
+    return schedule?.revision ?? null;
+  } catch {
+    return null;
+  }
 }
 
 async function pauseOperationalSchedule(id: string, expectedRevision: number) {
@@ -575,8 +618,22 @@ async function pauseOperationalSchedule(id: string, expectedRevision: number) {
     viewValue(esc(id)),
     viewValue(esc(`r${expectedRevision}`)),
   ]);
+  let rev = expectedRevision;
   hubDialog(`Pause schedule · ${id}`, fields, async () => {
-    await hubPost(`/v1/schedules/${hubID(id)}/pause`, { expectedRevision });
+    try {
+      await hubPost(`/v1/schedules/${hubID(id)}/pause`, { expectedRevision: rev });
+    } catch (err: any) {
+      await loadAutomation();
+      if (err?.status === 409) {
+        const latestRev = await refreshedScheduleRevision(id);
+        if (latestRev != null && latestRev !== rev) {
+          rev = latestRev;
+          throw Error(`Schedule changed elsewhere; refreshed to r${rev}. Click "Pause schedule" again to retry with the current revision.`);
+        }
+        throw Error('Schedule changed elsewhere (revision conflict). The list has been refreshed — reopen to retry.');
+      }
+      throw err;
+    }
     await loadAutomation();
   }, 'Pause schedule');
 }
@@ -586,11 +643,25 @@ async function resumeOperationalSchedule(id: string, expectedRevision: number) {
     viewValue(esc(id)),
     viewValue(esc(`r${expectedRevision}`)),
   ]);
+  let rev = expectedRevision;
   hubDialog(`Resume schedule · ${id}`, fields, async f => {
     const missedFirePolicy = f.elements.missedFirePolicy?.value || '';
-    const body: Record<string, any> = { expectedRevision };
+    const body: Record<string, any> = { expectedRevision: rev };
     if (missedFirePolicy) body.missedFirePolicy = missedFirePolicy;
-    await hubPost(`/v1/schedules/${hubID(id)}/resume`, body);
+    try {
+      await hubPost(`/v1/schedules/${hubID(id)}/resume`, body);
+    } catch (err: any) {
+      await loadAutomation();
+      if (err?.status === 409) {
+        const latestRev = await refreshedScheduleRevision(id);
+        if (latestRev != null && latestRev !== rev) {
+          rev = latestRev;
+          throw Error(`Schedule changed elsewhere; refreshed to r${rev}. Click "Resume schedule" again to retry with the current revision.`);
+        }
+        throw Error('Schedule changed elsewhere (revision conflict). The list has been refreshed — reopen to retry.');
+      }
+      throw err;
+    }
     await loadAutomation();
   }, 'Resume schedule');
 }
@@ -600,27 +671,55 @@ async function archiveOperationalSchedule(id: string, expectedRevision: number) 
     viewValue(esc(id)),
     viewValue(esc(`r${expectedRevision}`)),
   ]);
+  let rev = expectedRevision;
   hubDialog(`Archive schedule · ${id}`, fields, async () => {
-    await hubPost(`/v1/schedules/${hubID(id)}/archive`, { expectedRevision });
+    try {
+      await hubPost(`/v1/schedules/${hubID(id)}/archive`, { expectedRevision: rev });
+    } catch (err: any) {
+      await loadAutomation();
+      if (err?.status === 409) {
+        const latestRev = await refreshedScheduleRevision(id);
+        if (latestRev != null && latestRev !== rev) {
+          rev = latestRev;
+          throw Error(`Schedule changed elsewhere; refreshed to r${rev}. Click "Archive schedule" again to retry with the current revision.`);
+        }
+        throw Error('Schedule changed elsewhere (revision conflict). The list has been refreshed — reopen to retry.');
+      }
+      throw err;
+    }
     await loadAutomation();
   }, 'Archive schedule');
 }
 
 async function runOperationalScheduleNow(id: string, expectedRevision: number) {
-  const { inputText } = await fetchExactSchedule(id);
+  const { inputText, schedule } = await fetchExactSchedule(id);
+  const liveRevision = schedule.revision || expectedRevision;
   const fields = renderViewTemplate('operations-hub/schedule-run-now-form', [
     viewValue(esc(id)),
-    viewValue(esc(`r${expectedRevision}`)),
+    viewValue(esc(`r${liveRevision}`)),
     viewValue(hubText('Run input JSON (optional override)', 'input', inputText, 'required')),
   ]);
   hubDialog(`Run schedule now · ${id}`, fields, async f => {
     const rawInput = f.elements.input.value.trim();
     hubJSON(rawInput, 'Run input');
     const bypassOverlap = Boolean(f.elements.bypassOverlap?.checked);
-    const body = bypassOverlap
-      ? `{"input":${rawInput},"bypassOverlap":true}`
-      : `{"input":${rawInput}}`;
-    const fire = await hubPostJSON(`/v1/schedules/${hubID(id)}/run-now`, body);
+    // Splice the raw input text verbatim: parse/stringify would rewrite
+    // numeric literals (e.g. big integers lose precision through Number).
+    const parts = [`"input":${rawInput}`];
+    if (bypassOverlap) parts.push('"bypassOverlap":true');
+    parts.push(`"expectedRevision":${liveRevision}`);
+    const body = `{${parts.join(',')}}`;
+    let fire: any;
+    try {
+      fire = await hubPostJSON(`/v1/schedules/${hubID(id)}/run-now`, body);
+    } catch (err: any) {
+      if (err?.status === 409) {
+        const conflictEl = document.getElementById('message');
+        if (conflictEl) conflictEl.innerHTML = renderNotice(`Run skipped: ${err?.message || 'the schedule changed or a run overlaps'}. Reload and retry.`, { error: true });
+        return;
+      }
+      throw err;
+    }
     await loadAutomation();
     const stateLabel = fire?.state || 'submitted';
     const reasonText = fire?.reason ? ` — ${fire.reason}` : '';

@@ -49,25 +49,37 @@ func (c *Coordinator) RemoveWorkspaceBinding(id string) {
 }
 
 func (c *Coordinator) ResolveHostWorkspaceSource(workspaceID string) (string, string, error) {
-	c.dynamicWsMu.RLock()
-	base := c.Workspaces
-	c.dynamicWsMu.RUnlock()
-	if len(base) == 0 {
+	// Consult the merged registry so workspaces added live through the
+	// catalog API resolve here too, not only startup-configured ones.
+	reg := c.workspaceRegistry()
+	if len(reg) == 0 {
 		return "", "", fmt.Errorf("workspace %q is not configured", workspaceID)
 	}
-	canon, binding, err := base.Resolve(workspaceID)
+	canon, binding, err := reg.Resolve(workspaceID)
 	if err != nil {
 		return "", "", err
 	}
 	return canon, binding.Path, nil
 }
 
+func cloneWorkspaceRegistry(in workers.WorkspaceRegistry) workers.WorkspaceRegistry {
+	if in == nil {
+		return nil
+	}
+	out := make(workers.WorkspaceRegistry, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
 func (c *Coordinator) workspaceRegistry() workers.WorkspaceRegistry {
-	// Read both the base registry and the dynamic overlay under one lock so
-	// RemoveWorkspaceBinding cannot replace c.Workspaces between the two reads.
+	// Clone both the base registry and the dynamic overlay while holding
+	// the read lock; merging after unlocking would race with concurrent
+	// Bind/UnbindDynamicWorkspace writers on the dynamic map.
 	c.dynamicWsMu.RLock()
-	base := c.Workspaces
-	dyn := c.dynamicWorkspaces
+	base := cloneWorkspaceRegistry(c.Workspaces)
+	dyn := cloneWorkspaceRegistry(c.dynamicWorkspaces)
 	c.dynamicWsMu.RUnlock()
 
 	if len(dyn) == 0 {
@@ -81,6 +93,12 @@ func (c *Coordinator) workspaceRegistry() workers.WorkspaceRegistry {
 		merged[k] = v
 	}
 	return merged
+}
+
+// WorkspaceRegistrySnapshot returns a merged copy of the configured and
+// dynamically bound workspace registries.
+func (c *Coordinator) WorkspaceRegistrySnapshot() workers.WorkspaceRegistry {
+	return c.workspaceRegistry()
 }
 
 // AuthorizePlanWorkspaceForEnvironment validates workspace authority for a run

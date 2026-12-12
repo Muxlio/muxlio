@@ -172,7 +172,7 @@ func scheduleDefinitionFields() map[string]any {
 		"kind": map[string]any{"type": "string", "enum": []string{"once", "interval", "cron"}}, "startAt": map[string]any{"type": "string", "format": "date-time"},
 		"intervalSeconds": map[string]any{"type": "integer", "minimum": 1}, "cron": map[string]any{"type": "string"}, "timezone": map[string]any{"type": "string"},
 		"overlap": map[string]any{"type": "string", "enum": []string{"skip", "queue", "allow"}}, "maxCatchUp": map[string]any{"type": "integer", "minimum": 0},
-		"missedFirePolicy": map[string]any{"type": "string"}, "expectedRevision": map[string]any{"type": "integer", "minimum": 1},
+		"missedFirePolicy": map[string]any{"type": "string", "enum": []string{"catch_up", "skip"}}, "expectedRevision": map[string]any{"type": "integer", "minimum": 1},
 	}
 }
 func scheduleDefinitionSchema() map[string]any {
@@ -186,12 +186,14 @@ func scheduleDefinitionSchema() map[string]any {
 func scheduleUpdateSchema() map[string]any {
 	p := scheduleDefinitionFields()
 	delete(p, "id")
-	delete(p, "missedFirePolicy")
 	p["scheduleId"] = map[string]any{"type": "string", "minLength": 1}
 	return objectSchema(p, "scheduleId", "expectedRevision")
 }
 func scheduleRevisionSchema() map[string]any {
-	return objectSchema(map[string]any{"scheduleId": map[string]any{"type": "string", "minLength": 1}, "expectedRevision": map[string]any{"type": "integer", "minimum": 1}, "missedFirePolicy": map[string]any{"type": "string"}}, "scheduleId", "expectedRevision")
+	return objectSchema(map[string]any{"scheduleId": map[string]any{"type": "string", "minLength": 1}, "expectedRevision": map[string]any{"type": "integer", "minimum": 1}, "missedFirePolicy": map[string]any{"type": "string", "enum": []string{"catch_up", "skip"}}}, "scheduleId", "expectedRevision")
+}
+func scheduleArchiveSchema() map[string]any {
+	return objectSchema(map[string]any{"scheduleId": map[string]any{"type": "string", "minLength": 1}, "expectedRevision": map[string]any{"type": "integer", "minimum": 1}}, "scheduleId", "expectedRevision")
 }
 func scheduleDefinitionSchemaWithPreview() map[string]any {
 	p := scheduleDefinitionFields()
@@ -211,9 +213,9 @@ var tools = []toolDef{
 	{Name: "update_schedule", Description: "Partially update a schedule. Omitted fields retain their current values. expectedRevision is required.", InputSchema: scheduleUpdateSchema()},
 	{Name: "pause_schedule", Description: "Pause a schedule with optimistic concurrency. Requires expectedRevision.", InputSchema: scheduleRevisionSchema()},
 	{Name: "resume_schedule", Description: "Resume a schedule with optimistic concurrency. Requires expectedRevision.", InputSchema: scheduleRevisionSchema()},
-	{Name: "archive_schedule", Description: "Archive a schedule with optimistic concurrency. Requires expectedRevision.", InputSchema: scheduleRevisionSchema()},
+	{Name: "archive_schedule", Description: "Archive a schedule with optimistic concurrency. Requires expectedRevision.", InputSchema: scheduleArchiveSchema()},
 	{Name: "preview_schedule", Description: "Validate a schedule definition and preview upcoming occurrences.", InputSchema: scheduleDefinitionSchemaWithPreview()},
-	{Name: "run_schedule_now", Description: "Request immediate execution of a schedule. This operation is non-idempotent; do not retry an ambiguous result.", InputSchema: objectSchema(map[string]any{"scheduleId": map[string]any{"type": "string", "minLength": 1}, "input": map[string]any{}, "bypassOverlap": map[string]any{"type": "boolean"}}, "scheduleId")},
+	{Name: "run_schedule_now", Description: "Request immediate execution of a schedule. expectedRevision, when supplied, must match the schedule revision last read. This operation is non-idempotent; do not retry an ambiguous result.", InputSchema: objectSchema(map[string]any{"scheduleId": map[string]any{"type": "string", "minLength": 1}, "input": map[string]any{}, "bypassOverlap": map[string]any{"type": "boolean"}, "expectedRevision": map[string]any{"type": "integer", "minimum": 1}}, "scheduleId")},
 	{Name: "get_schedule_history", Description: "Inspect bounded execution history for a schedule. Requires automations:read.", InputSchema: objectSchema(map[string]any{"scheduleId": map[string]any{"type": "string", "minLength": 1}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 100}, "offset": map[string]any{"type": "integer", "minimum": 0}}, "scheduleId")},
 	{
 		Name:        "workflow_template",
@@ -801,7 +803,11 @@ func (s *server) schedulePageRequest(path, key string, args json.RawMessage) too
 	if page.Limit < 1 || page.Limit > 100 || page.Offset < 0 {
 		return errResult("limit must be 1..100 and offset must be non-negative")
 	}
-	resp, err := s.api.get(path, nil)
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	resp, err := s.api.get(fmt.Sprintf("%s%slimit=%d&offset=%d", path, sep, page.Limit, page.Offset), nil)
 	if err != nil {
 		return errResult("coordinator request failed: " + err.Error())
 	}
@@ -819,17 +825,33 @@ func (s *server) schedulePageRequest(path, key string, args json.RawMessage) too
 	if records == nil {
 		records = []json.RawMessage{}
 	}
-	start := page.Offset
-	if start > len(records) {
-		start = len(records)
+	var meta struct {
+		Total   *int `json:"total"`
+		HasMore bool `json:"hasMore"`
 	}
-	end := start + page.Limit
-	if end > len(records) {
-		end = len(records)
-	}
+	_ = json.Unmarshal(resp.body, &meta)
+	total := len(records)
+	pageRecords := records
 	var next any
-	if end < len(records) {
-		next = end
+	if meta.Total != nil {
+		// The coordinator already applied limit/offset.
+		total = *meta.Total
+		if meta.HasMore {
+			next = page.Offset + len(pageRecords)
+		}
+	} else {
+		start := page.Offset
+		if start > len(records) {
+			start = len(records)
+		}
+		end := start + page.Limit
+		if end > len(records) {
+			end = len(records)
+		}
+		pageRecords = records[start:end]
+		if end < len(records) {
+			next = end
+		}
 	}
 	result := struct {
 		Items      []json.RawMessage `json:"items"`
@@ -837,7 +859,7 @@ func (s *server) schedulePageRequest(path, key string, args json.RawMessage) too
 		Offset     int               `json:"offset"`
 		Limit      int               `json:"limit"`
 		NextOffset any               `json:"nextOffset"`
-	}{records[start:end], len(records), page.Offset, page.Limit, next}
+	}{pageRecords, total, page.Offset, page.Limit, next}
 	b, _ := json.Marshal(result)
 	return toolCallResult{Content: []contentBlock{{Type: "text", Text: string(b)}}}
 }
@@ -943,7 +965,7 @@ func (s *server) dispatchTool(name string, args json.RawMessage) toolCallResult 
 			action := strings.TrimSuffix(strings.TrimPrefix(name, "schedule_"), "_schedule")
 			return s.scheduleRequest(http.MethodPost, base+"/"+action, stripJSONFields(args, "scheduleId"))
 		case "run_schedule_now":
-			return s.scheduleRequest(http.MethodPost, base+"/run-now", stripJSONFields(args, "scheduleId", "expectedRevision"))
+			return s.scheduleRequest(http.MethodPost, base+"/run-now", stripJSONFields(args, "scheduleId"))
 		}
 		return errResult("unsupported schedule operation")
 	case "create_schedule":
@@ -956,7 +978,7 @@ func (s *server) dispatchTool(name string, args json.RawMessage) toolCallResult 
 		if json.Unmarshal(args, &p) != nil || p.ScheduleID == "" || p.ExpectedRevision < 1 {
 			return errResult("scheduleId and expectedRevision are required")
 		}
-		return s.scheduleRequest(http.MethodPatch, "/v1/schedules/"+url.PathEscape(p.ScheduleID), stripJSONFields(args, "scheduleId"))
+		return s.scheduleRequest(http.MethodPatch, "/v1/schedules/"+url.PathEscape(p.ScheduleID), stripJSONFields(args, "scheduleId", "managedBy", "archived", "archivedAt"))
 	case "preview_schedule":
 		return s.scheduleRequest(http.MethodPost, "/v1/schedules/preview", args)
 	case "list_workflow_templates", "get_workflow_template", "instantiate_workflow_template":
@@ -1025,6 +1047,10 @@ func (s *server) dispatchTool(name string, args json.RawMessage) toolCallResult 
 			dec.DisallowUnknownFields()
 			if err := dec.Decode(&params); err != nil {
 				return errResult("invalid arguments: " + err.Error())
+			}
+			var extra any
+			if err := dec.Decode(&extra); err != io.EOF {
+				return errResult("expected exactly one JSON value")
 			}
 		}
 		query := url.Values{}

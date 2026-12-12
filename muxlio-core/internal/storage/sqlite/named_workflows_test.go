@@ -136,6 +136,34 @@ func TestNamedWorkflowConcurrentPublicationAndReload(t *testing.T) {
 	}
 }
 
+func TestRetireWorkflowVersionRejectsPinnedDigest(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "retire-pin.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.PublishWorkflow("flow", 0, state.WorkflowPublication{Digest: "v1", PlanJSON: []byte(`{"irVersion":"1.0","name":"one"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PublishWorkflow("flow", 1, state.WorkflowPublication{Digest: "v2", PlanJSON: []byte(`{"irVersion":"1.0","name":"two"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	def := []byte(`{"id":"pinned-sched","workflowDigest":"v1","archived":false}`)
+	if _, err := s.db.Exec(`INSERT INTO schedules(id,definition_json,plan_json) VALUES(?,?,?)`, "pinned-sched", def, []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RetireWorkflowVersion("v1"); !errors.Is(err, state.ErrWorkflowVersionPinned) {
+		t.Fatalf("retire pinned digest: %v, want ErrWorkflowVersionPinned", err)
+	}
+	// Archiving the schedule releases the pin.
+	if _, err := s.db.Exec(`UPDATE schedules SET definition_json=? WHERE id=?`, []byte(`{"id":"pinned-sched","workflowDigest":"v1","archived":true}`), "pinned-sched"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RetireWorkflowVersion("v1"); err != nil {
+		t.Fatalf("retire after archive: %v", err)
+	}
+}
+
 func TestNamedWorkflowPaginationIsSortedAndBounded(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "pagination.db"))
 	if err != nil {
