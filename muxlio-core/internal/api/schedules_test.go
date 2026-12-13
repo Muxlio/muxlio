@@ -125,12 +125,17 @@ func TestPaginateQueryOverflowAndInvalidLimit(t *testing.T) {
 	if total != 3 || hasMore || len(page) != 2 || page[0] != 2 {
 		t.Fatalf("overflow page = %v total=%d hasMore=%v", page, total, hasMore)
 	}
-	// Invalid/zero limits fall back to the default page size.
+	// Invalid/zero limits fall back to the default page size (50), which is
+	// only observable with more than 50 items.
+	many := make([]int, 120)
+	for i := range many {
+		many[i] = i
+	}
 	for _, q := range []string{"limit=0", "limit=abc", "limit=-5"} {
 		req := httptest.NewRequest(http.MethodGet, "/v1/schedules?"+q, nil)
-		page, _, _ := paginateQuery(items, req)
-		if len(page) != 3 {
-			t.Fatalf("%s: page = %v, want all 3 (default 50 covers them)", q, page)
+		page, total, hasMore := paginateQuery(many, req)
+		if len(page) != 50 || total != 120 || !hasMore {
+			t.Fatalf("%s: page len=%d total=%d hasMore=%v, want 50/120/true", q, len(page), total, hasMore)
 		}
 	}
 }

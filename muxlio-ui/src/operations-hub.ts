@@ -568,11 +568,27 @@ async function editOperationalSchedule(id: string) {
         if (headingEl) headingEl.textContent = titleText;
         const submitEl = form.querySelector<HTMLButtonElement>('[type=submit]');
         if (submitEl) submitEl.textContent = currentSchedule.archived ? 'Close' : 'Save';
-        if (currentSchedule.managedBy && !currentSchedule.archived && !form.elements.overrideManaged) {
-          form.insertAdjacentHTML('afterbegin', renderViewTemplate('operations-hub/schedule-managed-warning', [
-            viewValue(esc(`Managed by deployment "${currentSchedule.managedBy}". Manage definition changes via the deployment to avoid drift.`)),
-          ]));
-          if (form.elements.overrideManaged) form.elements.overrideManaged.onchange = syncEditLock;
+        // Keep the managed warning in sync with ownership transitions:
+        // inject it (after the summary) when the schedule became managed,
+        // update its deployment name on rename, and remove it when the
+        // schedule is no longer live-managed.
+        const managedCheckbox = form.elements.overrideManaged as HTMLInputElement | null;
+        const managedLabel = managedCheckbox?.closest('label') as HTMLElement | null;
+        const managedNotice = managedLabel?.previousElementSibling as HTMLElement | null;
+        if (currentSchedule.managedBy && !currentSchedule.archived) {
+          const warningText = `Managed by deployment "${currentSchedule.managedBy}". Manage definition changes via the deployment to avoid drift.`;
+          if (managedCheckbox && managedLabel) {
+            if (managedNotice?.classList.contains('notice')) managedNotice.textContent = warningText;
+          } else {
+            const warningMarkup = renderViewTemplate('operations-hub/schedule-managed-warning', [viewValue(esc(warningText))]);
+            const summary = form.querySelector<HTMLElement>('details.execution-contract');
+            if (summary) summary.insertAdjacentHTML('afterend', warningMarkup);
+            else form.insertAdjacentHTML('afterbegin', warningMarkup);
+            if (form.elements.overrideManaged) form.elements.overrideManaged.onchange = syncEditLock;
+          }
+        } else if (managedLabel) {
+          if (managedNotice?.classList.contains('notice')) managedNotice.remove();
+          managedLabel.remove();
         }
         // Refresh the revision baseline only: unsaved edits stay in the
         // form (the conflict notice promised they are preserved), and the
@@ -619,15 +635,18 @@ async function pauseOperationalSchedule(id: string, expectedRevision: number) {
     viewValue(esc(`r${expectedRevision}`)),
   ]);
   let rev = expectedRevision;
-  hubDialog(`Pause schedule · ${id}`, fields, async () => {
+  hubDialog(`Pause schedule · ${id}`, fields, async f => {
     try {
       await hubPost(`/v1/schedules/${hubID(id)}/pause`, { expectedRevision: rev });
     } catch (err: any) {
       await loadAutomation();
+      if (err?.code === 'MUXLIO_AUTOMATION_ARCHIVED') throw Error('This schedule is archived and cannot be paused. The list has been refreshed.');
       if (err?.status === 409) {
         const latestRev = await refreshedScheduleRevision(id);
         if (latestRev != null && latestRev !== rev) {
           rev = latestRev;
+          const revEl = f.querySelector('[data-schedule-revision]');
+          if (revEl) revEl.textContent = `r${rev}`;
           throw Error(`Schedule changed elsewhere; refreshed to r${rev}. Click "Pause schedule" again to retry with the current revision.`);
         }
         throw Error('Schedule changed elsewhere (revision conflict). The list has been refreshed — reopen to retry.');
@@ -652,10 +671,13 @@ async function resumeOperationalSchedule(id: string, expectedRevision: number) {
       await hubPost(`/v1/schedules/${hubID(id)}/resume`, body);
     } catch (err: any) {
       await loadAutomation();
+      if (err?.code === 'MUXLIO_AUTOMATION_ARCHIVED') throw Error('This schedule is archived and cannot be resumed. The list has been refreshed.');
       if (err?.status === 409) {
         const latestRev = await refreshedScheduleRevision(id);
         if (latestRev != null && latestRev !== rev) {
           rev = latestRev;
+          const revEl = f.querySelector('[data-schedule-revision]');
+          if (revEl) revEl.textContent = `r${rev}`;
           throw Error(`Schedule changed elsewhere; refreshed to r${rev}. Click "Resume schedule" again to retry with the current revision.`);
         }
         throw Error('Schedule changed elsewhere (revision conflict). The list has been refreshed — reopen to retry.');
@@ -672,15 +694,18 @@ async function archiveOperationalSchedule(id: string, expectedRevision: number) 
     viewValue(esc(`r${expectedRevision}`)),
   ]);
   let rev = expectedRevision;
-  hubDialog(`Archive schedule · ${id}`, fields, async () => {
+  hubDialog(`Archive schedule · ${id}`, fields, async f => {
     try {
       await hubPost(`/v1/schedules/${hubID(id)}/archive`, { expectedRevision: rev });
     } catch (err: any) {
       await loadAutomation();
+      if (err?.code === 'MUXLIO_AUTOMATION_ARCHIVED') throw Error('This schedule is already archived. The list has been refreshed.');
       if (err?.status === 409) {
         const latestRev = await refreshedScheduleRevision(id);
         if (latestRev != null && latestRev !== rev) {
           rev = latestRev;
+          const revEl = f.querySelector('[data-schedule-revision]');
+          if (revEl) revEl.textContent = `r${rev}`;
           throw Error(`Schedule changed elsewhere; refreshed to r${rev}. Click "Archive schedule" again to retry with the current revision.`);
         }
         throw Error('Schedule changed elsewhere (revision conflict). The list has been refreshed — reopen to retry.');

@@ -719,7 +719,7 @@ func testServiceRestartCapacity(t *testing.T, capacity int, force, upgrade bool)
 	assertResult()
 
 	oldProc, _ := os.FindProcess(oldPID)
-	if oldProc != nil && oldProc.Signal(syscall.Signal(0)) == nil {
+	if oldProc != nil && probeProcess(oldProc) == nil {
 		// The process may briefly remain as a zombie after it has released its
 		// service lock. The lock, rather than PID liveness, is the lifecycle
 		// signal used to prevent overlapping services.
@@ -727,10 +727,10 @@ func testServiceRestartCapacity(t *testing.T, capacity int, force, upgrade bool)
 		if lockErr != nil {
 			t.Fatal(lockErr)
 		}
-		lockErr = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		lockErr = tryLockFile(lock, fileLockExclusive)
 		if lockErr == nil {
-			_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-		} else if lockErr == syscall.EWOULDBLOCK || lockErr == syscall.EAGAIN {
+			_ = unlockFile(lock)
+		} else if lockWouldBlock(lockErr) {
 			lock.Close()
 			t.Fatalf("old service process %d still holds the service lock after restart", oldPID)
 		}
@@ -798,6 +798,10 @@ func TestServiceMCPAddressAndSetupCredentials(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, workspace, runtimeDir := t.TempDir(), t.TempDir(), t.TempDir()
+			// The spawned service must resolve the file token; clear any
+			// runner-level MUXLIO_TOKEN so the parent's helper resolves the
+			// same way (readConfiguredAuthToken prefers the environment).
+			t.Setenv("MUXLIO_TOKEN", "")
 			if code := cmdInit([]string{"--data-dir", root, "--workspace", workspace, "--json"}, "", true); code != 0 {
 				t.Fatalf("init returned %d", code)
 			}

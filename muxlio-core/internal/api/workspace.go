@@ -3,11 +3,17 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
+
+// defaultWorkspaceID is the reserved workspace identity the server always
+// ensures. An omitted workspaceId at submission resolves to it, so absent
+// and explicit "default" authorize identically.
+const defaultWorkspaceID = "default"
 
 // WorkspaceAuthorizationError reports submission preflight failures without
 // creating a run or granting filesystem authority to an input path.
@@ -58,6 +64,12 @@ func (c *Coordinator) ResolveHostWorkspaceSource(workspaceID string) (string, st
 	canon, binding, err := reg.Resolve(workspaceID)
 	if err != nil {
 		return "", "", err
+	}
+	// Ephemeral per-run environment bindings live in the merged registry
+	// too, but they are execution sandboxes, not operator-configured host
+	// sources: never resolve one as another run's environment source.
+	if strings.HasPrefix(canon, "__env_ws__:") {
+		return "", "", fmt.Errorf("workspace %q is not configured", workspaceID)
 	}
 	return canon, binding.Path, nil
 }
@@ -132,6 +144,48 @@ func (c *Coordinator) AuthorizePlanWorkspaceForEnvironment(p *plan.Plan, input j
 	return err
 }
 
+// planNeedsWorkspace reports whether any execute node runs outside an empty
+// sandbox, i.e. submission must pin a host workspace identity.
+func planNeedsWorkspace(p *plan.Plan) bool {
+	if p == nil {
+		return false
+	}
+	for _, graph := range p.Subgraphs {
+		for _, node := range graph.Nodes {
+			if node.Kind == "execute" && node.WorkspaceMode != "empty" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// validationWorkspace resolves an omitted workspace ID to the reserved
+// default for authority validation when the plan needs a workspace and one
+// is configured. It does not mutate the plan; run creation still pins the
+// identity via AuthorizePlanWorkspace. Without this, submission-time
+// allowlist checks would evaluate "" (always permitted) and restricted
+// callers would only fail late at dispatch instead of at submission.
+//
+// Exception: under an environment profile that permits empty sandboxes, an
+// omitted workspaceId means "no host source" (AuthorizePlanWorkspaceFor-
+// Environment accepts "" as the empty sandbox), never the reserved
+// default, so it must not acquire a default-permission requirement.
+func (c *Coordinator) validationWorkspace(ws string, p *plan.Plan, environmentProfile string) string {
+	if ws != "" || c == nil || !planNeedsWorkspace(p) {
+		return ws
+	}
+	if environmentProfile != "" {
+		if prof, ok := c.EnvironmentProfiles[environmentProfile]; ok && prof.PermitsSourceMode("empty") {
+			return ws
+		}
+	}
+	if canon, _, err := c.workspaceRegistry().Resolve(defaultWorkspaceID); err == nil {
+		return canon
+	}
+	return ws
+}
+
 // AuthorizePlanWorkspace pins the canonical identity into the immutable plan
 // stored with the run. Aliases never produce a second run workspace identity.
 func (c *Coordinator) AuthorizePlanWorkspace(p *plan.Plan, input json.RawMessage) error {
@@ -140,14 +194,7 @@ func (c *Coordinator) AuthorizePlanWorkspace(p *plan.Plan, input json.RawMessage
 	}
 	registry := c.workspaceRegistry()
 	id := p.WorkspaceID
-	needsWorkspace := false
-	for _, graph := range p.Subgraphs {
-		for _, node := range graph.Nodes {
-			if node.Kind == "execute" && node.WorkspaceMode != "empty" {
-				needsWorkspace = true
-			}
-		}
-	}
+	needsWorkspace := planNeedsWorkspace(p)
 	if !needsWorkspace {
 		if id != "" {
 			canonical, _, err := registry.Resolve(id)
@@ -200,6 +247,16 @@ func (c *Coordinator) authorizeDispatchWorkspace(req workers.ExecuteRequest, che
 	registry := c.workspaceRegistry()
 	if req.WorkspaceMode == "empty" || req.Action == "poll" || req.Action == "reconcile" {
 		return req, nil
+	}
+	// An omitted workspaceId means the reserved default workspace when one is
+	// configured; absent and explicit "default" therefore authorize (and
+	// pin) identically, including digest-pinned plans (the digest is then
+	// validated against the default binding below). Resolution also matches
+	// a binding that merely aliases "default".
+	if req.WorkspaceID == "" {
+		if _, _, err := registry.Resolve(defaultWorkspaceID); err == nil {
+			req.WorkspaceID = defaultWorkspaceID
+		}
 	}
 	if req.WorkspaceDigest != "" && req.WorkspaceID == "" {
 		return req, fmt.Errorf("workspaceDigest requires an explicit workspaceId")

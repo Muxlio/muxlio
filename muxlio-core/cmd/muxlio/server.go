@@ -481,6 +481,7 @@ func (r *serverRunner) scheduleLaunchAuthority(d schedule.Definition, rawPlan []
 		!live.PermitsWorkflowID(d.WorkflowID) && !live.PermitsWorkflowDigest(d.WorkflowDigest) {
 		return nil, state.ErrAuthorityDenied
 	}
+	envPermitsEmpty := false
 	if d.EnvironmentProfile != "" {
 		coord := r.Coordinator()
 		if coord == nil {
@@ -493,6 +494,7 @@ func (r *serverRunner) scheduleLaunchAuthority(d schedule.Definition, rawPlan []
 		if err := profile.Validate(d.EnvironmentProfile); err != nil {
 			return nil, err
 		}
+		envPermitsEmpty = profile.PermitsSourceMode("empty")
 	}
 	var selected plan.Plan
 	if err := json.Unmarshal(rawPlan, &selected); err != nil {
@@ -501,7 +503,34 @@ func (r *serverRunner) scheduleLaunchAuthority(d schedule.Definition, rawPlan []
 	if err := selected.VerifyDigest(); err != nil {
 		return nil, err
 	}
-	return live, plan.ValidatePlanAgainstAuthority(&selected, d.WorkspaceID, d.EnvironmentProfile, live)
+	// Stored definitions created with an omitted workspaceId execute in the
+	// reserved default (dispatch resolves "" the same way). Validate the
+	// authority against that identity rather than "" — which always
+	// permits — unless an empty-capable environment profile makes the
+	// omission mean an empty sandbox instead.
+	ws := d.WorkspaceID
+	if ws == "" && !envPermitsEmpty && planNeedsHostWorkspace(&selected) {
+		if canon, err := r.ResolveRunWorkspaceID("default"); err == nil {
+			ws = canon
+		}
+	}
+	return live, plan.ValidatePlanAgainstAuthority(&selected, ws, d.EnvironmentProfile, live)
+}
+
+// planNeedsHostWorkspace reports whether any execute node runs outside an
+// empty sandbox, i.e. the plan consumes a host workspace identity.
+func planNeedsHostWorkspace(p *plan.Plan) bool {
+	if p == nil {
+		return false
+	}
+	for _, graph := range p.Subgraphs {
+		for _, node := range graph.Nodes {
+			if node.Kind == "execute" && node.WorkspaceMode != "empty" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *serverRunner) Run(runID string) error {
@@ -723,8 +752,8 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 			return 1
 		}
 		defer lock.Close()
-		if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-			fmt.Fprintln(os.Stderr, "coordinator already running for runtime directory")
+		if err = tryLockFile(lock, fileLockExclusive); err != nil {
+			fmt.Fprintln(os.Stderr, lockHeldMessage(err, "coordinator already running for runtime directory"))
 			return 1
 		}
 	}
@@ -936,7 +965,7 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 						cmd = exec.Command(exe, "service", "restart", "--config", config.configPath)
 						cmd.Env = append(os.Environ(), "MUXLIO_DAEMON=")
 						cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
-						cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+						detachProcess(cmd)
 						err = cmd.Start()
 					}
 					if err != nil {
@@ -1027,11 +1056,13 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		mcpHandler, err := mcp.NewHTTPHandler(servers.loopbackURL(), authToken, config.MCP.TokenFile, config.MCP.AllowOrigins)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: MCP: %v\n", err)
+			failOwnedRestartReceipt(dataDir, "MCP listener setup failed after restart was accepted")
 			return 1
 		}
 		mcpListener, err = mcp.ListenHTTP(config.MCP.Listen, config.MCP.TLSCert, config.MCP.TLSKey)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: MCP: %v\n", err)
+			failOwnedRestartReceipt(dataDir, "MCP listener setup failed after restart was accepted")
 			return 1
 		}
 		defer mcpListener.Close()
@@ -1215,6 +1246,9 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 	case err := <-errCh:
 		if err != nil && err != http.ErrServerClosed {
 			fmt.Fprintf(os.Stderr, "error: server: %v\n", err)
+			if config != nil {
+				failOwnedRestartReceipt(dataDir, "service failed to start after restart; inspect the service log and reconcile uncertain attempts")
+			}
 			code = 1
 		}
 	}
@@ -1433,6 +1467,7 @@ func (r *serverRunner) syncWorkspaceBaselines() {
 	}
 	loaded, err := loadServiceConfig(r.configPath)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not re-sync workspace baselines after catalog change: %v\n", err)
 		return
 	}
 	if r.restartBaseline != nil {
@@ -1476,7 +1511,7 @@ func (r *serverRunner) AddWorkspace(req api.WorkspaceCreateRequest) (api.Workspa
 	if req.ID == defaultWorkspaceID {
 		tempCanonical, terr := workers.CanonicalWorkspace(defaultWorkspacePath())
 		if workerID != "local" || terr != nil || canonicalNew != tempCanonical {
-			return api.WorkspaceCatalogEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeInvalidJSON, Message: fmt.Sprintf("workspace %q is reserved for the local temp directory", defaultWorkspaceID)}
+			return api.WorkspaceCatalogEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeWorkspaceConflict, Message: fmt.Sprintf("workspace %q is reserved for the local temp directory", defaultWorkspaceID)}
 		}
 	}
 	if workerID == "local" {
@@ -1485,7 +1520,7 @@ func (r *serverRunner) AddWorkspace(req api.WorkspaceCreateRequest) (api.Workspa
 				continue
 			}
 			if existingCanonical, err := workers.CanonicalWorkspace(existing.Path); err == nil && existingCanonical == canonicalNew {
-				return api.WorkspaceCatalogEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeInvalidJSON, Message: fmt.Sprintf("workspace %q already uses the same directory", existingID)}
+				return api.WorkspaceCatalogEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeWorkspaceConflict, Message: fmt.Sprintf("workspace %q already uses the same directory", existingID)}
 			}
 		}
 	}
@@ -1503,14 +1538,28 @@ func (r *serverRunner) AddWorkspace(req api.WorkspaceCreateRequest) (api.Workspa
 	for _, name := range append([]string{req.ID}, req.Aliases...) {
 		if _, taken := effectiveNames[name]; taken {
 			if existingID, _, rerr := effective.Resolve(name); rerr == nil && existingID != req.ID {
-				return api.WorkspaceCatalogEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeInvalidJSON, Message: fmt.Sprintf("workspace identity %q is already used by workspace %q", name, existingID)}
+				return api.WorkspaceCatalogEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeWorkspaceConflict, Message: fmt.Sprintf("workspace identity %q is already used by workspace %q", name, existingID)}
 			}
 			if name != req.ID {
-				return api.WorkspaceCatalogEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeInvalidJSON, Message: fmt.Sprintf("workspace identity %q is already in use", name)}
+				return api.WorkspaceCatalogEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeWorkspaceConflict, Message: fmt.Sprintf("workspace identity %q is already in use", name)}
 			}
-			// req.ID itself already exists effectively (e.g. the reserved
-			// default at the temp path): let the duplicate-path/temp checks
-			// above and the file-layer conflict below decide.
+			if req.ID != defaultWorkspaceID {
+				// Already exists in the effective registry (possibly only
+				// dynamically bound): a duplicate, not a silent overwrite.
+				return api.WorkspaceCatalogEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeWorkspaceConflict, Message: fmt.Sprintf("workspace %q already exists", req.ID)}
+			}
+			// The reserved default itself already exists effectively at the
+			// temp path: let the file layer record it there.
+		}
+	}
+	if workerID == "local" {
+		// Pinning must succeed up front (canonical path + prepared-digest
+		// check, exactly as at startup); otherwise the binding would stay
+		// existence-only until restart, silently weakening the identity
+		// guarantee. Reject before writing anything.
+		probe := workers.WorkspaceRegistry{req.ID: binding}
+		if _, perr := probe.LocalBindings(workerID); perr != nil {
+			return api.WorkspaceCatalogEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeWorkspaceConflict, Message: fmt.Sprintf("workspace %q cannot be pinned: %v", req.ID, perr)}
 		}
 	}
 	saved, err := addWorkspaceQuiet(r.configPath, true, req.ID, binding)

@@ -72,6 +72,8 @@ func registerSubscriptions(mux *http.ServeMux, store state.Store) {
 				}
 				sub := req.Subscription
 				sub.ManagedBy = ""
+				sub.Archived = false
+				sub.ArchivedAt = nil
 				sub.Secret = req.Secret
 				sub.Enabled = req.Enabled == nil || *req.Enabled
 				sub.MaxRetries = subscription.DefaultMaxRetries

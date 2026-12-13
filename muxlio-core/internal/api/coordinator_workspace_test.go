@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/muxlio/muxlio-core/internal/environments"
 	"github.com/muxlio/muxlio-core/internal/plan"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
@@ -57,6 +58,118 @@ func TestWorkspaceSubmissionPreflight(t *testing.T) {
 	// Without operator authority, a client path cannot grant a workspace.
 	if _, err := (&Coordinator{}).authorizeWorkspace(workers.ExecuteRequest{Inputs: map[string]any{"workspace": root}}); err == nil {
 		t.Fatal("client path granted filesystem authority")
+	}
+}
+
+// TestAuthorizePlanWorkspaceEmptyIDResolvesDefault pins the equivalence the
+// workspace picker relies on: an omitted workspaceId resolves to the reserved
+// default workspace and pins identically to an explicit "default".
+func TestAuthorizePlanWorkspaceEmptyIDResolvesDefault(t *testing.T) {
+	root := t.TempDir()
+	c := &Coordinator{Workspaces: workers.WorkspaceRegistry{
+		"default": {WorkerID: "local", Path: root},
+		"project": {WorkerID: "local", Path: t.TempDir()},
+	}}
+	newPlan := func(id string) *plan.Plan {
+		node := plan.Node{ID: "work", Kind: "execute", Executor: "test"}
+		p := &plan.Plan{WorkspaceID: id, Subgraphs: map[string]plan.Subgraph{"root": {Nodes: []plan.Node{node}}}}
+		_, _ = p.ComputeDigest()
+		return p
+	}
+	implicit := newPlan("")
+	if err := c.AuthorizePlanWorkspace(implicit, json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if implicit.WorkspaceID != "default" {
+		t.Fatalf("empty workspaceId pinned %q, want default", implicit.WorkspaceID)
+	}
+	explicit := newPlan("default")
+	if err := c.AuthorizePlanWorkspace(explicit, json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if implicit.Digest != explicit.Digest {
+		t.Fatalf("absent and explicit default digests differ: %q vs %q", implicit.Digest, explicit.Digest)
+	}
+	if err := implicit.VerifyDigest(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAuthorizePlanWorkspaceOmittedIDWithDigestResolvesDefault pins that a
+// digest-pinned plan with an omitted workspaceId resolves (and validates
+// the digest against) the reserved default, identically to an explicit
+// "default" — the digest check runs after omitted-ID resolution.
+func TestAuthorizePlanWorkspaceOmittedIDWithDigestResolvesDefault(t *testing.T) {
+	digest := "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "coordinator.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	c := NewCoordinator(store)
+	c.Workspaces = workers.WorkspaceRegistry{"default": {WorkerID: "mini", Path: "/only/on/mini", Digest: digest}}
+	if _, err := c.Register(WorkerRegistration{WorkerID: "mini", Capacity: 1, Labels: map[string]string{
+		workers.WorkspaceIdentityLabelPrefix + "default": "true",
+		workers.WorkspaceDigestLabelPrefix + "default":   digest,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	p := &plan.Plan{WorkspaceDigest: digest, Subgraphs: map[string]plan.Subgraph{"root": {Nodes: []plan.Node{{ID: "work", Kind: "execute", Executor: "generic"}}}}}
+	_, _ = p.ComputeDigest()
+	if err := c.AuthorizePlanWorkspace(p, json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if p.WorkspaceID != "default" {
+		t.Fatalf("omitted id with digest pinned %q, want default", p.WorkspaceID)
+	}
+	if err := p.VerifyDigest(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestValidationWorkspaceResolvesDefaultOnlyWhenNeeded pins the
+// submission-time authority resolution: an omitted workspaceId validates
+// against the reserved default only when the plan actually needs a host
+// workspace and a default is configured.
+func TestValidationWorkspaceResolvesDefaultOnlyWhenNeeded(t *testing.T) {
+	c := &Coordinator{Workspaces: workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: t.TempDir()}}}
+	needs := &plan.Plan{Subgraphs: map[string]plan.Subgraph{"root": {Nodes: []plan.Node{{ID: "work", Kind: "execute"}}}}}
+	emptyOnly := &plan.Plan{Subgraphs: map[string]plan.Subgraph{"root": {Nodes: []plan.Node{{ID: "work", Kind: "execute", WorkspaceMode: "empty"}}}}}
+	if got := c.validationWorkspace("", needs, ""); got != "default" {
+		t.Fatalf("omitted id with workspace need resolved %q, want default", got)
+	}
+	if got := c.validationWorkspace("", emptyOnly, ""); got != "" {
+		t.Fatalf("empty-mode plan resolved %q, want empty", got)
+	}
+	if got := c.validationWorkspace("project", needs, ""); got != "project" {
+		t.Fatalf("explicit id resolved %q, want project", got)
+	}
+	noDefault := &Coordinator{Workspaces: workers.WorkspaceRegistry{"project": {WorkerID: "local", Path: t.TempDir()}}}
+	if got := noDefault.validationWorkspace("", needs, ""); got != "" {
+		t.Fatalf("omitted id without configured default resolved %q, want empty", got)
+	}
+	var nilCoord *Coordinator
+	if got := nilCoord.validationWorkspace("", needs, ""); got != "" {
+		t.Fatalf("nil coordinator resolved %q, want empty", got)
+	}
+	// Under an empty-capable environment profile an omitted id means the
+	// empty sandbox, never the reserved default; a snapshot/clone-only
+	// profile still resolves the default as the source workspace.
+	c.EnvironmentProfiles = map[string]environments.RuntimeProfile{
+		"empty-ok": {SourceMaterialization: environments.SourceMaterializationRule{DefaultMode: "empty", AllowedModes: []string{"empty"}}},
+		"snapshot": {SourceMaterialization: environments.SourceMaterializationRule{DefaultMode: "snapshot", AllowedModes: []string{"snapshot"}}},
+	}
+	if got := c.validationWorkspace("", needs, "empty-ok"); got != "" {
+		t.Fatalf("empty-capable profile resolved %q, want empty", got)
+	}
+	if got := c.validationWorkspace("", needs, "snapshot"); got != "default" {
+		t.Fatalf("snapshot-only profile resolved %q, want default", got)
+	}
+	// A binding that merely aliases "default" also makes an omitted id
+	// resolve (to the binding's canonical ID).
+	aliasDefault := &Coordinator{Workspaces: workers.WorkspaceRegistry{"primary": {WorkerID: "local", Path: t.TempDir(), Aliases: []string{"default"}}}}
+	if got := aliasDefault.validationWorkspace("", needs, ""); got != "primary" {
+		t.Fatalf("alias-named default resolved %q, want primary", got)
 	}
 }
 

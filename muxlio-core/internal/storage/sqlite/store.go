@@ -380,8 +380,9 @@ var _ state.Store = (*Store)(nil)
 
 // Store is a SQLite-backed state.Store.
 type Store struct {
-	db *sql.DB
-	mu sync.RWMutex
+	db   *sql.DB
+	path string
+	mu   sync.RWMutex
 }
 
 // Open opens or creates a coordinator database at path.
@@ -402,7 +403,17 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, path: path}, nil
+}
+
+// StoreIdentity returns the stable database file path identifying this store
+// instance. It is empty for in-memory databases, which have no stable on-disk
+// identity.
+func (s *Store) StoreIdentity() string {
+	if s.path == "" || filepath.Base(s.path) == ":memory:" {
+		return ""
+	}
+	return s.path
 }
 
 func initializeSchema(db *sql.DB) error {

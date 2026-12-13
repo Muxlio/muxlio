@@ -61,7 +61,10 @@ async function fetchWorkspaceCatalog(
  * Priority:
  *   1. The active workspace filter (from the runs filter bar or the URL).
  *   2. A workspace named "default" (the reserved workspace).
- *   3. The first workspace in the catalog.
+ *   3. Empty, meaning "use workflow or server default": the coordinator
+ *      resolves the reserved default workspace for an omitted workspaceId,
+ *      so the picker never invents an explicit workspace the user did not
+ *      choose when no default exists.
  */
 function preferredWorkspaceId(workspaces: WorkspaceCatalogEntry[]): string {
   if (!workspaces.length) return "";
@@ -78,7 +81,7 @@ function preferredWorkspaceId(workspaces: WorkspaceCatalogEntry[]): string {
     return filter;
   if (workspaces.some((entry) => entry.workspaceId === "default"))
     return "default";
-  return workspaces[0].workspaceId;
+  return "";
 }
 
 /**
@@ -100,9 +103,11 @@ function workspaceEntryLabel(entry: WorkspaceCatalogEntry): string {
 /**
  * Render workspace catalog options for use inside a <select> element.
  *
- * Always pre-selects "default" (the reserved workspace) when it exists.
- * No empty option — workspace is always required, with "default" as the
- * guaranteed fallback.
+ * The first option is empty ("Use workflow or server default"): submitting
+ * an empty workspaceId lets the coordinator resolve the reserved default
+ * workspace, preserving the semantics of workflows that omit workspaceId.
+ * Callers pre-select "default" explicitly when it exists, which the
+ * coordinator treats equivalently.
  */
 function renderWorkspaceOptions(
   workspaces: WorkspaceCatalogEntry[],
@@ -123,7 +128,11 @@ function renderWorkspaceOptions(
       ]),
     )
     .join("");
-  return missingOption + catalogOptions;
+  const defaultOption = renderViewTemplate("shared/select-option", [
+    viewValue(""),
+    viewValue("Use workflow or server default"),
+  ]);
+  return defaultOption + missingOption + catalogOptions;
 }
 
 /**
@@ -155,7 +164,7 @@ function renderWorkspacePickerField(
     const options = renderWorkspaceOptions(workspaces, { missingId });
     const emptyStatus =
       result.kind === "empty" && !missingId
-        ? "No workspaces are configured. Add a workspace before submitting a run."
+        ? "No workspaces are configured. An empty choice uses the server default when one is configured."
         : "";
     return renderComponent("workspace-picker", {
       label: "Workspace",

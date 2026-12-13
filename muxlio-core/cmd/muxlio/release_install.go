@@ -9,7 +9,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/muxlio/muxlio-core/internal/authoring"
@@ -255,7 +254,7 @@ func holdReleaseResource(dir, resourcePath string) (func(), error) {
 	if !ok || prefix == "" || !fileExists(filepath.Join(prefix, "version")) || checkRuntimeOwnership(prefix) != nil {
 		return noRelease, nil
 	}
-	file, err := openReleaseLock(prefix, bundleLock, syscall.LOCK_SH)
+	file, err := openReleaseLock(prefix, bundleLock, fileLockShared)
 	if err != nil {
 		return nil, fmt.Errorf("lock installed bundle at %s: %w", prefix, err)
 	}
@@ -263,15 +262,15 @@ func holdReleaseResource(dir, resourcePath string) (func(), error) {
 }
 
 func takeReleaseLock(prefix, name string) (*os.File, error) {
-	return openReleaseLock(prefix, name, syscall.LOCK_EX)
+	return openReleaseLock(prefix, name, fileLockExclusive)
 }
 
-func openReleaseLock(prefix, name string, kind int) (*os.File, error) {
+func openReleaseLock(prefix, name string, mode fileLockMode) (*os.File, error) {
 	file, err := os.OpenFile(filepath.Join(prefix, name), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(file.Fd()), kind|syscall.LOCK_NB); err != nil {
+	if err := tryLockFile(file, mode); err != nil {
 		file.Close()
 		return nil, err
 	}
@@ -280,7 +279,7 @@ func openReleaseLock(prefix, name string, kind int) (*os.File, error) {
 
 func lockServiceForRelease(prefix string) (*os.File, error) {
 	lock, err := takeReleaseLock(prefix, "service.lock")
-	if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
+	if lockWouldBlock(err) {
 		if stopService(serviceConfig{RuntimeDir: prefix}, true, true) != 0 {
 			return nil, fmt.Errorf("could not drain the running service for %s", prefix)
 		}

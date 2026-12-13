@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/muxlio/muxlio-core/internal/api"
 	"github.com/muxlio/muxlio-core/internal/environments"
 	"github.com/muxlio/muxlio-core/internal/state"
 	"github.com/muxlio/muxlio-core/internal/workers"
@@ -183,8 +184,12 @@ func TestRuntimeConfigRedactionProvenanceValidationAndUnappliedChanges(t *testin
 	if len(snap.Comparison.ChangedSections) != 1 || snap.Comparison.ChangedSections[0] != "workerCapacity" {
 		t.Fatalf("changedSections = %v, want [workerCapacity]", snap.Comparison.ChangedSections)
 	}
-	if snap.Effective.WorkerCapacity != 2 {
-		t.Fatalf("effective workerCapacity = %d, want 2", snap.Effective.WorkerCapacity)
+	effectiveCapacity := 0
+	if snap.Effective.WorkerCapacity != nil {
+		effectiveCapacity = *snap.Effective.WorkerCapacity
+	}
+	if effectiveCapacity != 2 {
+		t.Fatalf("effective workerCapacity = %d, want 2", effectiveCapacity)
 	}
 
 	// Invalid JSON on disk -> static validation invalid, source_invalid.
@@ -218,5 +223,43 @@ func TestRuntimeConfigStandaloneMode(t *testing.T) {
 	snap := inspector.inspect(context.Background())
 	if snap.DeploymentMode != "standalone" || snap.Source.FileStatus != "unsupported_mode" || snap.Comparison.Status != "unsupported" || snap.Validation.Static.Status != "unavailable" {
 		t.Fatalf("unexpected standalone snapshot: %+v", snap)
+	}
+}
+
+// TestSyncWorkspacesPreservesInjectedDefault pins that re-syncing the
+// inspector baselines from the rewritten config file does not drop the
+// reserved default when the file has no default entry (it exists only in
+// the effective config, injected at startup), while entries the file no
+// longer contains are removed.
+func TestSyncWorkspacesPreservesInjectedDefault(t *testing.T) {
+	ins := &runtimeConfigInspector{
+		hasConfig: true,
+		effective: api.RuntimeConfigEffective{Workspaces: []api.RuntimeConfigWorkspaceSummary{
+			{WorkspaceID: "default", WorkerID: "local", Path: "/tmp/injected-default"},
+			{WorkspaceID: "removed", WorkerID: "local", Path: "/tmp/removed"},
+		}},
+	}
+	ins.syncWorkspaces(workers.WorkspaceRegistry{
+		"added": {WorkerID: "local", Path: "/tmp/added"},
+	})
+	got := map[string]string{}
+	for _, ws := range ins.effective.Workspaces {
+		got[ws.WorkspaceID] = ws.Path
+	}
+	if got["default"] != "/tmp/injected-default" {
+		t.Fatalf("injected default lost or altered after sync: %v", got)
+	}
+	if got["added"] != "/tmp/added" {
+		t.Fatalf("added workspace missing after sync: %v", got)
+	}
+	if _, ok := got["removed"]; ok {
+		t.Fatalf("removed workspace retained after sync: %v", got)
+	}
+	// Once the file carries its own default entry, the file wins.
+	ins.syncWorkspaces(workers.WorkspaceRegistry{
+		"default": {WorkerID: "local", Path: "/tmp/file-default"},
+	})
+	if len(ins.effective.Workspaces) != 1 || ins.effective.Workspaces[0].Path != "/tmp/file-default" {
+		t.Fatalf("file default did not replace injected entry: %+v", ins.effective.Workspaces)
 	}
 }

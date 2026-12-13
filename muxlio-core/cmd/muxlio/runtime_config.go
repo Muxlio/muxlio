@@ -62,6 +62,21 @@ func (ins *runtimeConfigInspector) syncWorkspaces(reg workers.WorkspaceRegistry)
 		return
 	}
 	ins.rawConfig.Workspaces = reg
+	// Keep the effective projection in step so the inspector's workspace
+	// list does not go stale after live adds/removes. The file registry may
+	// lack the reserved default (injected/pinned only in the effective
+	// config at startup), so preserve that entry instead of dropping it.
+	projected := projectWorkspaces(reg)
+	if _, hasDefault := reg["default"]; !hasDefault {
+		for _, ws := range ins.effective.Workspaces {
+			if ws.WorkspaceID == "default" {
+				projected = append(projected, ws)
+				break
+			}
+		}
+	}
+	sort.Slice(projected, func(i, j int) bool { return projected[i].WorkspaceID < projected[j].WorkspaceID })
+	ins.effective.Workspaces = projected
 }
 
 func newRuntimeConfigInspector(init runtimeConfigInit) *runtimeConfigInspector {
@@ -380,7 +395,7 @@ func (i *runtimeConfigInspector) buildRuntimeChecks(eff *api.RuntimeConfigEffect
 					Status:  "pass",
 					Message: fmt.Sprintf("%d connected worker(s) observed.", connected),
 				})
-			} else if eff != nil && eff.WorkerCapacity == 0 {
+			} else if eff != nil && eff.WorkerCapacity != nil && *eff.WorkerCapacity == 0 {
 				checks = append(checks, api.RuntimeConfigValidationCheck{
 					Name:    "live_workers",
 					Scope:   "workers",
@@ -427,7 +442,7 @@ func projectEffectiveConfig(c serviceConfig, init runtimeConfigInit) api.Runtime
 		UIDir:                      c.UI,
 		Workspaces:                 projectWorkspaces(c.Workspaces),
 		Capabilities:               nonNilStrings(c.Capabilities),
-		WorkerCapacity:             c.WorkerCapacity,
+		WorkerCapacity:             &c.WorkerCapacity,
 		AttemptTimeoutSeconds:      c.AttemptTimeoutSeconds,
 		EffectiveAttemptTimeout:    attemptTimeout,
 		ShutdownGracePeriodSeconds: copyFloatPtr(c.ShutdownGracePeriodSeconds),

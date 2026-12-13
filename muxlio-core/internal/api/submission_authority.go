@@ -206,6 +206,11 @@ func authorizeSubmissionRequest(
 			}
 		}
 	}
+	if coord := coordinatorFromRunner(runner); coord != nil {
+		if resolved := coord.validationWorkspace(effectiveWS, p, envProfile); resolved != effectiveWS {
+			effectiveWS, canonicalWS = resolved, resolved
+		}
+	}
 	if effectiveWS != "" && !auth.PermitsWorkspace(effectiveWS) && !auth.PermitsWorkspace(canonicalWS) {
 		writeError(w, http.StatusForbidden, CodeSubmissionUnauthorized, fmt.Sprintf("workspace %q is not permitted by operator submission authority", effectiveWS))
 		return meta, false

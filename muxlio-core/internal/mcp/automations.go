@@ -520,7 +520,8 @@ func (s *server) collectionPageRequest(path, key string, args json.RawMessage) t
 // pagedCollectionResult shapes one page of a REST collection envelope. When
 // the envelope carries total/hasMore the records are already the requested
 // page; against older coordinators without pagination metadata the full
-// collection is sliced locally as a fallback.
+// collection is sliced locally as a fallback, in which case total reflects
+// only the fetched body and may understate the true collection size.
 func pagedCollectionResult(resp *apiResponse, key string, args json.RawMessage) toolCallResult {
 	if resp.isError() {
 		return apiResultOrError(resp)

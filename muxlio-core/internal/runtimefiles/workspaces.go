@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 func PathPart(value string) string {
@@ -105,6 +104,9 @@ func RemoveWorkspace(root string, candidate WorkspaceCandidate) error {
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("workspace candidate changed")
 	}
+	if !openNoFollowSupported {
+		return fmt.Errorf("workspace removal requires O_NOFOLLOW, which is unavailable on this platform")
+	}
 	// Tool caches can contain read-only directories. Make only directories in
 	// this approved workspace traversable and removable; never follow symlinks.
 	err = fs.WalkDir(dir.FS(), candidate.Directory, func(path string, entry fs.DirEntry, walkErr error) error {
@@ -114,7 +116,7 @@ func RemoveWorkspace(root string, candidate WorkspaceCandidate) error {
 		if !entry.IsDir() {
 			return nil
 		}
-		file, err := dir.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+		file, err := dir.OpenFile(path, os.O_RDONLY|openNoFollow, 0)
 		if err != nil {
 			return err
 		}

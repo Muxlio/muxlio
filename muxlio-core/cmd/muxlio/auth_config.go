@@ -50,7 +50,13 @@ func readAccessGrants(configPath string) ([]api.AccessGrant, error) {
 	return config.AccessGrants, nil
 }
 
+// readConfiguredAuthToken resolves the coordinator token with the same
+// precedence as server startup: the MUXLIO_TOKEN environment variable wins
+// over the config file's token/tokenFile.
 func readConfiguredAuthToken(configPath string) string {
+	if token := strings.TrimSpace(os.Getenv("MUXLIO_TOKEN")); token != "" {
+		return token
+	}
 	return readConfiguredToken(configPath, "token", "tokenFile")
 }
 

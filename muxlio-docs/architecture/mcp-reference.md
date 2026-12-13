@@ -862,7 +862,7 @@ Read subsystem health and admission readiness.
 
 **Input:** (no fields required)
 
-**Output:** `{subsystems: [{name, status, consecutiveFailures, latestFailure, pendingCount, updatedAt, …}], admission: {ready, reason, code}, state, reasonCode?}` — `state` is `operational_ready`, `degraded`, `draining`, `admission_blocked`, or `unreachable`. Administrator credential required.
+**Output:** `{subsystems: [{name, status, consecutiveFailures, latestFailure, pendingCount, updatedAt, …}], admission: {ready, reason, code}, state, reasonCode?}` — `state` is `operational_ready`, `degraded`, `diagnostics_partial`, `draining`, `admission_blocked`, or `unreachable`. Administrator credential required.
 
 ---
 

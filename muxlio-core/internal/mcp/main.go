@@ -650,7 +650,7 @@ var tools = []toolDef{
 	},
 	{
 		Name:        "coordinator_diagnostics",
-		Description: "Read subsystem health and admission readiness. Reports an overall state of operational_ready, degraded, draining, admission_blocked, or unreachable. Requires administrator access.",
+		Description: "Read subsystem health and admission readiness. Reports an overall state of operational_ready, degraded, diagnostics_partial, draining, admission_blocked, or unreachable. Requires administrator access.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 	},
 	{
@@ -840,6 +840,10 @@ func (s *server) schedulePageRequest(path, key string, args json.RawMessage) too
 			next = page.Offset + len(pageRecords)
 		}
 	} else {
+		// Compatibility fallback for coordinators predating pagination
+		// metadata: the full collection was fetched and is sliced locally,
+		// so total reflects only what fit in the response body and may
+		// understate the true collection size.
 		start := page.Offset
 		if start > len(records) {
 			start = len(records)
@@ -937,6 +941,16 @@ type server struct {
 	api *apiClient
 }
 
+// scheduleActionPaths maps schedule lifecycle tools to their REST action path
+// segments. The mapping is explicit rather than derived from the tool name by
+// string trimming, which silently produced a wrong segment if a tool were
+// renamed or a multi-word action were added.
+var scheduleActionPaths = map[string]string{
+	"pause_schedule":   "pause",
+	"resume_schedule":  "resume",
+	"archive_schedule": "archive",
+}
+
 func (s *server) dispatchTool(name string, args json.RawMessage) toolCallResult {
 	switch name {
 	case "list_schedules":
@@ -962,7 +976,10 @@ func (s *server) dispatchTool(name string, args json.RawMessage) toolCallResult 
 			if p.ExpectedRevision < 1 {
 				return errResult("expectedRevision is required")
 			}
-			action := strings.TrimSuffix(strings.TrimPrefix(name, "schedule_"), "_schedule")
+			action, ok := scheduleActionPaths[name]
+			if !ok {
+				return errResult("unsupported schedule operation")
+			}
 			return s.scheduleRequest(http.MethodPost, base+"/"+action, stripJSONFields(args, "scheduleId"))
 		case "run_schedule_now":
 			return s.scheduleRequest(http.MethodPost, base+"/run-now", stripJSONFields(args, "scheduleId"))

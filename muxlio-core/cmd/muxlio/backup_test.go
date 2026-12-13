@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/muxlio/muxlio-core/internal/artifacts"
@@ -46,10 +45,10 @@ func TestRuntimeBackupRequiresStoppedCoordinator(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := tryLockFile(lock, fileLockExclusive); err != nil {
 		t.Fatal("unexpected: could not acquire lock in test:", err)
 	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) //nolint:errcheck
+	defer unlockFile(lock)
 
 	out := filepath.Join(t.TempDir(), "backup.tar.gz")
 	code := cmdRuntimeBackup([]string{"--output", out}, root)
@@ -283,10 +282,10 @@ func TestRuntimeRestoreRefusesLiveRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := tryLockFile(lock, fileLockExclusive); err != nil {
 		t.Fatal("unexpected: could not acquire lock in test:", err)
 	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) //nolint:errcheck
+	defer unlockFile(lock)
 
 	code := cmdRuntimeRestore([]string{"--input", out, "--dest", dest}, "")
 	if code == 0 {
@@ -746,7 +745,7 @@ func TestRuntimeRecoveryPreservesWALAndBlocksReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := tryLockFile(lock, fileLockExclusive); err != nil {
 		t.Fatal(err)
 	}
 	args := []string{"--data-dir", dest, "--confirm-recovery"}

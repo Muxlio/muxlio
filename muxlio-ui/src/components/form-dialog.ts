@@ -40,7 +40,21 @@ function openFormDialog(options: FormDialogOptions): HTMLFormElement {
     // block must not silently re-enable it after a failed submit.
     const submitWasDisabled = submit.disabled;
     const closeWasDisabled = closeButtons.map((button) => button.disabled);
+    // If the caller toggles the lock mid-flight (e.g. unchecks an override
+    // while saving), respect that final state instead of restoring the
+    // pre-submit snapshot over it.
+    let callerTouchedSubmit = false;
     submit.disabled = true;
+    // Observe only after our own disable above: mutations queued before
+    // observe() are not delivered, so this fires solely for caller toggles
+    // during onSubmit (e.g. a lock change while the save is in flight).
+    const submitObserver = new MutationObserver(() => {
+      callerTouchedSubmit = true;
+    });
+    submitObserver.observe(submit, {
+      attributes: true,
+      attributeFilter: ["disabled"],
+    });
     closeButtons.forEach((button) => (button.disabled = true));
     status.textContent = "Saving…";
     try {
@@ -51,7 +65,8 @@ function openFormDialog(options: FormDialogOptions): HTMLFormElement {
         error instanceof Error ? error.message : String(error);
     } finally {
       busy = false;
-      submit.disabled = submitWasDisabled;
+      submitObserver.disconnect();
+      if (!callerTouchedSubmit) submit.disabled = submitWasDisabled;
       closeButtons.forEach((button, i) => (button.disabled = closeWasDisabled[i]));
     }
   };

@@ -121,12 +121,15 @@ test("preferredWorkspaceId: falls back to default when no filter is active", () 
   assert.equal(result, "default");
 });
 
-test("preferredWorkspaceId: selects first workspace when no default", () => {
+test("preferredWorkspaceId: returns empty (server default) when no default", () => {
   const ctx = makeContext();
   loadPicker(ctx);
   const workspaces = [{ workspaceId: "only-workspace", status: "configured" }];
   const result = vm.runInContext(`preferredWorkspaceId(${JSON.stringify(workspaces)})`, ctx);
-  assert.equal(result, "only-workspace");
+  // No filter and no "default" workspace: preselect nothing so submission
+  // omits workspaceId and the coordinator applies its default instead of
+  // silently pinning the first catalog entry.
+  assert.equal(result, "");
 });
 
 test("preferredWorkspaceId: filter not in catalog returns empty", () => {
@@ -190,9 +193,10 @@ test("renderWorkspacePickerField: renders select with only default for empty res
   assert.match(html, /<select/);
   assert.match(html, /No workspaces are configured/);
   assert.doesNotMatch(html, /value="[^"]+"/);
-  // No workspace-specific options.
+  // The only option is the empty "use workflow or server default" choice.
   const optionCount = (html.match(/<option/g) ?? []).length;
-  assert.equal(optionCount, 0);
+  assert.equal(optionCount, 1);
+  assert.match(html, /value="">Use workflow or server default/);
 });
 
 test("renderWorkspacePickerField: renders manual input for unauthorized result", () => {

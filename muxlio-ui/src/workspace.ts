@@ -57,7 +57,13 @@ api=async function(path: string,opts: RequestInit={}){
     if(epoch===refreshEpoch)connectionOK();
     return data;
   }catch(err){
-    if(err instanceof Error&&!('status' in err))Object.assign(err,{status:0,code:(err as any).name==='AbortError'?'aborted':'navigation_changed'});
+    if(err instanceof Error&&!('status' in err)){
+      // Abort reasons are DOMExceptions whose legacy `code` is getter-only,
+      // so Object.assign onto them throws. Wrap instead of assigning.
+      const code=(err as any).name==='AbortError'?'aborted':epoch!==refreshEpoch?'navigation_changed':'request_failed';
+      try{Object.assign(err,{status:0,code});}
+      catch{err=Object.assign(new Error(err.message||'Request aborted'),{status:0,code,name:(err as any).name});}
+    }
     if(epoch===refreshEpoch)connectionError(err);
     throw err;
   }finally{

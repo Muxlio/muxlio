@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 )
 
 const recoveryPending = "recovery.pending"
@@ -63,7 +62,10 @@ func activateRuntime(root string) error {
 		return err
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := tryLockFile(lock, fileLockExclusive); err != nil {
+		if lockErrorUnsupported(err) {
+			return err
+		}
 		return fmt.Errorf("restored runtime is locked: %w", err)
 	}
 	raw, err := os.ReadFile(filepath.Join(root, "backup-manifest.json"))
@@ -77,10 +79,19 @@ func activateRuntime(root string) error {
 	if !filepath.IsAbs(manifest.SourceRuntime) {
 		return fmt.Errorf("manifest has no absolute source runtime")
 	}
-	sourceLock, err := os.OpenFile(filepath.Join(manifest.SourceRuntime, "service.lock"), os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	// openNonblockNoFollow is 0 without unix flags, so opening the source
+	// lock could block on a FIFO there; fail explicit instead. (The first
+	// lock above already errors on such platforms, this guards the open.)
+	if !lockingSupported {
+		return errFileLockingUnsupported
+	}
+	sourceLock, err := os.OpenFile(filepath.Join(manifest.SourceRuntime, "service.lock"), os.O_RDONLY|openNonblockNoFollow, 0)
 	if err == nil {
 		defer sourceLock.Close()
-		if err := syscall.Flock(int(sourceLock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if err := tryLockFile(sourceLock, fileLockExclusive); err != nil {
+			if lockErrorUnsupported(err) {
+				return err
+			}
 			return fmt.Errorf("original runtime is locked; fence it before activating")
 		}
 	} else if !os.IsNotExist(err) {

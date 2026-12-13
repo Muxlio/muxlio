@@ -418,8 +418,9 @@ test("launches a registered workflow through the dashboard and proxy", async (t)
 
   catalog = "empty";
   await header.click();
-  await dialog.getByText("No workspaces are configured. Add a workspace before submitting a run.").waitFor();
-  assert.equal(await workspace.locator("option").count(), 0);
+  await dialog.getByText("No workspaces are configured. An empty choice uses the server default when one is configured.").waitFor();
+  // Only the leading empty ("server default") option is present.
+  assert.equal(await workspace.locator("option").count(), 1);
   await ready();
   assert.equal(await start.isEnabled(), true);
   await page.keyboard.press("Escape");

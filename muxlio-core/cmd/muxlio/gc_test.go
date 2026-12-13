@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 
@@ -93,13 +92,13 @@ func TestGCCommandReviewPinAndRuntimeLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := tryLockFile(lock, fileLockExclusive); err != nil {
 		t.Fatal(err)
 	}
 	if code, _ := invoke("--apply", preview.Token); code == 0 {
 		t.Fatal("cleanup raced running coordinator")
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+	if err := unlockFile(lock); err != nil {
 		t.Fatal(err)
 	}
 	lock.Close()

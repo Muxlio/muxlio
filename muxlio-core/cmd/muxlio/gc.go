@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"github.com/muxlio/muxlio-core/internal/artifacts"
@@ -53,11 +52,11 @@ func cmdGC(args []string, dataDir string) int {
 		return 1
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		fmt.Fprintln(os.Stderr, "stop the coordinator before retention maintenance")
+	if err := tryLockFile(lock, fileLockExclusive); err != nil {
+		fmt.Fprintln(os.Stderr, lockHeldMessage(err, "stop the coordinator before retention maintenance"))
 		return 1
 	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer unlockFile(lock)
 	// Do not create an empty coordinator database for a mistaken runtime path.
 	if !fileExists(filepath.Join(*root, "data", "coordinator.db")) {
 		fmt.Fprintln(os.Stderr, "coordinator database not found")

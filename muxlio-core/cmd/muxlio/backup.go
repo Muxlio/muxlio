@@ -147,11 +147,11 @@ func cmdRuntimeBackup(args []string, globalDataDir string) int {
 		return 1
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		fmt.Fprintln(os.Stderr, "error: stop the coordinator before taking a backup")
+	if err := tryLockFile(lock, fileLockExclusive); err != nil {
+		fmt.Fprintln(os.Stderr, lockHeldMessage(err, "error: stop the coordinator before taking a backup"))
 		return 1
 	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) //nolint:errcheck
+	defer unlockFile(lock)
 
 	dbPath := filepath.Join(root, "data", "coordinator.db")
 	if !fileExists(dbPath) {

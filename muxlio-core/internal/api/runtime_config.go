@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"sort"
 	"sync"
@@ -60,14 +59,17 @@ type RuntimeConfigEnvOverride struct {
 // RuntimeConfigEffective is the explicitly allowlisted projection of the
 // running coordinator's static configuration.
 type RuntimeConfigEffective struct {
-	Addr                       string                                   `json:"addr"`
-	RuntimeDir                 string                                   `json:"runtimeDir"`
-	AgentHome                  string                                   `json:"agentHome,omitempty"`
-	AdaptersDir                string                                   `json:"adaptersDir,omitempty"`
-	UIDir                      string                                   `json:"uiDir,omitempty"`
-	Workspaces                 []RuntimeConfigWorkspaceSummary          `json:"workspaces"`
-	Capabilities               []string                                 `json:"capabilities"`
-	WorkerCapacity             int                                      `json:"workerCapacity"`
+	Addr         string                          `json:"addr"`
+	RuntimeDir   string                          `json:"runtimeDir"`
+	AgentHome    string                          `json:"agentHome,omitempty"`
+	AdaptersDir  string                          `json:"adaptersDir,omitempty"`
+	UIDir        string                          `json:"uiDir,omitempty"`
+	Workspaces   []RuntimeConfigWorkspaceSummary `json:"workspaces"`
+	Capabilities []string                        `json:"capabilities"`
+	// WorkerCapacity is nil when no service configuration was loaded
+	// (standalone mode), distinguishing "not configured" from an explicit
+	// zero (intentional drain).
+	WorkerCapacity             *int                                     `json:"workerCapacity,omitempty"`
 	AttemptTimeoutSeconds      int                                      `json:"attemptTimeoutSeconds"`
 	EffectiveAttemptTimeout    string                                   `json:"effectiveAttemptTimeout"`
 	ShutdownGracePeriodSeconds *float64                                 `json:"shutdownGracePeriodSeconds,omitempty"`
@@ -239,7 +241,9 @@ func handleRuntimeConfig(w http.ResponseWriter, r *http.Request, runner Runner, 
 
 // Observed worker/assignment counts are cached briefly: the underlying
 // listings scan the full run history, so recomputing them on every config
-// GET degrades monotonically with history size.
+// GET degrades monotonically with history size. The cache is keyed by the
+// store's stable identity (see observedStoreCacheKey); stores without one
+// are never cached.
 type observedStateCacheEntry struct {
 	key     string
 	at      time.Time
@@ -259,6 +263,25 @@ var (
 	observedCache   observedStateCacheEntry
 )
 
+// storeIdentity is implemented by stores that expose a stable identity (such
+// as their database path) suitable for use as a cache key.
+type storeIdentity interface {
+	StoreIdentity() string
+}
+
+// observedStoreCacheKey returns the stable cache identity for store. Stores
+// without a stable identity report cacheable=false: keying on a pointer
+// address would let a replaced store inherit a recycled address's entry, so
+// such stores are always recomputed.
+func observedStoreCacheKey(store state.Store) (string, bool) {
+	if identified, ok := store.(storeIdentity); ok {
+		if identity := identified.StoreIdentity(); identity != "" {
+			return identity, true
+		}
+	}
+	return "", false
+}
+
 func enrichObservedRuntimeState(snapshot *RuntimeConfigSnapshot, store state.Store, health SubsystemHealthProvider) {
 	now := time.Now().UTC()
 	snapshot.ObservedAt = now
@@ -274,11 +297,11 @@ func enrichObservedRuntimeState(snapshot *RuntimeConfigSnapshot, store state.Sto
 		snapshot.Observed.Subsystems = []RuntimeConfigSubsystemSummary{}
 	}
 	if store != nil {
-		cacheKey := fmt.Sprintf("%p", store)
+		cacheKey, cacheable := observedStoreCacheKey(store)
 		observedCacheMu.Lock()
 		cached := observedCache
 		observedCacheMu.Unlock()
-		if cached.ok && cached.key == cacheKey && time.Since(cached.at) < 5*time.Second {
+		if cacheable && cached.ok && cached.key == cacheKey && time.Since(cached.at) < 5*time.Second {
 			if cached.workers {
 				snapshot.Observed.RegisteredWorkers = cached.registered
 				snapshot.Observed.ConnectedWorkers = cached.connected
@@ -328,9 +351,11 @@ func enrichObservedRuntimeState(snapshot *RuntimeConfigSnapshot, store state.Sto
 					snapshot.Observed.ActiveAssignments = fresh.activeAsg
 				}
 			}
-			observedCacheMu.Lock()
-			observedCache = fresh
-			observedCacheMu.Unlock()
+			if cacheable {
+				observedCacheMu.Lock()
+				observedCache = fresh
+				observedCacheMu.Unlock()
+			}
 		}
 	}
 	if health != nil {

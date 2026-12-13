@@ -9,10 +9,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -101,10 +99,10 @@ func createRestartReceipt(runtimeDir string, receipt restartReceipt) bool {
 		return false
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFile(lock, fileLockExclusive, false); err != nil {
 		return false
 	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer unlockFile(lock)
 	if prior, ok := loadRestartReceipt(runtimeDir); ok && restartInProgress(prior.Status) && !restartReceiptStale(prior, time.Now()) {
 		return false
 	}
@@ -130,50 +128,23 @@ func refreshRestartReceiptDigest(runtimeDir, configPath string) {
 	})
 }
 
-// foregroundSupervisor reports whether a MUXLIO_DAEMON=0 process is owned by a
-// supervisor that will restart it. launchd keeps the service alive, so shutdown
-// alone yields a new instance; a bare foreground process has no such owner and
-// must not terminate itself expecting recovery.
-func foregroundSupervisor(plistPath string, supervised bool) (string, string) {
-	if !supervised {
-		return "", "this foreground process is not supervised; stop and start it with the operator procedure"
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return "", "this foreground deployment's supervisor could not be verified"
-	}
-	raw, err := os.ReadFile(plistPath)
-	if err != nil {
-		return "", "this foreground deployment has no installed supervisor configuration"
-	}
-	body := string(raw)
-	keepAlive := regexp.MustCompile(`(?s)<key>KeepAlive</key>\s*<(true|false)\s*/>`).FindStringSubmatch(body)
-	if keepAlive == nil || keepAlive[1] != "true" {
-		return "", "the installed supervisor is not configured to restart this service"
-	}
-	ownsBinary := regexp.MustCompile(`(?s)<string>[^<]*` + regexp.QuoteMeta(filepath.Base(exe)) + `[^<]*</string>`).MatchString(body)
-	if !ownsBinary {
-		return "", "the installed supervisor configuration does not own this service binary"
-	}
-	return "launchd", ""
-}
-
-func launchdPlistPath() string {
-	home := os.Getenv("HOME")
-	if home == "" {
-		home, _ = os.UserHomeDir()
-	}
-	return filepath.Join(home, "Library", "LaunchAgents", "io.muxlio.service.plist")
-}
+// restartLoadConfig loads the candidate configuration during restart
+// validation. It is a seam replaced in tests to simulate a concurrent edit
+// landing between the handler's digest-before and digest-after checks.
+var restartLoadConfig = loadServiceConfig
 
 // probeRestartSupervisor is replaced in tests; production reads the deployment
 // lifecycle owner from the environment and the installed supervisor state.
+// A supervised foreground process is only a restart owner when the
+// platform supervisor check (supervisor_<os>.go) confirms a restarting
+// supervisor owns this binary; otherwise it must not terminate itself
+// expecting recovery.
 var probeRestartSupervisor = func() (string, string) {
 	switch owner := strings.TrimSpace(os.Getenv("MUXLIO_DAEMON")); owner {
 	case "1":
 		return "daemon", ""
 	case "0":
-		return foregroundSupervisor(launchdPlistPath(), os.Getppid() == 1)
+		return foregroundSupervisor(os.Getppid() == 1)
 	default:
 		return "", "this foreground or externally managed deployment does not expose a restart owner"
 	}
@@ -226,7 +197,7 @@ func serviceRestartUI(next http.Handler, active, baseline *serviceConfig, token,
 			http.Error(w, "restart rejected: could not read configuration file", http.StatusConflict)
 			return
 		}
-		candidate, err := loadServiceConfig(active.configPath)
+		candidate, err := restartLoadConfig(active.configPath)
 		if err != nil {
 			http.Error(w, "restart rejected: configuration is invalid: "+diagnostic.Redact(err.Error()), http.StatusConflict)
 			return
@@ -323,10 +294,10 @@ func mutateRestartReceipt(runtimeDir string, mutate func(*restartReceipt) bool) 
 		return
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFile(lock, fileLockExclusive, false); err != nil {
 		return
 	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer unlockFile(lock)
 	receipt, ok := loadRestartReceipt(runtimeDir)
 	if !ok || !mutate(&receipt) {
 		return
@@ -385,6 +356,32 @@ func advanceRestartReceipt(runtimeDir string, from []string, status, message str
 			}
 		}
 		return false
+	})
+}
+
+// failOwnedRestartReceipt records a startup failure for a receipt this
+// process owns (it accepted the restart, or it is the recovered-in instance
+// recorded on the receipt), so a dead listener cannot leave a stale "ready"
+// behind.
+func failOwnedRestartReceipt(runtimeDir, message string) {
+	// Pin the receipt ID observed here, like updateRestartReceiptForID, so
+	// a newer restart operation that replaced the receipt in the meantime
+	// is never marked by this process.
+	prior, ok := loadRestartReceipt(runtimeDir)
+	if !ok || prior.ID == "" {
+		return
+	}
+	mutateRestartReceipt(runtimeDir, func(receipt *restartReceipt) bool {
+		if receipt.ID != prior.ID {
+			return false
+		}
+		owned := receipt.InstancePID == os.Getpid() || receipt.NewInstancePID == os.Getpid()
+		if !owned || (!restartInProgress(receipt.Status) && receipt.Status != "ready") {
+			return false
+		}
+		receipt.Status, receipt.Message = "failed", boundedRestartMessage(message)
+		receipt.UpdatedAt = time.Now().UTC()
+		return true
 	})
 }
 

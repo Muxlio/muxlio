@@ -213,6 +213,10 @@ func registerTriggers(mux *http.ServeMux, store state.Store, runner Runner) {
 				}
 				tr := req.Trigger
 				tr.ManagedBy = ""
+				// Archived state is server-managed via the archive endpoint;
+				// a create cannot be born archived.
+				tr.Archived = false
+				tr.ArchivedAt = nil
 				tr.Secret = req.Secret
 				tr.Enabled = req.Enabled == nil || *req.Enabled
 				effPlanJSON, ok := validateTriggerConfigAndLaunch(w, store, runner, CallerFromRequest(r), &tr)
@@ -307,7 +311,7 @@ func registerTriggers(mux *http.ServeMux, store state.Store, runner Runner) {
 				if hasDigest && !hasWorkflowID && tr.WorkflowDigest != cur.WorkflowDigest {
 					tr.WorkflowID = ""
 				}
-				if hasWorkflowID && !hasDigest && tr.WorkflowID != cur.WorkflowID {
+				if hasWorkflowID && !hasDigest && strings.TrimSpace(tr.WorkflowID) != strings.TrimSpace(cur.WorkflowID) {
 					tr.WorkflowDigest = ""
 				}
 				if base.Secret != "" {

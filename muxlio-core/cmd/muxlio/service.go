@@ -404,7 +404,7 @@ func cmdServiceStart(args []string) int {
 	cmd.Stdin = nil
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	detachProcess(cmd)
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, "error starting daemon:", err)
 		return 1
@@ -476,12 +476,12 @@ func serviceLockHeld(runtimeDir string) (bool, error) {
 		return false, err
 	}
 	defer lock.Close()
-	err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	err = tryLockFile(lock, fileLockExclusive)
 	if err == nil {
-		_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+		_ = unlockFile(lock)
 		return false, nil
 	}
-	if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
+	if lockWouldBlock(err) {
 		return true, nil
 	}
 	return false, err
@@ -556,8 +556,8 @@ func cmdServiceStartRun(args []string) int {
 		return 1
 	}
 	defer lock.Close()
-	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		fmt.Fprintln(os.Stderr, "service already running for runtime directory")
+	if err = tryLockFile(lock, fileLockExclusive); err != nil {
+		fmt.Fprintln(os.Stderr, lockHeldMessage(err, "service already running for runtime directory"))
 		return 1
 	}
 	if err := os.WriteFile(filepath.Join(c.RuntimeDir, "service.shutdown"), []byte(fmt.Sprintf("%d running %s", os.Getpid(), c.drainDeadline())), 0600); err != nil {
@@ -636,8 +636,14 @@ func cmdServiceRestart(args []string) int {
 		}
 		return 1
 	}
-	if receipt, ok := loadRestartReceipt(c.RuntimeDir); ok && receipt.ConfigDigest != "" && *path != "" {
-		current, derr := configFileDigest(*path)
+	// Digest enforcement applies however the config path was resolved
+	// (flag, env, or default), not only for an explicit --config flag.
+	digestPath := c.configPath
+	if digestPath == "" {
+		digestPath = *path
+	}
+	if receipt, ok := loadRestartReceipt(c.RuntimeDir); ok && receipt.ConfigDigest != "" && digestPath != "" {
+		current, derr := configFileDigest(digestPath)
 		if derr != nil || current != receipt.ConfigDigest {
 			markRestartOutcome(c, "failed", "configuration changed after restart was accepted; aborting restart")
 			fmt.Fprintln(os.Stderr, "restart aborted: configuration changed after acceptance")
@@ -715,19 +721,19 @@ func stopService(c serviceConfig, requireRunning, requireGraceful bool) int {
 		return 1
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
-		_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	if err := tryLockFile(lock, fileLockExclusive); err == nil {
+		_ = unlockFile(lock)
 		_ = os.Remove(pidPath)
 		if requireRunning {
 			fmt.Fprintln(os.Stderr, "service process not found (cleaned up stale PID file)")
 			return 1
 		}
 		return 0
-	} else if err != syscall.EWOULDBLOCK && err != syscall.EAGAIN {
+	} else if !lockWouldBlock(err) {
 		fmt.Fprintln(os.Stderr, "error checking service lock:", err)
 		return 1
 	}
-	if err := proc.Signal(syscall.Signal(0)); err != nil {
+	if err := probeProcess(proc); err != nil {
 		// The lock is held but the recorded PID is not signalable — the process
 		// likely crashed without releasing the lock. Remove the stale PID file
 		// and wait for the OS to reclaim the lock (typically immediate after a
@@ -735,8 +741,8 @@ func stopService(c serviceConfig, requireRunning, requireGraceful bool) int {
 		_ = os.Remove(pidPath)
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
-			if lockErr := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); lockErr == nil {
-				_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+			if lockErr := tryLockFile(lock, fileLockExclusive); lockErr == nil {
+				_ = unlockFile(lock)
 				return 0
 			}
 			time.Sleep(50 * time.Millisecond)
@@ -763,10 +769,10 @@ func stopService(c serviceConfig, requireRunning, requireGraceful bool) int {
 	waitTimeout := grace + shutdownTeardownTimeout + 250*time.Millisecond
 	deadline := time.Now().Add(waitTimeout)
 	for time.Now().Before(deadline) {
-		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+		if err := tryLockFile(lock, fileLockExclusive); err == nil {
 			receipt, _ := os.ReadFile(filepath.Join(c.RuntimeDir, "service.shutdown"))
 			_ = os.Remove(pidPath)
-			_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+			_ = unlockFile(lock)
 			status := "outcome unavailable"
 			switch string(receipt) {
 			case fmt.Sprintf("%d graceful", pid):
@@ -780,7 +786,7 @@ func stopService(c serviceConfig, requireRunning, requireGraceful bool) int {
 			}
 			fmt.Printf("service stopped (%s)\n", status)
 			return 0
-		} else if err != syscall.EWOULDBLOCK && err != syscall.EAGAIN {
+		} else if !lockWouldBlock(err) {
 			fmt.Fprintln(os.Stderr, "error checking service lock:", err)
 			return 1
 		}

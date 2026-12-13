@@ -106,7 +106,7 @@ type workspaceMutatorRunner struct {
 
 func (r workspaceMutatorRunner) AddWorkspace(req WorkspaceCreateRequest) (WorkspaceCatalogEntry, error) {
 	if _, exists := r.workspaceRegistry()[req.ID]; exists {
-		return WorkspaceCatalogEntry{}, WorkspaceHTTPError{Status: http.StatusConflict, Code: CodeInvalidJSON, Message: "already exists"}
+		return WorkspaceCatalogEntry{}, WorkspaceHTTPError{Status: http.StatusConflict, Code: CodeWorkspaceConflict, Message: "already exists"}
 	}
 	workerID := req.WorkerID
 	if workerID == "" {

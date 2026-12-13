@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -49,6 +50,7 @@ func TestRuntimeConfigAuthorizationAndObservedState(t *testing.T) {
 	health := subsystemhealth.NewTracker()
 	health.RecordSuccess("storage", nil)
 
+	capacity := 4
 	runner := &stubRuntimeConfigRunner{
 		snapshot: RuntimeConfigSnapshot{
 			ServiceVersion: "0.2.0-test",
@@ -56,7 +58,7 @@ func TestRuntimeConfigAuthorizationAndObservedState(t *testing.T) {
 			DeploymentMode: "service",
 			Effective: RuntimeConfigEffective{
 				Addr:           "127.0.0.1:7600",
-				WorkerCapacity: 4,
+				WorkerCapacity: &capacity,
 			},
 			Comparison: RuntimeConfigComparison{
 				Status: "in_sync",
@@ -154,5 +156,34 @@ func TestRuntimeConfigUnavailableWithoutProvider(t *testing.T) {
 	handler.ServeHTTP(resp, req)
 	if resp.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", resp.Code)
+	}
+}
+
+// TestRuntimeConfigWorkerCapacityJSONContract pins the nil-vs-zero
+// contract: standalone mode leaves WorkerCapacity nil so the field is
+// omitted entirely (unavailable), while service mode always emits the
+// configured value, including an explicit drainage 0.
+func TestRuntimeConfigWorkerCapacityJSONContract(t *testing.T) {
+	zero, four := 0, 4
+	for _, tc := range []struct {
+		name string
+		eff  RuntimeConfigEffective
+		want string
+	}{
+		{"nil omitted", RuntimeConfigEffective{}, ""},
+		{"explicit zero draining", RuntimeConfigEffective{WorkerCapacity: &zero}, `"workerCapacity":0`},
+		{"configured", RuntimeConfigEffective{WorkerCapacity: &four}, `"workerCapacity":4`},
+	} {
+		raw, err := json.Marshal(tc.eff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.want == "" {
+			if strings.Contains(string(raw), "workerCapacity") {
+				t.Fatalf("%s: workerCapacity emitted as %s, want omitted", tc.name, raw)
+			}
+		} else if !strings.Contains(string(raw), tc.want) {
+			t.Fatalf("%s: %s does not contain %s", tc.name, raw, tc.want)
+		}
 	}
 }

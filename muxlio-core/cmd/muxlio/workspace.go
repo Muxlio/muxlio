@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -321,7 +320,7 @@ func addWorkspaceQuiet(path string, explicit bool, id string, binding workers.Wo
 	}
 	err := editWorkspaceConfig(path, explicit, true, true, func(config *workspaceConfig) (workspaceEntry, error) {
 		if _, exists := config.registry[id]; exists {
-			return workspaceEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeInvalidJSON, Message: fmt.Sprintf("workspace %q already exists", id)}
+			return workspaceEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeWorkspaceConflict, Message: fmt.Sprintf("workspace %q already exists", id)}
 		}
 		if config.registry == nil {
 			config.registry = make(workers.WorkspaceRegistry)
@@ -341,7 +340,7 @@ func addWorkspaceQuiet(path string, explicit bool, id string, binding workers.Wo
 				}
 			}
 			if otherPath == binding.Path {
-				return workspaceEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeInvalidJSON, Message: fmt.Sprintf("workspaces %q and %q use the same directory on worker %q; configure aliases on one identity", otherID, id, binding.WorkerID)}
+				return workspaceEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeWorkspaceConflict, Message: fmt.Sprintf("workspaces %q and %q use the same directory on worker %q; configure aliases on one identity", otherID, id, binding.WorkerID)}
 			}
 		}
 		raw, err := json.Marshal(binding)
@@ -362,7 +361,7 @@ func removeWorkspaceQuiet(path string, explicit bool, target string, quiet bool)
 			return workspaceEntry{}, api.WorkspaceHTTPError{Status: http.StatusNotFound, Code: api.CodeNotFound, Message: err.Error()}
 		}
 		if id == defaultWorkspaceID {
-			return workspaceEntry{}, api.WorkspaceHTTPError{Status: http.StatusForbidden, Code: api.CodeUnauthorized, Message: fmt.Sprintf("the %q workspace is reserved and cannot be removed", defaultWorkspaceID)}
+			return workspaceEntry{}, api.WorkspaceHTTPError{Status: http.StatusForbidden, Code: api.CodeWorkspaceConflict, Message: fmt.Sprintf("the %q workspace is reserved and cannot be removed", defaultWorkspaceID)}
 		}
 		delete(config.rawBindings, id)
 		removedID = id
@@ -449,7 +448,7 @@ func editWorkspaceConfig(path string, explicit, adding, quiet bool, edit func(*w
 		return err
 	}
 	defer dir.Close()
-	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFile(dir, fileLockExclusive, false); err != nil {
 		return fmt.Errorf("locking config directory: %w", err)
 	}
 

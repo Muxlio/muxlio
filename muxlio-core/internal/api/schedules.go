@@ -346,7 +346,7 @@ func registerSchedules(mux *http.ServeMux, store state.Store, runners ...Runner)
 				if hasDigest && !hasWorkflowID && d.WorkflowDigest != cur.WorkflowDigest {
 					d.WorkflowID = ""
 				}
-				if hasWorkflowID && !hasDigest && d.WorkflowID != cur.WorkflowID {
+				if hasWorkflowID && !hasDigest && strings.TrimSpace(d.WorkflowID) != strings.TrimSpace(cur.WorkflowID) {
 					// Re-pointing at a different named workflow without a
 					// digest resolves to that workflow's current digest,
 					// not the stale pin of the previous workflow.

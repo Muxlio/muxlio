@@ -338,15 +338,15 @@ data-kind="{{value0}}" data-id="{{value1}}" data-revision="{{value2}}" data-paus
 </template>
 
 <template data-view="schedule-pause-confirm">
-<p>Pause schedule <code>{{value0}}</code> (revision {{value1}})?</p><p class="subtle">Scheduled fires will not start while paused. Manual run-now remains available.</p>
+<p>Pause schedule <code>{{value0}}</code> (revision <span data-schedule-revision>{{value1}}</span>)?</p><p class="subtle">Scheduled fires will not start while paused. Manual run-now remains available.</p>
 </template>
 
 <template data-view="schedule-resume-confirm">
-<p>Resume schedule <code>{{value0}}</code> (revision {{value1}})?</p><label>Missed-fire policy<select name="missedFirePolicy"><option value="skip">Skip missed occurrences (advance to next)</option><option value="">Catch up missed occurrences</option></select></label>
+<p>Resume schedule <code>{{value0}}</code> (revision <span data-schedule-revision>{{value1}}</span>)?</p><label>Missed-fire policy<select name="missedFirePolicy"><option value="skip">Skip missed occurrences (advance to next)</option><option value="">Catch up missed occurrences</option></select></label>
 </template>
 
 <template data-view="schedule-archive-confirm">
-<p>Archive schedule <code>{{value0}}</code> (revision {{value1}})?</p><p class="subtle">Archiving is permanent, stops all future scheduled and manual runs, and retains execution history.</p><label class="ops-check"><input type="checkbox" name="confirmArchive" required>I understand this schedule cannot be unarchived.</label>
+<p>Archive schedule <code>{{value0}}</code> (revision <span data-schedule-revision>{{value1}}</span>)?</p><p class="subtle">Archiving is permanent, stops all future scheduled and manual runs, and retains execution history.</p><label class="ops-check"><input type="checkbox" name="confirmArchive" required>I understand this schedule cannot be unarchived.</label>
 </template>
 
 <template data-view="schedule-run-now-form">

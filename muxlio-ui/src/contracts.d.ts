@@ -154,7 +154,7 @@ interface RuntimeConfigEffective {
   uiDir?: string;
   workspaces: RuntimeConfigWorkspaceSummary[];
   capabilities: string[];
-  workerCapacity: number;
+  workerCapacity?: number;
   attemptTimeoutSeconds: number;
   effectiveAttemptTimeout: string;
   shutdownGracePeriodSeconds?: number;

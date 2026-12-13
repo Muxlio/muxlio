@@ -71,6 +71,60 @@ func withDaemonEnv(t *testing.T, owner string) {
 	}
 }
 
+// TestReadConfiguredAuthTokenPrefersEnv pins the startup precedence
+// (MUXLIO_TOKEN over the config file) for the shared token resolver, so
+// env-sourced deployments resolve identically in restart validation, doctor,
+// and profile paths.
+func TestReadConfiguredAuthTokenPrefersEnv(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(configPath, []byte(`{"token":"file-secret"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MUXLIO_TOKEN", "")
+	if got := readConfiguredAuthToken(configPath); got != "file-secret" {
+		t.Fatalf("file token = %q, want file-secret", got)
+	}
+	t.Setenv("MUXLIO_TOKEN", "env-secret")
+	if got := readConfiguredAuthToken(configPath); got != "env-secret" {
+		t.Fatalf("env token = %q, want env-secret", got)
+	}
+	// A config carrying no token field still resolves from the environment.
+	if err := os.WriteFile(configPath, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readConfiguredAuthToken(configPath); got != "env-secret" {
+		t.Fatalf("env-only token = %q, want env-secret", got)
+	}
+}
+
+// TestServiceRestartUIAcceptsEnvSourcedToken is the regression test for
+// deployments whose running token comes from MUXLIO_TOKEN while the config
+// file carries a different (or no) token: restart validation must compare
+// against the env-resolved credential, exactly as startup resolved it.
+func TestServiceRestartUIAcceptsEnvSourcedToken(t *testing.T) {
+	env := newRestartTestEnv(t, "")
+	t.Setenv("MUXLIO_TOKEN", "env-secret")
+	withDaemonEnv(t, "daemon")
+	var once bool
+	requested := make(chan struct{}, 1)
+	h := serviceRestartUI(http.NotFoundHandler(), &env.config, &env.baseline, "env-secret", "", func() int { return 0 }, func() {
+		if !once {
+			once = true
+			requested <- struct{}{}
+		}
+	})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, restartRequest("env-secret"))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("env-token restart status=%d body=%s", w.Code, w.Body.String())
+	}
+	select {
+	case <-requested:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown was not requested")
+	}
+}
+
 func restartRequest(token string) *http.Request {
 	r := httptest.NewRequest(http.MethodPost, "/v1/system/restart", nil)
 	if token != "" {
@@ -209,6 +263,43 @@ func TestServiceRestartUIRejectsInvalidListenerConfiguration(t *testing.T) {
 	}
 }
 
+// TestServiceRestartUIRejectsConfigChangedDuringValidation pins the
+// digest-before/digest-after guard: a concurrent edit landing between the
+// handler's two config digests must fail closed, even when the edit leaves
+// the parsed configuration identical (a trailing newline changes the bytes,
+// hence the digest, but not the decoded config).
+func TestServiceRestartUIRejectsConfigChangedDuringValidation(t *testing.T) {
+	env := newRestartTestEnv(t, "")
+	t.Setenv("MUXLIO_TOKEN", "")
+	withDaemonEnv(t, "launchd")
+	oldLoad := restartLoadConfig
+	t.Cleanup(func() { restartLoadConfig = oldLoad })
+	restartLoadConfig = func(path string) (serviceConfig, error) {
+		cfg, err := loadServiceConfig(path)
+		if err != nil {
+			return cfg, err
+		}
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return cfg, readErr
+		}
+		if writeErr := os.WriteFile(path, append(raw, '\n'), 0600); writeErr != nil {
+			return cfg, writeErr
+		}
+		return cfg, nil
+	}
+	called := false
+	h := serviceRestartUI(http.NotFoundHandler(), &env.config, &env.baseline, "secret", "", func() int { return 0 }, func() { called = true })
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, restartRequest("secret"))
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "configuration changed while the restart request was being validated") {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	if called {
+		t.Fatal("restart callback ran for a configuration changed mid-validation")
+	}
+}
+
 func TestServiceRestartUIRejectsRuntimeIdentityAndCredentialChanges(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -335,38 +426,6 @@ func TestServiceRestartUIGetReceiptEndpoint(t *testing.T) {
 	}
 }
 
-func TestForegroundSupervisorRequiresKeepAliveOwner(t *testing.T) {
-	plistPath := filepath.Join(t.TempDir(), "io.muxlio.service.plist")
-	if owner, detail := foregroundSupervisor(plistPath, true); owner != "" || !strings.Contains(detail, "supervisor configuration") {
-		t.Fatalf("missing plist owner=%q detail=%q", owner, detail)
-	}
-	exeBase := filepath.Base(mustExecutable(t))
-	owned := fmt.Sprintf(`<?xml version="1.0"?><plist><dict><key>KeepAlive</key><true/><key>ProgramArguments</key><array><string>/opt/muxlio/bin/%s</string></array></dict></plist>`, exeBase)
-	if err := os.WriteFile(plistPath, []byte(owned), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if owner, detail := foregroundSupervisor(plistPath, false); owner != "" || !strings.Contains(detail, "not supervised") {
-		t.Fatalf("unsupervised owner=%q detail=%q", owner, detail)
-	}
-	if owner, detail := foregroundSupervisor(plistPath, true); owner != "launchd" || detail != "" {
-		t.Fatalf("supervised owner=%q detail=%q", owner, detail)
-	}
-	keepAliveDisabled := strings.Replace(owned, "<key>KeepAlive</key><true/>", "<key>KeepAlive</key><false/>", 1)
-	if err := os.WriteFile(plistPath, []byte(keepAliveDisabled), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if owner, detail := foregroundSupervisor(plistPath, true); owner != "" || !strings.Contains(detail, "not configured to restart") {
-		t.Fatalf("keepalive-disabled owner=%q detail=%q", owner, detail)
-	}
-	foreignBinary := strings.Replace(owned, "/opt/muxlio/bin/"+exeBase, "/opt/muxlio/bin/some-other-binary", 1)
-	if err := os.WriteFile(plistPath, []byte(foreignBinary), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if owner, detail := foregroundSupervisor(plistPath, true); owner != "" || !strings.Contains(detail, "does not own this service binary") {
-		t.Fatalf("foreign binary owner=%q detail=%q", owner, detail)
-	}
-}
-
 func mustExecutable(t *testing.T) string {
 	t.Helper()
 	exe, err := os.Executable()
@@ -441,6 +500,44 @@ func TestServiceRestartMarksReceiptFailedWhenActivationIsFenced(t *testing.T) {
 	receipt, ok := loadRestartReceipt(env.runtimeDir)
 	if !ok || receipt.Status != "failed" || !strings.Contains(receipt.Message, "restart rejected") {
 		t.Fatalf("fenced restart receipt: %+v ok=%v", receipt, ok)
+	}
+}
+
+// TestFailOwnedRestartReceipt pins the startup-failure path: only a
+// receipt this process owns (its PID recorded as the accepting or the new
+// instance) moves to failed, and only while in progress or ready — a
+// stale "ready" from a dead listener must not survive, but terminal and
+// foreign receipts are untouched.
+func TestFailOwnedRestartReceipt(t *testing.T) {
+	self := os.Getpid()
+	cases := []struct {
+		name    string
+		receipt restartReceipt
+		want    string
+	}{
+		{"owned ready becomes failed", restartReceipt{ID: "op", Status: "ready", InstancePID: 1, NewInstancePID: self, AcceptedAt: time.Now().UTC()}, "failed"},
+		{"owned in-progress becomes failed", restartReceipt{ID: "op", Status: "recovering", InstancePID: self, AcceptedAt: time.Now().UTC()}, "failed"},
+		{"foreign ready untouched", restartReceipt{ID: "op", Status: "ready", InstancePID: 1, NewInstancePID: 2, AcceptedAt: time.Now().UTC()}, "ready"},
+		{"owned terminal untouched", restartReceipt{ID: "op", Status: "failed", Message: "original", InstancePID: self, AcceptedAt: time.Now().UTC()}, "failed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runtimeDir := t.TempDir()
+			if err := writeRestartReceipt(runtimeDir, tc.receipt); err != nil {
+				t.Fatal(err)
+			}
+			failOwnedRestartReceipt(runtimeDir, "listener died after restart")
+			got, ok := loadRestartReceipt(runtimeDir)
+			if !ok || got.Status != tc.want {
+				t.Fatalf("status=%q ok=%v, want %q (receipt %+v)", got.Status, ok, tc.want, got)
+			}
+			if tc.want == "failed" && tc.receipt.Message == "" && !strings.Contains(got.Message, "listener died") {
+				t.Fatalf("failure message not recorded: %q", got.Message)
+			}
+			if tc.receipt.Message != "" && got.Message != tc.receipt.Message {
+				t.Fatalf("terminal receipt message overwritten: %q", got.Message)
+			}
+		})
 	}
 }
 

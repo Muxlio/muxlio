@@ -189,6 +189,23 @@ func resolveAutomationLaunchContextOpts(
 		}
 	}
 
+	authorityWS := selected.WorkspaceID
+	if coord != nil {
+		authorityWS = coord.validationWorkspace(authorityWS, &selected, environmentProfile)
+	}
+	// Pin an omitted workspaceId that resolved to the reserved default (no
+	// environment profile) into the effective plan, so the stored
+	// definition, run records, and background launch validation all carry
+	// the identity that will actually execute — dispatch-time resolution
+	// alone would leave authority checks comparing against "".
+	if environmentProfile == "" && selected.WorkspaceID == "" && authorityWS != "" {
+		selected.WorkspaceID = authorityWS
+		if _, err := selected.ComputeDigest(); err != nil {
+			writeError(w, http.StatusInternalServerError, CodeStoreError, err.Error())
+			return nil, false
+		}
+	}
+
 	effRaw := authoredRaw
 	if selected.Digest != authored.Digest {
 		var mErr error
@@ -223,11 +240,11 @@ func resolveAutomationLaunchContextOpts(
 			writeError(w, http.StatusForbidden, CodeSubmissionUnauthorized, fmt.Sprintf("workflow digest %q is not permitted by operator submission authority", workflowDigest))
 			return nil, false
 		}
-		if selected.WorkspaceID != "" && !normCaller.PermitsWorkspace(selected.WorkspaceID) && !normCaller.PermitsWorkspace(workspaceID) {
-			writeError(w, http.StatusForbidden, CodeSubmissionUnauthorized, fmt.Sprintf("workspace %q is not permitted by operator submission authority", workspaceID))
+		if authorityWS != "" && !normCaller.PermitsWorkspace(authorityWS) && !normCaller.PermitsWorkspace(workspaceID) {
+			writeError(w, http.StatusForbidden, CodeSubmissionUnauthorized, fmt.Sprintf("workspace %q is not permitted by operator submission authority", authorityWS))
 			return nil, false
 		}
-		if err := plan.ValidatePlanAgainstAuthority(&selected, selected.WorkspaceID, environmentProfile, &normCaller); err != nil {
+		if err := plan.ValidatePlanAgainstAuthority(&selected, authorityWS, environmentProfile, &normCaller); err != nil {
 			writeError(w, http.StatusForbidden, CodeSubmissionUnauthorized, err.Error())
 			return nil, false
 		}
@@ -243,7 +260,7 @@ func resolveAutomationLaunchContextOpts(
 		}
 	}
 	if effectiveAuth != nil {
-		if err := plan.ValidatePlanAgainstAuthority(&selected, selected.WorkspaceID, environmentProfile, effectiveAuth); err != nil {
+		if err := plan.ValidatePlanAgainstAuthority(&selected, authorityWS, environmentProfile, effectiveAuth); err != nil {
 			writeError(w, http.StatusForbidden, CodeSubmissionUnauthorized, err.Error())
 			return nil, false
 		}
@@ -326,7 +343,21 @@ func revalidateAutomationLaunchAtFire(
 		chosenRaw, _ = json.Marshal(chosenPlan)
 	}
 
-	if err := plan.ValidatePlanAgainstAuthority(&chosenPlan, chosenPlan.WorkspaceID, environmentProfile, authority); err != nil {
+	authorityWS := chosenPlan.WorkspaceID
+	if coord := coordinatorFromRunner(runner); coord != nil {
+		authorityWS = coord.validationWorkspace(authorityWS, &chosenPlan, environmentProfile)
+	}
+	// Pin a resolved reserved default into the plan being launched so the
+	// run record and engine-side authority checks use the identity that
+	// dispatch will execute (legacy stored definitions may still omit it).
+	if environmentProfile == "" && chosenPlan.WorkspaceID == "" && authorityWS != "" {
+		chosenPlan.WorkspaceID = authorityWS
+		if _, err := chosenPlan.ComputeDigest(); err != nil {
+			return nil, nil, "", err
+		}
+		chosenRaw, _ = json.Marshal(chosenPlan)
+	}
+	if err := plan.ValidatePlanAgainstAuthority(&chosenPlan, authorityWS, environmentProfile, authority); err != nil {
 		return nil, nil, "", err
 	}
 

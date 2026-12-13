@@ -47,6 +47,7 @@ const (
 	CodeRunControlRejected         = "MUXLIO_RUN_CONTROL_REJECTED"
 	CodeInputRequestClosed         = "MUXLIO_INPUT_REQUEST_CLOSED"
 	CodeNamedWorkflowConflict      = "MUXLIO_WORKFLOW_CONFLICT"
+	CodeWorkspaceConflict          = "MUXLIO_WORKSPACE_CONFLICT"
 	CodeWorkflowVersionCurrent     = "MUXLIO_WORKFLOW_VERSION_CURRENT"
 	CodeWorkflowVersionPinned      = "MUXLIO_WORKFLOW_VERSION_PINNED"
 	CodeIdempotencyKeyConflict     = "MUXLIO_IDEMPOTENCY_KEY_CONFLICT"
@@ -86,6 +87,7 @@ const (
 // fix messages paired with their codes.
 var codeFix = map[string]string{
 	CodeNamedWorkflowConflict:                 "Inspect the named workflow and use its current revision for an update.",
+	CodeWorkspaceConflict:                     "Inspect the workspace catalog and choose a distinct workspace ID and directory, or remove the conflicting workspace first. The reserved default workspace always exists and cannot be removed or redefined.",
 	CodeWorkflowVersionCurrent:                "Switch every named workflow using this current digest before retiring it.",
 	CodeWorkflowVersionRetired:                "Register a new workflow version and submit its digest.",
 	CodeBadRequest:                            "Check the request body and URL parameters; resend a well-formed request.",

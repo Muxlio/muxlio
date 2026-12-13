@@ -150,6 +150,9 @@ func TestInitStarterUsesProviderNeutralExecutorAndQuotedEnv(t *testing.T) {
 }
 
 func TestInitRegistersMCPAndPreservesCredentials(t *testing.T) {
+	// Token reads below must resolve the config file, not a runner-level
+	// MUXLIO_TOKEN (readConfiguredAuthToken prefers the environment).
+	t.Setenv("MUXLIO_TOKEN", "")
 	root, ws := t.TempDir(), t.TempDir()
 	args := []string{"--data-dir", root, "--workspace", ws, "--json"}
 	if code := cmdInit(args, "", true); code != 0 {
