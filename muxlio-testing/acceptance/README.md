@@ -21,6 +21,64 @@ Profile IDs are in `client-profiles.mjs`; unknown profiles fail instead of
 silently running zero tests. The suite compares profiles with the installed
 product's advertised integrations so a new supported client requires coverage.
 
+## Release acceptance (archive-level gate)
+
+The release acceptance suite (`scripts/release-acceptance.sh` and
+`muxlio-testing/acceptance/release-acceptance.test.mjs`) gates releases on the
+exact packaged archive. It runs on every push and pull request via the
+`release-acceptance` CI job on both Linux and macOS.
+
+To run locally against a real built archive:
+
+```sh
+# 1. Build and package the release archive for the current platform
+npm ci
+bash scripts/package-release.sh \
+  "$PWD" \
+  /absolute/scratch/pkg \
+  "$(git rev-parse HEAD)" \
+  "$(uname -s | tr '[:upper:]' '[:lower:]')" \
+  "$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+
+# 2. Locate the archive and manifest
+archive=$(ls /absolute/scratch/pkg/*.tar.gz | head -1)
+manifest="${archive%.tar.gz}.manifest.json"
+
+# 3. Run the shell entry point (verifies checksum, extracts, full lifecycle)
+bash scripts/release-acceptance.sh "$archive" "$manifest"
+
+# 4. Run the test suite (synthetic negative cases + real-archive tests)
+MUXLIO_PACKAGE_ARCHIVE="$archive" \
+MUXLIO_PACKAGE_MANIFEST="$manifest" \
+npm run test:release-acceptance
+```
+
+To assert an exact candidate commit or version:
+
+```sh
+MUXLIO_EXPECTED_COMMIT="$(git rev-parse HEAD)" \
+MUXLIO_EXPECTED_VERSION="$(cat VERSION)" \
+bash scripts/release-acceptance.sh "$archive" "$manifest"
+```
+
+The synthetic-package tests in `release-acceptance.test.mjs` run in normal CI
+without a real built archive and cover all negative cases: missing archive,
+missing manifest, missing .sha256 sidecar, corrupted archive, wrong version,
+wrong commit, wrong host architecture, corrupt manifest, missing manifest
+fields, file integrity failures, extra/missing files, and unsafe path/symlink
+rejection. Real-archive tests are skipped unless `MUXLIO_PACKAGE_ARCHIVE` and
+`MUXLIO_PACKAGE_MANIFEST` are set.
+
+The entry point `scripts/release-acceptance.sh` requires the `.sha256` sidecar
+produced by `scripts/package-release.sh`. It delegates checksum and manifest
+verification to `scripts/verify-package.sh` and the full installed-prefix
+lifecycle (version/commit, bundled SDK, TypeScript compilation, MCP, UI/API,
+start/stop/restart, queued recovery, scheduled firing, persisted state, and
+durable reconciliation blocking for a run interrupted mid-execution) to
+`scripts/verify-install.sh`. No network access beyond loopback, no credentials.
+The CI job runs on the Ubuntu and macOS runners (linux/amd64 and darwin/arm64),
+matching the installed-clients matrix.
+
 Each test copies the installed product into an isolated prefix with spaces,
 creates a fresh HOME, workspace and runtime, and runs `muxlio init --client`.
 The fixture MCP client discovers the installed registration and launches its

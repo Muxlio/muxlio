@@ -102,6 +102,59 @@ jobs:
         working-directory: muxlio-core
         run: go test ./...
 
+  # ── Release acceptance against the packaged archive ─────────────────────────
+  # Runs on the Ubuntu and macOS runners (linux/amd64 and darwin/arm64, the
+  # same platforms as the installed-clients matrix below). Verifies the archive
+  # checksum, validates the manifest, extracts into an isolated prefix with
+  # spaces, then runs the full installed-prefix lifecycle via
+  # scripts/verify-install.sh against the exact packaged archive.
+  release-acceptance:
+    name: Release acceptance – ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: muxlio-core/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: Package release archive
+        run: |
+          bash scripts/package-release.sh \
+            "$GITHUB_WORKSPACE" \
+            "$RUNNER_TEMP/muxlio-pkg" \
+            "$(git rev-parse HEAD)" \
+            "$(uname -s | tr '[:upper:]' '[:lower:]')" \
+            "$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+      - name: Locate archive and manifest
+        id: locate
+        run: |
+          archive="$(ls "$RUNNER_TEMP/muxlio-pkg/"*.tar.gz | head -1)"
+          manifest="${archive%.tar.gz}.manifest.json"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
+      - name: Run release acceptance
+        env:
+          MUXLIO_EXPECTED_COMMIT: ${{ github.sha }}
+        run: >-
+          bash scripts/release-acceptance.sh
+          "${{ steps.locate.outputs.archive }}"
+          "${{ steps.locate.outputs.manifest }}"
+      - name: Run release acceptance tests (synthetic + real archive)
+        env:
+          MUXLIO_PACKAGE_ARCHIVE: ${{ steps.locate.outputs.archive }}
+          MUXLIO_PACKAGE_MANIFEST: ${{ steps.locate.outputs.manifest }}
+        run: npm run test:release-acceptance
+
   # Installed-product fixtures deliberately run separately from unit tests.
   installed-clients:
     name: Installed ${{ matrix.profile }} – ${{ matrix.os }}

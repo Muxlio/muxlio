@@ -155,13 +155,13 @@ for (const f of manifest.files) {
       process.exit(1);
     }
   }
-  // Reject unsafe paths
-  if (typeof f.path !== 'string' || f.path.includes('\\') || f.path.split('/').some(part => !part || part === '.' || part === '..') || f.path.startsWith('/')) {
+  // Reject unsafe paths (charCode 92 = backslash, avoids quoting in shell -e context)
+  if (typeof f.path !== 'string' || f.path.indexOf(String.fromCharCode(92)) >= 0 || f.path.split('/').some(part => !part || part === '.' || part === '..') || f.path.startsWith('/')) {
     console.error('Unsafe path in manifest: ' + f.path);
     process.exit(1);
   }
   const resolvedTarget = typeof f.target === 'string' ? require('path').posix.normalize(require('path').posix.join(require('path').posix.dirname(f.path), f.target)) : '';
-  if (f.type === 'symlink' && (typeof f.target !== 'string' || f.target.includes('\\') || require('path').posix.isAbsolute(f.target) || resolvedTarget === '..' || resolvedTarget.startsWith('../'))) {
+  if (f.type === 'symlink' && (typeof f.target !== 'string' || f.target.indexOf(String.fromCharCode(92)) >= 0 || require('path').posix.isAbsolute(f.target) || resolvedTarget === '..' || resolvedTarget.startsWith('../'))) {
     console.error('Unsafe symlink target in manifest: ' + f.path + ' -> ' + f.target);
     process.exit(1);
   }
@@ -209,6 +209,45 @@ function collectActualFiles(dir, baseDir) {
 
 (async () => {
   const manifestFiles = new Map(manifest.files.map(f => [f.path, f]));
+  // Component inventories are part of the release contract. Require each
+  // category to describe exactly its corresponding files, including hashes
+  // and symlink targets, so a valid file list cannot hide a stale inventory.
+  const componentPrefixes = {
+    cli: f => f.path.startsWith('bin/'),
+    mcp: f => f.path === 'bin/muxlio-mcp',
+    adapters: f => f.path.startsWith('libexec/muxlio/adapters/'),
+    compiler: f => f.path.startsWith('share/muxlio/compiler/'),
+    ui: f => f.path.startsWith('share/muxlio/ui/'),
+    skills: f => f.path.startsWith('share/muxlio/skills/') || f.path.startsWith('skills/'),
+    templates: f => f.path.startsWith('share/muxlio/templates/'),
+    license: f => f.path === 'share/muxlio/LICENSE',
+    other: f => !f.path.startsWith('bin/') &&
+      !f.path.startsWith('libexec/muxlio/adapters/') &&
+      !f.path.startsWith('share/muxlio/compiler/') &&
+      !f.path.startsWith('share/muxlio/ui/') &&
+      !f.path.startsWith('share/muxlio/skills/') &&
+      !f.path.startsWith('skills/') &&
+      !f.path.startsWith('share/muxlio/templates/') &&
+      f.path !== 'share/muxlio/LICENSE',
+  };
+  function inventoryEntry(f) {
+    return f.type === 'symlink'
+      ? { path: f.path, type: 'symlink', target: f.target }
+      : { path: f.path, sha256: f.sha256 };
+  }
+  for (const [component, belongs] of Object.entries(componentPrefixes)) {
+    const expected = manifest.files.filter(belongs).map(inventoryEntry).sort((a, b) => a.path.localeCompare(b.path));
+    const actualRaw = manifest.components[component];
+    if (!Array.isArray(actualRaw)) {
+      console.error('Manifest components.' + component + ' is not an array');
+      process.exit(1);
+    }
+    const actual = actualRaw.slice().sort((a, b) => String(a.path).localeCompare(String(b.path)));
+    if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+      console.error('Component inventory mismatch: components.' + component);
+      process.exit(1);
+    }
+  }
   const actualFiles = collectActualFiles(extractedRoot, extractedRoot);
 
   let errors = 0;

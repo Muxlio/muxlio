@@ -488,6 +488,12 @@ test('verify-package.sh: rejects archive with manifest listing missing file', as
     mode: '0644',
     sha256: 'a'.repeat(64),
   });
+  // Keep the component inventory consistent so verification reaches the
+  // missing-file check instead of failing on the stale inventory first.
+  manifest.components.other.push({
+    path: 'share/muxlio/nonexistent-file.txt',
+    sha256: 'a'.repeat(64),
+  });
   await writeFile(manifestPath, JSON.stringify(manifest));
   const result = runVerify(archivePath, manifestPath);
   assert.notEqual(result.status, 0);
