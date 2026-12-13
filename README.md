@@ -90,6 +90,12 @@ configuration, credentials, data, and user-installed adapters in place.
 Stop any separately launched workers or UI processes that use the installation
 before upgrading.
 
+To install a prebuilt archive into a self-contained prefix, use
+`scripts/install-archive.sh --prefix /absolute/path --archive <archive.tar.gz>`
+with its manifest and required `.sha256` sidecar. Schema migrations require an
+explicit consistent backup; see the [packaged release upgrade guide](muxlio-docs/release-upgrade.md)
+for compatibility, rollback, recovery, and Homebrew procedures.
+
 After activation, run `muxlio service start` with your usual configuration.
 If the upgrade is interrupted, rerun it from the target checkout. The active
 release changes only after the bundle is ready.

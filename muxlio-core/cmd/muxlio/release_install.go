@@ -89,6 +89,46 @@ func cmdReleaseInstall(args []string) int {
 		}
 		return 0
 	}
+	if len(args) == 1 && args[0] == "schema" {
+		fmt.Println(sqlite.CurrentSchemaVersion())
+		return 0
+	}
+	if len(args) >= 1 && args[0] == "archive" {
+		// release-install archive PREFIX ARCHIVE MANIFEST [BACKUP]
+		if len(args) < 4 || len(args) > 5 {
+			fmt.Fprintln(os.Stderr, "usage: release-install archive PREFIX ARCHIVE MANIFEST [BACKUP]")
+			return 2
+		}
+		backup := ""
+		if len(args) == 5 {
+			backup = args[4]
+		}
+		version, err := installReleaseArchive(args[1], args[2], args[3], backup)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "release installation:", err)
+			return 1
+		}
+		fmt.Printf("Installed Muxlio %s at %s\n", version, args[1])
+		return 0
+	}
+	if len(args) >= 1 && args[0] == "rollback" {
+		// release-install rollback PREFIX [VERSION]
+		if len(args) < 2 || len(args) > 3 {
+			fmt.Fprintln(os.Stderr, "usage: release-install rollback PREFIX [VERSION]")
+			return 2
+		}
+		toVersion := ""
+		if len(args) == 3 {
+			toVersion = args[2]
+		}
+		from, to, err := rollbackRelease(args[1], toVersion)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "release rollback:", err)
+			return 1
+		}
+		fmt.Printf("Rolled back Muxlio from %s to %s at %s\n", from, to, args[1])
+		return 0
+	}
 	if len(args) != 4 || (args[0] != "runtime" && args[0] != "package") {
 		fmt.Fprintln(os.Stderr, "usage: release-install runtime|package PREFIX STAGE VERSION")
 		return 2

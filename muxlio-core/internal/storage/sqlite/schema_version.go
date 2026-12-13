@@ -32,6 +32,36 @@ func CurrentSchemaVersion() int {
 	return schemaVersion
 }
 
+// ExistingSchemaVersion reports the on-disk schema version of a coordinator
+// database without migrating it. A missing database reports exists=false. A
+// present but unversioned/empty file (no runs table) reports hasRuns=false so
+// callers can distinguish "fresh file" from a populated legacy database.
+func ExistingSchemaVersion(path string) (version int, hasRuns bool, exists bool, err error) {
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return 0, false, false, err
+	}
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return 0, false, false, nil
+	} else if err != nil {
+		return 0, false, false, err
+	}
+	db, err := sql.Open("sqlite", sqliteDSN(path, "ro"))
+	if err != nil {
+		return 0, false, true, err
+	}
+	defer db.Close()
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return 0, false, true, fmt.Errorf("read SQLite schema version: %w", err)
+	}
+	var name string
+	err = db.QueryRow("SELECT name FROM sqlite_schema WHERE type='table' AND name='runs'").Scan(&name)
+	if err != nil && err != sql.ErrNoRows {
+		return version, false, true, err
+	}
+	return version, name == "runs", true, nil
+}
+
 // CheckCompatibility verifies an existing coordinator database without migrating
 // it or opening a coordinator epoch. A missing database is valid for a fresh install.
 func CheckCompatibility(path string) error {

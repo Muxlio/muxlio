@@ -56,6 +56,10 @@ Usage:
   muxlio env [--shell bash|zsh|fish]                  Display or export environment configuration
   muxlio doctor [--server URL]                        Run installation and environment health checks
   muxlio upgrade [--prefix dir]                       Upgrade Muxlio runtime from source repository
+  muxlio upgrade --archive FILE [--manifest FILE] [--backup FILE] --prefix dir
+                                                        Install/activate a verified prebuilt release archive into an explicit self-contained prefix
+  muxlio upgrade --rollback [--to-version v] --confirm-rollback --prefix dir
+                                                        Roll active release back (code only; schema compatibility must be established)
   muxlio runtime backup|verify|restore|activate        Manage offline runtime recovery
   muxlio server start|install                         Start or install the coordinator server
   muxlio worker start --workspace dir                 Connect an outbound remote worker (auto-detects capabilities)
