@@ -40,7 +40,10 @@ type Client struct {
 	loading        bool
 	Negotiated     func(Capabilities)
 	SessionReady   func(string)
-	// ValidateSessionID can reject the negotiated session before a prompt is sent.
+	// PromptUsage receives the session/prompt result usage object when the
+	// agent reports turn consumption there. Context occupancy updates stay
+	// diagnostics and never reach this callback.
+	PromptUsage        func(json.RawMessage)
 	ValidateSessionID  func(string) error
 	ModelSelected      func(string)
 	PromptStarted      func(string)
@@ -344,13 +347,17 @@ func (c *Client) execute(ctx context.Context, cwd, prompt string, persistent, al
 		c.PromptStarted(c.session)
 	}
 	var result struct {
-		Stop string `json:"stopReason"`
+		Stop  string          `json:"stopReason"`
+		Usage json.RawMessage `json:"usage"`
 	}
 	if err := c.call(ctx, "session/prompt", map[string]any{"sessionId": c.session, "prompt": []any{map[string]any{"type": "text", "text": prompt}}}, &result); err != nil {
 		return err
 	}
 	if result.Stop != "end_turn" {
 		return fmt.Errorf("ACP prompt stopped: %q", result.Stop)
+	}
+	if c.PromptUsage != nil && len(result.Usage) > 0 && string(result.Usage) != "null" {
+		c.PromptUsage(result.Usage)
 	}
 	return nil
 }

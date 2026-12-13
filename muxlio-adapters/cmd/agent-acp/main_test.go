@@ -91,7 +91,7 @@ func TestUnsupportedCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, capability := range []string{"permission", "sessionInput", "liveInput", "typedResult", "remoteTask", "usage"} {
+	for _, capability := range []string{"permission", "sessionInput", "liveInput", "typedResult", "remoteTask"} {
 		t.Run(capability, func(t *testing.T) {
 			req := &adapter.Request{Executor: "agent/acp", RequiredCapabilities: map[string]string{capability: contract.Version}}
 			if err := req.Check(m); err == nil || !strings.Contains(err.Error(), capability) {
@@ -101,6 +101,9 @@ func TestUnsupportedCapabilities(t *testing.T) {
 	}
 	if !m.RequiresHostExecution {
 		t.Fatal("host execution must require operator authorization")
+	}
+	if !m.Supports(contract.CapabilityUsage) {
+		t.Fatal("prompt-result usage must be advertised when the adapter reports provider tokens")
 	}
 }
 

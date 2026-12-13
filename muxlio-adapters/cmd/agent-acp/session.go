@@ -12,8 +12,11 @@ import (
 )
 
 // ACP v1 has no canonical server version field. Pin the launched executable
-// bytes, argument vector and working directory instead.
-func acpRunnerIdentity(program string, args []string, cwd string) (string, string, error) {
+// bytes and argument vector instead. The attempt working directory is
+// deliberately excluded: each attempt executes in its own workspace snapshot,
+// so including it would make every resumed turn look like a different runner
+// and permanently break durable sessions.
+func acpRunnerIdentity(program string, args []string, _ string) (string, string, error) {
 	path, err := exec.LookPath(program)
 	if err != nil {
 		return "", "", err
@@ -31,7 +34,7 @@ func acpRunnerIdentity(program string, args []string, cwd string) (string, strin
 	if _, err := io.Copy(hash, binary); err != nil {
 		return "", "", err
 	}
-	config, err := json.Marshal(append([]string{path, cwd}, args...))
+	config, err := json.Marshal(append([]string{path}, args...))
 	if err != nil {
 		return "", "", fmt.Errorf("encode ACP runner configuration: %w", err)
 	}

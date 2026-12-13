@@ -11,6 +11,121 @@ import (
 	"github.com/muxlio/muxlio-adapters/contract"
 )
 
+func TestACPPromptResultUsageBecomesCollectedTokens(t *testing.T) {
+	a := newACPAccounting("backend")
+	a.observePromptUsage(json.RawMessage(`{"inputTokens":120,"outputTokens":30,"cachedReadTokens":40,"thoughtTokens":5,"totalTokens":195}`))
+	s := a.finish()
+	if s == nil {
+		t.Fatal("provider-reported prompt usage was dropped")
+	}
+	var tokens *contract.TokenMeasures
+	for _, e := range s.Entries {
+		if e.Tokens != nil {
+			tokens = e.Tokens
+		}
+	}
+	if tokens == nil {
+		t.Fatalf("no token measures: %+v", s)
+	}
+	if tokens.Input.Collected == nil || string(tokens.Input.Collected.Value) != "160" ||
+		tokens.Output.Collected == nil || string(tokens.Output.Collected.Value) != "35" ||
+		tokens.CacheRead.Collected == nil || string(tokens.CacheRead.Collected.Value) != "40" {
+		t.Fatalf("inclusive counters wrong: %+v", tokens)
+	}
+	if tokens.Reasoning.Collected == nil || string(tokens.Reasoning.Collected.Value) != "5" {
+		t.Fatalf("reasoning dimension lost: %+v", tokens)
+	}
+	// Reasoning folds into the inclusive output dimension; the contract
+	// derives totals from inclusive components and must not adopt the provider
+	// total verbatim.
+	if tokens.Total.Collected == nil || string(tokens.Total.Collected.Value) != "195" {
+		t.Fatalf("derived total wrong: %+v", tokens)
+	}
+	if tokens.Total.Collected.Fidelity != "derived-exact" {
+		t.Fatalf("total must be marked derived: %+v", tokens.Total)
+	}
+	for _, coverage := range s.Coverage {
+		if coverage.Key.Kind == "tokens" && coverage.State == "partial" {
+			return
+		}
+	}
+	t.Fatalf("token coverage not marked partial: %+v", s.Coverage)
+}
+
+func TestACPPromptResultUsageWithoutDimensionsStaysUnavailable(t *testing.T) {
+	a := newACPAccounting("backend")
+	a.observePromptUsage(json.RawMessage(`{"requests":3}`))
+	s := a.finish()
+	if s != nil {
+		for _, e := range s.Entries {
+			if e.Tokens != nil {
+				t.Fatalf("usage without token dimensions invented measures: %+v", e)
+			}
+		}
+	}
+	// Context occupancy updates must never become token consumption.
+	a.started = true
+	a.session = "session"
+	a.observe(json.RawMessage(`{"sessionUpdate":"usage_update","used":53000,"size":200000}`))
+	s = a.finish()
+	if s != nil {
+		for _, e := range s.Entries {
+			if e.Tokens != nil {
+				t.Fatalf("context occupancy became consumption: %+v", e)
+			}
+		}
+	}
+}
+
+func TestACPPromptResultUsageAliasConflictIsRejected(t *testing.T) {
+	// A provider sending both snake_case and camelCase names for the same
+	// dimension with different values must be rejected — not silently truncated.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"input conflict", `{"input_tokens":100,"inputTokens":200,"output_tokens":10}`},
+		{"cached conflict", `{"inputTokens":100,"outputTokens":10,"cached_read_tokens":40,"cachedReadTokens":50}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if counters := acpPromptTokens(json.RawMessage(tc.raw)); counters != nil {
+				t.Fatalf("conflicting aliases must be rejected, got: %+v", counters)
+			}
+		})
+	}
+	// Same value under both aliases is not a conflict.
+	if counters := acpPromptTokens(json.RawMessage(`{"input_tokens":120,"inputTokens":120,"output_tokens":30}`)); counters == nil {
+		t.Fatal("consistent aliases must be accepted")
+	}
+}
+
+func TestACPPromptResultAbsentOrNullUsageDoesNotInventTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  json.RawMessage
+	}{
+		{"absent", nil},
+		{"null", json.RawMessage(`null`)},
+		{"empty object", json.RawMessage(`{}`)},
+		{"no token keys", json.RawMessage(`{"requests":3,"latencyMs":800}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newACPAccounting("backend")
+			if tc.raw != nil {
+				a.observePromptUsage(tc.raw)
+			}
+			s := a.finish()
+			if s != nil {
+				for _, e := range s.Entries {
+					if e.Tokens != nil {
+						t.Fatalf("absent/null usage must not invent token measures: %+v", e)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestACPModelSelectionSurvivesUnavailableCost(t *testing.T) {
 	a := newACPAccounting("backend")
 	a.observe(json.RawMessage(`{"sessionUpdate":"config_option_update","configOptions":[{"category":"model","currentValue":"model-1"}]}`))

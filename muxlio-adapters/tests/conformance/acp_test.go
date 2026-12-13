@@ -11,13 +11,16 @@ import (
 const acpInitialize = `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":false}}}}`
 const acpSession = `{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fixture-session"}}`
 const acpUpdate = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP done."}}}}`
-const acpComplete = `{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}`
+const acpComplete = `{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":120,"outputTokens":30,"cachedReadTokens":40}}}`
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
 
+const acpCompleteNoUsage = `{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}`
+
 func acpFixture() conformancetest.Fixture {
 	return conformancetest.Fixture{
-		Executor: "agent/acp", Binary: "agent-acp", CLIName: "acp-agent", UsageUnavailable: true,
+		Executor: "agent/acp", Binary: "agent-acp", CLIName: "acp-agent", UsageUnavailable: false,
+		ExpectedTokens: &[3]string{"160", "30", "40"},
 		SuccessStream: strings.Join([]string{acpInitialize, acpSession, acpUpdate, acpComplete}, "\n"),
 		MalformedStreams: []string{
 			`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":99,"agentCapabilities":{}}}`,

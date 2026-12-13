@@ -134,6 +134,7 @@ func execute(req *adapter.Request) adapter.Response {
 		var observed string
 		return adapter.ObserveNativeSessionID(req, &observed, id)
 	}
+	client.PromptUsage = meter.observePromptUsage
 	client.ModelSelected = func(id string) {
 		_ = meter.recorder.ReportModel(contract.AccountingModel{ID: id, Role: "selected", Source: "acp-session-config"})
 	}

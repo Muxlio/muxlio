@@ -65,8 +65,12 @@ type ExecuteRequest struct {
 	resourcesAdmitted bool
 	sessionAssignment *remoteAssignment
 	// attemptScratch is owned by one invocation and shared with artifact transfer.
-	attemptScratch  string
-	redactions      map[string]string
+	attemptScratch string
+	// preparedWorkspace reuses the workspace directory an earlier turn of the
+	// same conversation prepared, keeping resumed provider state anchored to a
+	// stable working directory instead of a fresh per-attempt snapshot.
+	preparedWorkspace string
+	redactions        map[string]string
 	RunID           string            `json:"runId,omitempty"`
 	ActivationID    string            `json:"activationId,omitempty"`
 	AttemptID       string            `json:"attemptId,omitempty"`

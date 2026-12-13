@@ -34,6 +34,7 @@ func TestSessionAdapterProcess(t *testing.T) {
 		return
 	}
 	statePath := filepath.Join(os.Getenv("SESSION_FIXTURE_STATE"), "provider-state")
+	anchorPath := filepath.Join(os.Getenv("SESSION_FIXTURE_STATE"), "provider-anchor")
 	if req.Session.Mode == "create" {
 		if req.Task == "slow" {
 			time.Sleep(200 * time.Millisecond)
@@ -47,6 +48,9 @@ func TestSessionAdapterProcess(t *testing.T) {
 			result.Session.ExpiresAt = result.Session.ExpiresAt.In(time.FixedZone("provider", 5*3600+45*60))
 		}
 		_ = os.WriteFile(statePath, []byte("runner-1"), 0600)
+		// Providers may anchor durable conversation state to the working
+		// directory the session was created in.
+		_ = os.WriteFile(anchorPath, []byte(req.Workspace), 0600)
 		return
 	}
 	runner, err := os.ReadFile(statePath)
@@ -58,11 +62,16 @@ func TestSessionAdapterProcess(t *testing.T) {
 		result.Error = "runner version incompatible"
 		return
 	}
-
 	if req.Action == "steer" {
 		for _, input := range req.SessionInputs {
 			result.AcknowledgedInputs = append(result.AcknowledgedInputs, input.RequestID)
 		}
+		return
+	}
+	// Resumed provider turns anchor to the creating working directory;
+	// steering delivers out-of-band input and is exempt.
+	if anchor, err := os.ReadFile(anchorPath); err == nil && string(anchor) != req.Workspace {
+		result.Error = "provider session does not belong to this working directory"
 		return
 	}
 	if req.Task == "multiplex" {
@@ -179,6 +188,62 @@ func TestPersistentSessionResumeAndAffinity(t *testing.T) {
 	result, err = restarted.Execute(req)
 	if err != nil || !strings.Contains(result.Error, "environment") {
 		t.Fatalf("environment: %+v %v", result, err)
+	}
+}
+
+// A resumed conversation turn must execute in the same prepared workspace
+// directory as the turn that created the session, because providers may
+// anchor durable conversation state to that working directory.
+func TestPersistentSessionResumeReusesPreparedWorkspace(t *testing.T) {
+	s := sessionExecutor(t)
+	handle := createSession(t, s, "")
+	recordPath := s.sessionPath("test", handle.ID)
+	raw, err := os.ReadFile(recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record sessionRecord
+	if err := json.Unmarshal(raw, &record); err != nil || record.PreparedWorkspace == "" {
+		t.Fatalf("session record must persist the prepared workspace: %s %v", raw, err)
+	}
+	if info, err := os.Stat(record.PreparedWorkspace); err != nil || !info.IsDir() {
+		t.Fatalf("prepared workspace must remain available: %v", err)
+	}
+	req := ExecuteRequest{Executor: "test", Session: &contract.SessionRequest{Mode: "resume", Handle: handle}}
+	result, err := s.Execute(req)
+	if err != nil || result.Error != "" || result.Outputs["context"] != "resumed" {
+		t.Fatalf("resume must succeed against the anchored provider state: %+v %v", result, err)
+	}
+	// Removing the prepared directory must fail closed instead of silently
+	// re-anchoring the conversation to a fresh snapshot.
+	if err := os.RemoveAll(record.PreparedWorkspace); err != nil {
+		t.Fatal(err)
+	}
+	result, err = s.Execute(req)
+	if err != nil || !strings.Contains(result.Error, "prepared conversation workspace") {
+		t.Fatalf("missing prepared workspace must fail closed: %+v %v", result, err)
+	}
+}
+
+func TestApplyPreparedWorkspaceRebindsInputsAndFencesModes(t *testing.T) {
+	dir := t.TempDir()
+	source := t.TempDir()
+	req := ExecuteRequest{Workspace: source, WorkspaceMode: "snapshot",
+		Inputs: map[string]any{"question": "q", "workspace": source}}
+	rebound, err := applyPreparedWorkspace(req, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rebound.Workspace != dir || rebound.WorkspaceMode != "snapshot" || rebound.Inputs["workspace"] != dir || rebound.Inputs["question"] != "q" {
+		t.Fatalf("rebind: %+v", rebound)
+	}
+	if _, err := applyPreparedWorkspace(req, filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("missing prepared directory must fail closed")
+	}
+	shared := req
+	shared.WorkspaceMode = "shared-write"
+	if _, err := applyPreparedWorkspace(shared, dir); err == nil {
+		t.Fatal("non-snapshot modes must not adopt a prepared directory")
 	}
 }
 

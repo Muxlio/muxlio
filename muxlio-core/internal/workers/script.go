@@ -158,7 +158,7 @@ func (s *ScriptExecutor) Execute(req ExecuteRequest) (result ExecuteResult, exec
 	return result, err
 }
 
-func (s *ScriptExecutor) execute(req ExecuteRequest) (ExecuteResult, error) {
+func (s *ScriptExecutor) execute(req ExecuteRequest, preparedWorkspace *string) (ExecuteResult, error) {
 	if err := ValidateWorkspaceContract(req.WorkspaceMode, req.ConcurrencyKeys); err != nil {
 		return ExecuteResult{Error: err.Error()}, nil
 	}
@@ -239,9 +239,21 @@ func (s *ScriptExecutor) execute(req ExecuteRequest) (ExecuteResult, error) {
 		return ExecuteResult{Error: err.Error()}, nil
 	}
 
-	req, err := prepareAttemptWorkspace(req, workDir)
-	if err != nil {
-		return ExecuteResult{Error: err.Error()}, nil
+	if req.preparedWorkspace != "" {
+		var prepareErr error
+		req, prepareErr = applyPreparedWorkspace(req, req.preparedWorkspace)
+		if prepareErr != nil {
+			return ExecuteResult{Error: prepareErr.Error()}, nil
+		}
+	} else {
+		var prepareErr error
+		req, prepareErr = prepareAttemptWorkspace(req, workDir)
+		if prepareErr != nil {
+			return ExecuteResult{Error: prepareErr.Error()}, nil
+		}
+	}
+	if preparedWorkspace != nil && req.WorkspaceMode == "snapshot" {
+		*preparedWorkspace = req.Workspace
 	}
 
 	if req.Environment != nil {

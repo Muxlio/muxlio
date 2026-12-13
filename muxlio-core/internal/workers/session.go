@@ -54,11 +54,15 @@ func (s *ScriptExecutor) sessionOwner() string {
 func (s *ScriptExecutor) AvailabilityWorkerID() string { return s.sessionOwner() }
 
 type sessionRecord struct {
-	Environment     string                 `json:"environment"`
-	Handle          contract.SessionHandle `json:"handle"`
-	ExecutorVersion string                 `json:"executorVersion"`
-	Instance        string                 `json:"instance"`
-	Workspace       string                 `json:"workspace"`
+	Environment string `json:"environment"`
+	Handle      contract.SessionHandle `json:"handle"`
+	ExecutorVersion string             `json:"executorVersion"`
+	Instance    string                 `json:"instance"`
+	Workspace   string                 `json:"workspace"`
+	// PreparedWorkspace is the attempt workspace directory the creating turn
+	// executed in. Resumed turns reuse it so providers that anchor durable
+	// conversation state to a working directory keep continuity.
+	PreparedWorkspace string `json:"preparedWorkspace,omitempty"`
 }
 
 type localSessionTurnIntent struct {
@@ -169,10 +173,18 @@ func (s *ScriptExecutor) executeSession(req ExecuteRequest) (ExecuteResult, erro
 		if h.OwnerWorker != s.sessionOwner() || h.OwnerEnvironment != s.SessionEnvironment() {
 			return ExecuteResult{Error: "session owner unavailable"}, nil
 		}
-		return s.execute(req)
+		// Read-only: keep steering inside the conversation's anchored working
+		// directory without acquiring or mutating the turn checkpoint.
+		if raw, readErr := os.ReadFile(s.sessionPath(req.Executor, h.ID)); readErr == nil {
+			var record sessionRecord
+			if json.Unmarshal(raw, &record) == nil && record.Handle.Equal(*h) && record.PreparedWorkspace != "" {
+				req.preparedWorkspace = record.PreparedWorkspace
+			}
+		}
+		return s.execute(req, nil)
 	}
 	if req.Session == nil {
-		result, err := s.execute(req)
+		result, err := s.execute(req, nil)
 		if result.Session != nil || result.SessionUnavailable {
 			return ExecuteResult{Error: "adapter returned unsolicited session metadata"}, nil
 		}
@@ -237,6 +249,9 @@ func (s *ScriptExecutor) executeSession(req ExecuteRequest) (ExecuteResult, erro
 		if readErr != nil || json.Unmarshal(raw, &record) != nil || !record.Handle.Equal(*handle) || record.Environment != invocationEnvironment || record.ExecutorVersion != manifest.ExecutorVersion || record.Workspace != req.Workspace || (!handle.Recoverable && record.Instance != s.sessionInstance) {
 			return ExecuteResult{Error: "session state missing, incompatible or unrecoverable; refusing to start a new conversation"}, nil
 		}
+		if record.PreparedWorkspace != "" {
+			req.preparedWorkspace = record.PreparedWorkspace
+		}
 		if !time.Now().Before(handle.ExpiresAt) {
 			return ExecuteResult{Error: "session expired"}, nil
 		}
@@ -260,7 +275,8 @@ func (s *ScriptExecutor) executeSession(req ExecuteRequest) (ExecuteResult, erro
 		return ExecuteResult{Error: "persisting session turn intent: " + err.Error()}, nil
 	}
 
-	result, err := s.execute(req)
+	var preparedWorkspace string
+	result, err := s.execute(req, &preparedWorkspace)
 	fail := func(message string) (ExecuteResult, error) {
 		if result.WorkerStartedAt == nil && path != "" && len(priorRecordBytes) > 0 && !multiplex {
 			// Launch never happened; restore the pre-turn checkpoint so a safe
@@ -324,7 +340,7 @@ func (s *ScriptExecutor) executeSession(req ExecuteRequest) (ExecuteResult, erro
 		}
 	}
 	if !(multiplex && req.Session.Mode == "resume") {
-		record := sessionRecord{Environment: invocationEnvironment, ExecutorVersion: manifest.ExecutorVersion, Handle: handle, Instance: s.sessionInstance, Workspace: req.Workspace}
+		record := sessionRecord{Environment: invocationEnvironment, ExecutorVersion: manifest.ExecutorVersion, Handle: handle, Instance: s.sessionInstance, Workspace: req.Workspace, PreparedWorkspace: preparedWorkspace}
 		if err := writeAtomicWorkerJSON(path, record); err != nil {
 			return fail(err.Error())
 		}

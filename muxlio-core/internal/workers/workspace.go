@@ -47,6 +47,33 @@ func ValidateWorkspaceContract(mode string, keys []string) error {
 // attemptWorkspaceDir is the scratch entry reserved for the attempt workspace.
 const attemptWorkspaceDir = "workspace"
 
+// applyPreparedWorkspace rebinds a resumed conversation onto the directory its
+// earlier turn prepared. Providers that anchor durable state to a working
+// directory keep continuity without copying the source workspace again.
+func applyPreparedWorkspace(req ExecuteRequest, dir string) (ExecuteRequest, error) {
+	if err := ValidateWorkspaceContract(req.WorkspaceMode, req.ConcurrencyKeys); err != nil {
+		return req, err
+	}
+	if req.WorkspaceMode != "" && req.WorkspaceMode != "snapshot" && req.WorkspaceMode != "empty" {
+		return req, fmt.Errorf("prepared conversation workspace requires a snapshot-mode request")
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return req, fmt.Errorf("prepared conversation workspace unavailable: %w", err)
+	}
+	if !info.IsDir() {
+		return req, fmt.Errorf("prepared conversation workspace is not a directory")
+	}
+	req.Workspace, req.WorkspaceMode = dir, "snapshot"
+	inputs := make(map[string]any, len(req.Inputs)+1)
+	for key, value := range req.Inputs {
+		inputs[key] = value
+	}
+	inputs["workspace"] = dir
+	req.Inputs = inputs
+	return req, nil
+}
+
 // prepareAttemptWorkspace never exposes the source as writable by default.
 // Snapshots contain independent files, require no Git repository, and preserve
 // relative symlinks only when their targets stay within the source tree.
