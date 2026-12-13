@@ -89,8 +89,7 @@ for (const client of clients) for (const scope of client.projectOnly ? ['project
 
     const p = await port();
     const cfg = JSON.parse(await readFile(env.MUXLIO_CONFIG, 'utf8'));
-    Object.assign(cfg, { addr: `127.0.0.1:${p}`, mcp: { listen: `127.0.0.1:${await port()}` }, capabilities: ['command', 'agent/a2a'], workerCapacity: 0,
-      workspaces: { project: { workerId: 'local', path: workspace } } });
+    Object.assign(cfg, { addr: `127.0.0.1:${p}`, mcp: { listen: `127.0.0.1:${await port()}` }, capabilities: ['command', 'agent/a2a'], workerCapacity: 0 });
     cfg.servers.local.url = `http://127.0.0.1:${p}`;
     cfg.executors.command = { allow: true };
     await writeFile(env.MUXLIO_CONFIG, JSON.stringify(cfg));
@@ -141,7 +140,7 @@ for (const client of clients) for (const scope of client.projectOnly ? ['project
     await mcp.connect();
     const catalog = await mcp.value('list_executors', {});
     assert.deepEqual(new Set(catalog.executors.map(e => e.executor)), new Set(['command', 'agent/a2a']), 'worker-adapter: installed executor discovery');
-    const args = { plan, input: {}, workspaceId: 'project', idempotencyKey: 'installed-invocation' };
+    const args = { plan, input: {}, workspaceId: 'default', idempotencyKey: 'installed-invocation' };
     const unauthorized = await mcp.call('start_run', { ...args, workspaceId: 'denied', idempotencyKey: 'denied' });
     assert.ok(unauthorized.isError, 'workspace authorization: unknown workspace accepted');
     assert.match(JSON.stringify(unauthorized), /workspace/i, 'workspace authorization: wrong failure classification');
@@ -211,7 +210,7 @@ for (const client of clients) for (const scope of client.projectOnly ? ['project
     failingPlan.subgraphs.root.nodes = [failingPlan.subgraphs.root.nodes[0]];
     failingPlan.subgraphs.root.nodes[0].params.args = ['-c', 'exit 9'];
     failingPlan.subgraphs.root.output = { result: { ref: { node: 'local', port: 'stdout' } } };
-    const failed = await mcp.value('start_run', { plan: failingPlan, input: {}, workspaceId: 'project', idempotencyKey: 'adapter-failure' });
+    const failed = await mcp.value('start_run', { plan: failingPlan, input: {}, workspaceId: 'default', idempotencyKey: 'adapter-failure' });
     await eventually(async () => {
       assert.equal((await mcp.value('get_run', { runId: failed.runId })).state, 'failed');
     }, 'worker-adapter: command failure was not surfaced');
@@ -223,7 +222,7 @@ for (const client of clients) for (const scope of client.projectOnly ? ['project
     mcp = new MCP(entry, env, workspace, { name: `fixture/${client.name}`, version: client.version });
     await mcp.connect();
     await eventually(async () => {
-      const denied = await mcp.call('preflight_run', { plan: failingPlan, input: {}, workspaceId: 'project' });
+      const denied = await mcp.call('preflight_run', { plan: failingPlan, input: {}, workspaceId: 'default' });
       assert.ok(denied.isError, 'worker authorization: denied command accepted');
       assert.match(JSON.stringify(denied), /denied|authoriz|policy|disabled/i);
     }, 'worker authorization: policy denial');

@@ -61,6 +61,7 @@ type f08SubmittedRunner struct {
 	authorityChecker func(callerID string, pinned *state.ExecutionAuthority) (*state.ExecutionAuthority, string, error)
 	mu               sync.Mutex
 	engines          map[string]*plan.Engine
+	runs             sync.WaitGroup
 }
 
 func (r *f08SubmittedRunner) CreateRun(json.RawMessage) (string, error) {
@@ -113,6 +114,9 @@ func (r *f08SubmittedRunner) CreateSubmittedRun(p *plan.Plan, registered []byte,
 		r.engines = make(map[string]*plan.Engine)
 	}
 	r.engines[runID] = engine
+	// Register before the handler can launch Run, so cleanup also waits for
+	// runs whose goroutines have not been scheduled yet.
+	r.runs.Add(1)
 	r.mu.Unlock()
 	return runID, false, nil
 }
@@ -134,8 +138,9 @@ func (r *f08SubmittedRunner) StartPersistedRun(runID string) error {
 		r.engines = make(map[string]*plan.Engine)
 	}
 	r.engines[runID] = engine
+	r.runs.Add(1)
 	r.mu.Unlock()
-	go func() { _ = engine.Run(runID) }()
+	go func() { _ = r.Run(runID) }()
 	return nil
 }
 
@@ -146,6 +151,7 @@ func (r *f08SubmittedRunner) Run(runID string) error {
 	if eng == nil {
 		return fmt.Errorf("missing engine")
 	}
+	defer r.runs.Done()
 	return eng.Run(runID)
 }
 
@@ -178,6 +184,7 @@ func TestF08SubmissionAndExecutionAuthorityCeilings(t *testing.T) {
 		exec:       exec,
 		workspaces: map[string]string{"team-alias": "ws-approved", "ws-approved": "ws-approved", "ws-secret": "ws-secret"},
 	}
+	defer runner.runs.Wait()
 
 	// Register three plans as admin:
 	// 1. approvedPlan: uses agent/any, empty/approved workspace, allowed secret "svc-read", isolation required
@@ -427,6 +434,7 @@ func TestF08LiveAuthorityNarrowingInvalidatesSessionAndDurableRevocationSurvives
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer st.Close()
 
 	// Two-step workflow sharing sessionAffinity "chat" with require-reuse!
 	twoStepPlan := plan.Plan{
@@ -479,6 +487,7 @@ func TestF08LiveAuthorityNarrowingInvalidatesSessionAndDurableRevocationSurvives
 
 	turn1Done := make(chan struct{})
 	releaseTurn1 := make(chan struct{})
+	unblockTurn1 := sync.OnceFunc(func() { close(releaseTurn1) })
 	exec := &f08FakeExecutor{
 		onExecute: func(req workers.ExecuteRequest) (workers.ExecuteResult, error) {
 			if req.NodeID == "turn1" {
@@ -513,6 +522,8 @@ func TestF08LiveAuthorityNarrowingInvalidatesSessionAndDurableRevocationSurvives
 			return &norm, state.ComputeAuthRevision(callerID, false, &norm), nil
 		},
 	}
+	defer runner.runs.Wait()
+	defer unblockTurn1()
 	grant := api.AccessGrant{
 		GrantID:             "grant-sess",
 		Token:               "sess-tok",
@@ -534,7 +545,11 @@ func TestF08LiveAuthorityNarrowingInvalidatesSessionAndDurableRevocationSurvives
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &created)
 
-	<-turn1Done
+	select {
+	case <-turn1Done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first turn did not start")
+	}
 	// Operator narrows AllowedSecretHandles mid-run, changing AuthRevision!
 	authMu.Lock()
 	currentAuth = &state.ExecutionAuthority{
@@ -544,7 +559,7 @@ func TestF08LiveAuthorityNarrowingInvalidatesSessionAndDurableRevocationSurvives
 		AllowedSecretHandles: []string{"narrowed-only"},
 	}
 	authMu.Unlock()
-	close(releaseTurn1)
+	unblockTurn1()
 
 	fin := waitRunTerminal(t, st, created.RunID)
 	// Because turn2 has require-reuse and AuthRevision changed, session compatibility fingerprint MUST mismatch and fail closed!
@@ -563,6 +578,7 @@ func TestF08LiveAuthorityNarrowingInvalidatesSessionAndDurableRevocationSurvives
 	}
 
 	// Close and reopen SQLite to verify revocation is durable across coordinator restarts!
+	runner.runs.Wait()
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -573,6 +589,7 @@ func TestF08LiveAuthorityNarrowingInvalidatesSessionAndDurableRevocationSurvives
 	defer st2.Close()
 
 	runner2 := &f08SubmittedRunner{store: st2, exec: exec}
+	defer runner2.runs.Wait()
 	handler2 := api.WithAuth(api.NewRouter(st2, runner2), "admin-tok", "worker-tok", grant)
 
 	afterRevReq := httptest.NewRequest("POST", "/v1/runs", strings.NewReader(fmt.Sprintf(`{"planDigest":%q,"input":{}}`, digest)))
