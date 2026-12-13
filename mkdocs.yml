@@ -68,6 +68,7 @@ nav:
       - Contract and limits: accounting.md
       - USD cost recovery: usd-cost-recovery.md
   - Benchmarks: benchmarks.md
+  - Release candidates: release-candidate.md
   - Architecture:
       - Overview: architecture/overview.md
       - Durable Execution: architecture/durable-execution.md

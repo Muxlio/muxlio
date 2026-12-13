@@ -1,0 +1,596 @@
+name: Release candidate
+
+# Manually dispatched, read-only release-candidate pipeline.
+#
+# A maintainer dispatches this workflow from `main`, names one reviewed
+# commit already on protected main, and (by default) runs it as a dry run.
+# The `resolve` job pins that input to a full SHA, derives the version from
+# VERSION at that commit, and rejects non-main candidates and tag/version
+# conflicts. Every later job checks out that exact SHA and re-runs the CI
+# checks, builds the four native platform archives, and tests the final
+# archive bytes. The publish gate only uploads a validated candidate
+# bundle as a workflow artifact: this workflow holds `contents: read`,
+# uses no release secrets, and never creates tags, GitHub releases, formula
+# commits, or any other change to `main`. Tagging/formula publication stays
+# a separate, manual maintainer step after inspecting the bundle (see
+# muxlio-docs/release-candidate.md).
+#
+# Version preparation remains an ordinary reviewed pull request that
+# updates VERSION, CHANGELOG.md, and the Go fallback versions together;
+# CI never mutates `main`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_ref:
+        description: "Reviewed commit SHA or ref already on main (full SHA preferred)"
+        required: true
+        type: string
+      dry_run:
+        description: "Dry run: validate and build a candidate bundle, but create no tags, releases, or external writes beyond CI artifacts"
+        required: true
+        default: true
+        type: boolean
+      upgrade_baseline_commit:
+        description: "Optional older full SHA on main to build the upgrade-compatibility baseline from (required for the publish gate to pass)"
+        required: false
+        default: ""
+        type: string
+      real_agent_acceptance:
+        description: "Also run the optional authenticated real-agent acceptance on the dedicated self-hosted runner (off by default; never required)"
+        required: false
+        default: false
+        type: boolean
+
+# One overall release group serializes dispatches. GitHub does not promise
+# queued runs execute in dispatch order, so nothing here assumes FIFO
+# ordering: each run pins and carries its own candidate SHA end to end.
+concurrency:
+  group: release-candidate
+  cancel-in-progress: false
+  queue: max
+
+permissions:
+  contents: read
+
+# Explicit bash shell for every run step. GitHub's default shell is
+# `bash -e` with no pipefail, which would let a `... | tee report.log`
+# pipeline in the acceptance/upgrade jobs report success (tee's exit
+# status) even when the gated command failed. `shell: bash` runs steps
+# as `bash --noprofile --norc -eo pipefail`, so failures always propagate.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # ── Resolve and pin the candidate ─────────────────────────────────────────
+  resolve:
+    name: Resolve candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
+      candidate_id: ${{ steps.resolve.outputs.candidate_id }}
+      upgrade_baseline_commit: ${{ steps.resolve.outputs.upgrade_baseline_commit }}
+      upgrade_baseline_status: ${{ steps.resolve.outputs.upgrade_baseline_status }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Fetch protected main and all tags
+        run: git fetch --force origin main && git fetch --tags origin
+
+      - name: Resolve candidate PINNED to a full SHA on main
+        id: resolve
+        env:
+          CANDIDATE_REF: ${{ inputs.candidate_ref }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          UPGRADE_BASELINE_COMMIT: ${{ inputs.upgrade_baseline_commit }}
+        run: >-
+          bash scripts/release-candidate.sh resolve
+          --repo "$GITHUB_WORKSPACE"
+          --ref "$CANDIDATE_REF"
+          --dry-run "$DRY_RUN"
+          --upgrade-baseline-commit "$UPGRADE_BASELINE_COMMIT"
+          --manifest "$RUNNER_TEMP/candidate-manifest.json"
+          --github-output "$GITHUB_OUTPUT"
+
+      - name: Upload candidate manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: muxlio-candidate-${{ steps.resolve.outputs.version }}-${{ steps.resolve.outputs.commit }}-manifest
+          path: ${{ runner.temp }}/candidate-manifest.json
+          if-no-files-found: error
+
+      - name: Candidate summary
+        env:
+          CANDIDATE_ID: ${{ steps.resolve.outputs.candidate_id }}
+          DRY_RUN: ${{ steps.resolve.outputs.dry_run }}
+        run: |
+          {
+            echo "### Release candidate $CANDIDATE_ID"
+            echo "Dry run: $DRY_RUN (no tags, releases, or external writes are created by this workflow)"
+            echo '```json'
+            cat "$RUNNER_TEMP/candidate-manifest.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ── TypeScript checks at the exact candidate SHA ──────────────────────────
+  typescript-checks:
+    name: TypeScript checks (candidate)
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      MUXLIO_EXPECTED_COMMIT: ${{ needs.resolve.outputs.commit }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: TypeScript, packaging-fixture, and UI checks
+        run: bash scripts/release-ci-checks.sh typescript
+
+  # ── Go checks at the exact candidate SHA ──────────────────────────────────
+  go-checks:
+    name: Go checks (candidate)
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      MUXLIO_EXPECTED_COMMIT: ${{ needs.resolve.outputs.commit }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: muxlio-core/go.sum
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Go adapter and core tests
+        run: bash scripts/release-ci-checks.sh go
+
+  # ── Build the four native archives ────────────────────────────────────────
+  # Runner labels are the GitHub-hosted labels documented for each exact
+  # architecture (linux x64 ubuntu-24.04, linux arm64 ubuntu-24.04-arm,
+  # macOS arm64 macos-15, macOS Intel macos-15-intel). The packaging script
+  # also fails if the host does not match the target platform natively, so
+  # a wrong label can never silently produce a cross-compiled archive.
+  build:
+    name: Build ${{ matrix.os }}/${{ matrix.arch }}
+    needs: [resolve, typescript-checks, go-checks]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: darwin
+            arch: arm64
+            runner: macos-15
+          - os: darwin
+            arch: amd64
+            runner: macos-15-intel
+          - os: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - os: linux
+            arch: amd64
+            runner: ubuntu-24.04
+    env:
+      MUXLIO_EXPECTED_COMMIT: ${{ needs.resolve.outputs.commit }}
+      TARGET_OS: ${{ matrix.os }}
+      TARGET_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: muxlio-core/go.sum
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Package release archive
+        run: >-
+          bash scripts/package-release.sh
+          "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/muxlio-pkg"
+          "$MUXLIO_EXPECTED_COMMIT"
+          "$TARGET_OS"
+          "$TARGET_ARCH"
+
+      - name: Upload platform archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: muxlio_${{ needs.resolve.outputs.version }}_${{ matrix.os }}_${{ matrix.arch }}_${{ needs.resolve.outputs.commit }}
+          path: ${{ runner.temp }}/muxlio-pkg/
+          if-no-files-found: error
+
+  # ── Test the final archive bytes: release acceptance ──────────────────────
+  release-acceptance:
+    name: Release acceptance ${{ matrix.os }}/${{ matrix.arch }}
+    needs: [resolve, build]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: darwin
+            arch: arm64
+            runner: macos-15
+          - os: darwin
+            arch: amd64
+            runner: macos-15-intel
+          - os: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - os: linux
+            arch: amd64
+            runner: ubuntu-24.04
+    env:
+      MUXLIO_EXPECTED_COMMIT: ${{ needs.resolve.outputs.commit }}
+      MUXLIO_EXPECTED_VERSION: ${{ needs.resolve.outputs.version }}
+      TARGET_OS: ${{ matrix.os }}
+      TARGET_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - run: npm ci
+
+      - name: Download platform archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: muxlio_${{ needs.resolve.outputs.version }}_${{ matrix.os }}_${{ matrix.arch }}_${{ needs.resolve.outputs.commit }}
+          path: ${{ runner.temp }}/artifact
+
+      - name: Locate archive for this candidate
+        id: locate
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/artifact
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: >-
+          bash scripts/release-candidate.sh artifact-path
+          --dir "$ARTIFACT_DIR"
+          --version "$VERSION"
+          --os "$TARGET_OS"
+          --arch "$TARGET_ARCH"
+          --commit "$MUXLIO_EXPECTED_COMMIT"
+          --github-output "$GITHUB_OUTPUT"
+
+      - name: Release acceptance against the exact archive bytes
+        env:
+          ARCHIVE: ${{ steps.locate.outputs.archive }}
+          MANIFEST: ${{ steps.locate.outputs.manifest }}
+          REPORT: ${{ runner.temp }}/release-acceptance-${{ matrix.os }}-${{ matrix.arch }}.log
+        run: >-
+          bash scripts/release-acceptance.sh
+          "$ARCHIVE"
+          "$MANIFEST"
+          2>&1 | tee "$REPORT"
+
+      - name: Upload release-acceptance report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: muxlio_${{ needs.resolve.outputs.version }}_${{ matrix.os }}_${{ matrix.arch }}_${{ needs.resolve.outputs.commit }}-release-acceptance-report
+          path: ${{ runner.temp }}/release-acceptance-${{ matrix.os }}-${{ matrix.arch }}.log
+          if-no-files-found: ignore
+
+  # ── Test the final archive bytes: upgrade compatibility ───────────────────
+  # Builds the pinned baseline commit into an older installed prefix on the
+  # same native platform, then upgrades it with the candidate archive. With
+  # no baseline the upgrade script fails closed, blocking publication
+  # rather than claiming cross-version compatibility without evidence.
+  upgrade-compatibility:
+    name: Upgrade compatibility ${{ matrix.os }}/${{ matrix.arch }}
+    needs: [resolve, build]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: darwin
+            arch: arm64
+            runner: macos-15
+          - os: darwin
+            arch: amd64
+            runner: macos-15-intel
+          - os: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - os: linux
+            arch: amd64
+            runner: ubuntu-24.04
+    env:
+      MUXLIO_EXPECTED_COMMIT: ${{ needs.resolve.outputs.commit }}
+      TARGET_OS: ${{ matrix.os }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      BASELINE_COMMIT: ${{ needs.resolve.outputs.upgrade_baseline_commit }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: muxlio-core/go.sum
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Download platform archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: muxlio_${{ needs.resolve.outputs.version }}_${{ matrix.os }}_${{ matrix.arch }}_${{ needs.resolve.outputs.commit }}
+          path: ${{ runner.temp }}/artifact
+
+      - name: Locate candidate archive
+        id: locate
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/artifact
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: >-
+          bash scripts/release-candidate.sh artifact-path
+          --dir "$ARTIFACT_DIR"
+          --version "$VERSION"
+          --os "$TARGET_OS"
+          --arch "$TARGET_ARCH"
+          --commit "$MUXLIO_EXPECTED_COMMIT"
+          --github-output "$GITHUB_OUTPUT"
+
+      - name: Extract candidate archive
+        env:
+          ARCHIVE: ${{ steps.locate.outputs.archive }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/candidate-prefix"
+          tar xzf "$ARCHIVE" -C "$RUNNER_TEMP/candidate-prefix" --strip-components=1
+
+      - name: Check out pinned upgrade baseline
+        if: needs.resolve.outputs.upgrade_baseline_commit != ''
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.upgrade_baseline_commit }}
+          path: ${{ runner.temp }}/baseline-checkout
+
+      - name: Build baseline installed prefix
+        if: needs.resolve.outputs.upgrade_baseline_commit != ''
+        run: bash "$RUNNER_TEMP/baseline-checkout/scripts/build-release.sh" "$RUNNER_TEMP/baseline-prefix"
+
+      - name: Upgrade compatibility against the exact archive bytes
+        env:
+          REPORT: ${{ runner.temp }}/upgrade-compatibility-${{ matrix.os }}-${{ matrix.arch }}.log
+        run: |
+          baseline_arg=""
+          if [ -n "$BASELINE_COMMIT" ]; then baseline_arg="$RUNNER_TEMP/baseline-prefix"; fi
+          bash scripts/release-ci-checks.sh upgrade \
+            --candidate-prefix "$RUNNER_TEMP/candidate-prefix" \
+            --baseline-prefix "$baseline_arg" \
+            2>&1 | tee "$REPORT"
+
+      - name: Upload upgrade-compatibility report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: muxlio_${{ needs.resolve.outputs.version }}_${{ matrix.os }}_${{ matrix.arch }}_${{ needs.resolve.outputs.commit }}-upgrade-report
+          path: ${{ runner.temp }}/upgrade-compatibility-${{ matrix.os }}-${{ matrix.arch }}.log
+          if-no-files-found: ignore
+
+  # ── Optional authenticated real-agent acceptance ──────────────────────────
+  # Isolated from the mandatory pipeline: only a maintainer dispatch with
+  # real_agent_acceptance=true, on the dedicated self-hosted runner behind
+  # the client-acceptance environment approval, with the operator-supplied
+  # client manifest secret. This workflow has no pull-request trigger, so
+  # untrusted PR code can never reach it. It is not a publish gate and no
+  # candidate can pass or fail merely because paid APIs or agent CLI
+  # authentication are unavailable.
+  real-agent-acceptance:
+    name: Real-agent acceptance (optional)
+    if: inputs.real_agent_acceptance == true
+    needs: [resolve, build]
+    runs-on: [self-hosted, macOS, muxlio-acceptance]
+    environment: client-acceptance
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      MUXLIO_EXPECTED_COMMIT: ${{ needs.resolve.outputs.commit }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Download macOS arm64 archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: muxlio_${{ needs.resolve.outputs.version }}_darwin_arm64_${{ needs.resolve.outputs.commit }}
+          path: ${{ runner.temp }}/artifact
+
+      - name: Locate macOS arm64 archive
+        id: locate
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/artifact
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: >-
+          bash scripts/release-candidate.sh artifact-path
+          --dir "$ARTIFACT_DIR"
+          --version "$VERSION"
+          --os darwin
+          --arch arm64
+          --commit "$MUXLIO_EXPECTED_COMMIT"
+          --github-output "$GITHUB_OUTPUT"
+
+      - name: Extract candidate archive
+        id: extract
+        env:
+          ARCHIVE: ${{ steps.locate.outputs.archive }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/candidate-prefix"
+          tar xzf "$ARCHIVE" -C "$RUNNER_TEMP/candidate-prefix" --strip-components=1
+          echo "prefix=$RUNNER_TEMP/candidate-prefix" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticated real clients, pinned versions
+        env:
+          MUXLIO_ACCEPTANCE_PREFIX: ${{ steps.extract.outputs.prefix }}
+          MUXLIO_REAL_CLIENTS: ${{ secrets.MUXLIO_REAL_CLIENTS }}
+        run: >-
+          node --test --test-reporter=spec --test-reporter-destination=stdout
+          --test-reporter=junit --test-reporter-destination="$RUNNER_TEMP/real-agent.xml"
+          muxlio-testing/acceptance/real.test.mjs
+
+      - name: Real-agent results (no transcripts)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: muxlio_${{ needs.resolve.outputs.version }}_darwin_arm64_${{ needs.resolve.outputs.commit }}-real-agent-report
+          path: ${{ runner.temp }}/real-agent.xml
+          if-no-files-found: ignore
+
+  # ── Publish gate: validated candidate bundle ──────────────────────────────
+  # Runs only when every mandatory need succeeded. Verifies the candidate
+  # manifest against all four platform archives (a missing platform, a
+  # checksum/manifest mismatch, or any failed check blocks this job and
+  # therefore publication), then uploads the bundle as the candidate
+  # artifact. It creates no tag, release, or formula commit.
+  publish-candidate:
+    name: Publish candidate bundle
+    needs: [resolve, typescript-checks, go-checks, build, release-acceptance, upgrade-compatibility]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      COMMIT: ${{ needs.resolve.outputs.commit }}
+      CANDIDATE_ID: ${{ needs.resolve.outputs.candidate_id }}
+      DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Download candidate manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: muxlio-candidate-${{ needs.resolve.outputs.version }}-${{ needs.resolve.outputs.commit }}-manifest
+          path: ${{ runner.temp }}/candidate
+
+      - name: Download all platform archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: muxlio_${{ needs.resolve.outputs.version }}_*_${{ needs.resolve.outputs.commit }}
+          path: ${{ runner.temp }}/candidate
+          merge-multiple: true
+
+      - name: Download release-acceptance reports
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: muxlio_${{ needs.resolve.outputs.version }}_*_${{ needs.resolve.outputs.commit }}-release-acceptance-report
+          path: ${{ runner.temp }}/candidate/reports
+          merge-multiple: true
+
+      - name: Download upgrade-compatibility reports
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: muxlio_${{ needs.resolve.outputs.version }}_*_${{ needs.resolve.outputs.commit }}-upgrade-report
+          path: ${{ runner.temp }}/candidate/reports
+          merge-multiple: true
+
+      - name: Verify the complete candidate bundle
+        run: >-
+          bash scripts/release-candidate.sh verify-candidate
+          --manifest "$RUNNER_TEMP/candidate/candidate-manifest.json"
+          --artifacts-dir "$RUNNER_TEMP/candidate"
+          --expect-dry-run "$DRY_RUN"
+
+      - name: Assemble candidate bundle
+        run: |
+          bundle="$RUNNER_TEMP/bundle/$CANDIDATE_ID"
+          mkdir -p "$bundle"
+          cp "$RUNNER_TEMP/candidate/candidate-manifest.json" "$bundle/"
+          for platform in darwin_arm64 darwin_amd64 linux_arm64 linux_amd64; do
+            cp "$RUNNER_TEMP/candidate/muxlio_${VERSION}_${platform}.tar.gz" "$bundle/"
+            cp "$RUNNER_TEMP/candidate/muxlio_${VERSION}_${platform}.manifest.json" "$bundle/"
+            cp "$RUNNER_TEMP/candidate/muxlio_${VERSION}_${platform}.tar.gz.sha256" "$bundle/"
+          done
+          if [ -d "$RUNNER_TEMP/candidate/reports" ]; then
+            mkdir -p "$bundle/reports"
+            cp "$RUNNER_TEMP/candidate/reports/"* "$bundle/reports/" 2>/dev/null || true
+          fi
+          ls -la "$bundle"
+
+      - name: Upload validated candidate bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: muxlio-release-candidate-${{ needs.resolve.outputs.version }}-${{ needs.resolve.outputs.commit }}
+          path: ${{ runner.temp }}/bundle/${{ needs.resolve.outputs.candidate_id }}
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Candidate summary
+        run: |
+          {
+            echo "### Candidate bundle ready: $CANDIDATE_ID"
+            echo "Dry run: $DRY_RUN"
+            echo "Download artifact \`muxlio-release-candidate-${VERSION}-${COMMIT}\` from this run to inspect the archives, manifests, checksums, and reports."
+            echo "This workflow created no tag, GitHub release, or formula commit; publication remains a manual maintainer step."
+          } >> "$GITHUB_STEP_SUMMARY"

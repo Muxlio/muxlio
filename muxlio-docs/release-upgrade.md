@@ -91,7 +91,10 @@ baseline. Do not substitute an unpinned branch or silently skip baseline
 coverage. A release must fail compatibility acceptance when neither a verified
 predecessor archive nor the pinned first-release baseline is available. The
 first shipped release should record that SHA alongside its release artifacts;
-until then, no source SHA is implicitly supported as a baseline.
+until then, no source SHA is implicitly supported as a baseline. The
+manual [release-candidate pipeline](release-candidate.md) enforces this:
+its upgrade-compatibility job builds the maintainer-supplied pinned
+baseline commit and fails closed when none is supplied.
 
 ## Homebrew upgrade procedure
 

@@ -18,6 +18,10 @@ version synchronization is required.
 ### Features
 
 - Establish a single validated product release version and a reviewed changelog.
+- Add a manually dispatched, read-only release-candidate pipeline pinned to
+  one reviewed `main` commit (dry-run by default), producing four native
+  platform archives gated on exact-SHA checks, release acceptance, and
+  upgrade compatibility, with no tags, releases, or `main` changes from CI.
 
 ### Fixes
 
