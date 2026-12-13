@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$repo/scripts/version.sh"
 destination="${1:?Usage: scripts/build-release.sh /absolute/output/prefix}"
 case "$destination" in /*) ;; *) echo 'Output prefix must be absolute' >&2; exit 2;; esac
 mode="${2:-runtime}"
 case "$mode" in runtime|package) ;; *) echo 'Expected runtime or package mode' >&2; exit 2;; esac
-version="$(cat "$repo/VERSION")"
-if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.+-]+)?$ ]]; then
-  echo 'Invalid release VERSION' >&2
+version="$(read_product_version "$repo")"
+# A release pipeline may supply its tag via MUXLIO_RELEASE_TAG; when set it
+# must be exactly v<VERSION>. Source installations leave it unset.
+if [[ -n "${MUXLIO_RELEASE_TAG:-}" ]] && ! validate_product_tag "$version" "$MUXLIO_RELEASE_TAG"; then
+  printf 'Release tag %s does not match VERSION %s (expected v%s)\n' "$MUXLIO_RELEASE_TAG" "$version" "$version" >&2
   exit 1
 fi
 

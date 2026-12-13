@@ -2,14 +2,28 @@
 set -euo pipefail
 
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$repo/scripts/version.sh"
 formula="$repo/Formula/muxlio.rb"
-version="${1:?Usage: scripts/release-formula.sh <version> (for example 0.2.1)}"
-version="${version#v}"
-if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+version="${1:?Usage: scripts/release-formula.sh <version> (must match VERSION, without the v prefix)}"
+if [[ "$#" -ne 1 ]]; then
+  echo 'Expected exactly one bare release version' >&2
+  exit 2
+fi
+canonical_version="$(read_product_version "$repo")"
+if ! validate_product_version "$version"; then
   echo "Invalid release version: $version" >&2
   exit 2
 fi
+if [[ "$version" != "$canonical_version" ]]; then
+  printf 'Release version %s does not match VERSION %s\n' "$version" "$canonical_version" >&2
+  exit 2
+fi
 tag="v$version"
+# When MUXLIO_RELEASE_TAG is supplied it must match the created tag exactly.
+if [[ -n "${MUXLIO_RELEASE_TAG:-}" ]] && ! validate_product_tag "$version" "$MUXLIO_RELEASE_TAG"; then
+  printf 'Release tag %s does not match VERSION %s (expected %s)\n' "$MUXLIO_RELEASE_TAG" "$version" "$tag" >&2
+  exit 2
+fi
 workdir="$(mktemp -d)"
 trap 'rm -rf "$workdir"' EXIT
 
