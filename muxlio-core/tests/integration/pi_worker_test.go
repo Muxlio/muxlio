@@ -346,7 +346,7 @@ func testPiSessionAfterRestart(t *testing.T, executor *workers.ScriptExecutor, a
 			t.Fatalf("Pi session worker probe: %+v", readiness)
 		}
 		coordinator := api.NewCoordinator(store)
-		coordinator.Workspaces = registry
+		coordinator.SetWorkspaces(registry)
 		server := httptest.NewServer(api.NewWorkerProtocolHandler(coordinator))
 		workerCtx, cancel := context.WithCancel(ctx)
 		done := make(chan error, 1)

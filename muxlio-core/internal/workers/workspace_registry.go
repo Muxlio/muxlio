@@ -22,7 +22,33 @@ type WorkspaceBinding struct {
 	directoryInfo os.FileInfo
 }
 
+// DefaultWorkspaceID is the reserved workspace identity the server always
+// ensures. An omitted workspaceId at submission resolves to it, so absent
+// and explicit "default" authorize identically. It is the single source of
+// truth for the reserved ID across the coordinator, CLI, and workers.
+const DefaultWorkspaceID = "default"
+
 type WorkspaceRegistry map[string]WorkspaceBinding
+
+// Clone returns an independent copy of the registry: the map and each
+// binding's Aliases slice are copied (the pinned directoryInfo identity is
+// preserved) so the clone can be handed to an executor, a worker config, or
+// a comparison baseline without aliasing the caller's authority. Mutating
+// either registry afterwards never retargets the other. A nil registry
+// clones to nil.
+func (r WorkspaceRegistry) Clone() WorkspaceRegistry {
+	if r == nil {
+		return nil
+	}
+	out := make(WorkspaceRegistry, len(r))
+	for id, binding := range r {
+		if binding.Aliases != nil {
+			binding.Aliases = append([]string(nil), binding.Aliases...)
+		}
+		out[id] = binding
+	}
+	return out
+}
 
 const WorkspaceIdentityLabelPrefix = "muxlio.dev/workspace-id/"
 
@@ -152,8 +178,8 @@ func ApplyAuthorizedWorkspace(req ExecuteRequest, workerID string, registry Work
 	if req.WorkspaceID == "" {
 		// Compatibility for the operator's single-workspace flag. This is
 		// still an exact allowlist; an input cannot select another checkout.
-		if binding, ok := registry["default"]; len(registry) == 1 && ok && fallback != "" && binding.WorkerID == workerID {
-			req.WorkspaceID, req.WorkspaceWorkerID = "default", workerID
+		if binding, ok := registry[DefaultWorkspaceID]; len(registry) == 1 && ok && fallback != "" && binding.WorkerID == workerID {
+			req.WorkspaceID, req.WorkspaceWorkerID = DefaultWorkspaceID, workerID
 		} else {
 			if len(registry) > 0 {
 				return req, fmt.Errorf("workspaceId is required")
@@ -214,9 +240,9 @@ type SharedWorkspaceRegistry struct {
 }
 
 func NewSharedWorkspaceRegistry(bindings WorkspaceRegistry) *SharedWorkspaceRegistry {
-	clone := make(WorkspaceRegistry, len(bindings))
-	for id, binding := range bindings {
-		clone[id] = binding
+	clone := bindings.Clone()
+	if clone == nil {
+		clone = WorkspaceRegistry{}
 	}
 	return &SharedWorkspaceRegistry{bindings: clone}
 }
@@ -224,9 +250,9 @@ func NewSharedWorkspaceRegistry(bindings WorkspaceRegistry) *SharedWorkspaceRegi
 func (s *SharedWorkspaceRegistry) Snapshot() WorkspaceRegistry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	clone := make(WorkspaceRegistry, len(s.bindings))
-	for id, binding := range s.bindings {
-		clone[id] = binding
+	clone := s.bindings.Clone()
+	if clone == nil {
+		clone = WorkspaceRegistry{}
 	}
 	return clone
 }
@@ -246,9 +272,9 @@ func (s *SharedWorkspaceRegistry) LocalBindings(workerID string) (WorkspaceRegis
 // the snapshot does not contain.
 func (s *SharedWorkspaceRegistry) LocalBindingsWithVersion(workerID string) (WorkspaceRegistry, uint64, error) {
 	s.mu.RLock()
-	clone := make(WorkspaceRegistry, len(s.bindings))
-	for id, binding := range s.bindings {
-		clone[id] = binding
+	clone := s.bindings.Clone()
+	if clone == nil {
+		clone = WorkspaceRegistry{}
 	}
 	version := s.version.Load()
 	s.mu.RUnlock()

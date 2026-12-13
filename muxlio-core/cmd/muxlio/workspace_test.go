@@ -21,9 +21,9 @@ import (
 func TestWorkspaceListRemoteJSON(t *testing.T) {
 	store := state.New()
 	coordinator := api.NewCoordinator(store)
-	coordinator.Workspaces = workers.WorkspaceRegistry{
+	coordinator.SetWorkspaces(workers.WorkspaceRegistry{
 		"project": {WorkerID: "node", Path: "/private/remote", Aliases: []string{"alias"}},
-	}
+	})
 	server := httptest.NewServer(api.WithAuth(api.NewRouter(store, &serverRunner{exec: coordinator}), "admin", "worker",
 		api.AccessGrant{Token: "catalog", Permissions: []string{"workspaces:read"}},
 	))

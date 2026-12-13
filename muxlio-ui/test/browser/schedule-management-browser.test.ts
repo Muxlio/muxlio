@@ -365,7 +365,7 @@ test("complete schedule management lifecycle in the browser", async (t) => {
   assert.match(await page.locator("#message").innerText(), /skipped/);
   assert.match(await page.locator("#message").innerText(), /active overlapping run/);
 
-  // 6. Deployment-managed schedule: locked by default, retired workflow digest stays pinned, managedBy preserved on override.
+  // 6. Deployment-managed schedule: locked by default, retired workflow digest stays pinned, managedBy not sent (server preserves the stored owner).
   await page.locator('[data-ops-action="edit-schedule"][data-id="managed-sched"]').click();
   await dialog.waitFor();
   assert.match(await dialog.innerText(), /Managed by deployment "prod-deployment"/);
@@ -379,7 +379,7 @@ test("complete schedule management lifecycle in the browser", async (t) => {
   await dialog.waitFor({ state: "detached" });
   const managedPatch = recordedCalls.find((c) => c.method === "PATCH" && c.path === "/v1/schedules/managed-sched");
   assert.ok(managedPatch);
-  assert.equal(JSON.parse(managedPatch.body).managedBy, "prod-deployment");
+  assert.equal(JSON.parse(managedPatch.body).managedBy, undefined);
   assert.equal(JSON.parse(managedPatch.body).workflowDigest, retiredDigest);
 
   // 7. Archive schedule and verify it remains inspectable read-only.

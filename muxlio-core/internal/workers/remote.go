@@ -355,7 +355,7 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		}
 	}
 	if len(cfg.Workspaces) == 0 && cfg.Workspace != "" {
-		cfg.Workspaces = WorkspaceRegistry{"default": {WorkerID: cfg.WorkerID, Path: cfg.Workspace}}
+		cfg.Workspaces = WorkspaceRegistry{DefaultWorkspaceID: {WorkerID: cfg.WorkerID, Path: cfg.Workspace}}
 	}
 	var localBindings WorkspaceRegistry
 	var initialWorkspaceVersion uint64
@@ -384,7 +384,9 @@ func RunRemoteWorker(ctx context.Context, cfg RemoteWorkerConfig, executor Execu
 		if cfg.SharedWorkspaces != nil {
 			return cfg.SharedWorkspaces.Snapshot()
 		}
-		return cfg.Workspaces
+		// Clone so an attempt executor never aliases (and cannot be
+		// retargeted through) the worker config's registry.
+		return cfg.Workspaces.Clone()
 	}
 	// Attempt runners must own sessions and workspaces as this worker.
 	bind := func(e Executor) Executor {

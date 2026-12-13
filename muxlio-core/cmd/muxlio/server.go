@@ -510,7 +510,7 @@ func (r *serverRunner) scheduleLaunchAuthority(d schedule.Definition, rawPlan []
 	// omission mean an empty sandbox instead.
 	ws := d.WorkspaceID
 	if ws == "" && !envPermitsEmpty && planNeedsHostWorkspace(&selected) {
-		if canon, err := r.ResolveRunWorkspaceID("default"); err == nil {
+		if canon, err := r.ResolveRunWorkspaceID(workers.DefaultWorkspaceID); err == nil {
 			ws = canon
 		}
 	}
@@ -814,44 +814,45 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 	defer stopWorker()
 	coordinator.Context = execCtx
 	var rawConfigCopy *serviceConfig
+	var baseWorkspaces workers.WorkspaceRegistry
 	if config != nil {
 		cp := cloneServiceConfig(*config)
 		rawConfigCopy = &cp
-		coordinator.Workspaces = config.Workspaces
+		baseWorkspaces = config.Workspaces
 	} else if ws := os.Getenv("MUXLIO_WORKSPACE"); ws != "" {
-		coordinator.Workspaces = workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: ws}}
+		baseWorkspaces = workers.WorkspaceRegistry{workers.DefaultWorkspaceID: {WorkerID: "local", Path: ws}}
 	}
 	// Ensure the reserved "default" workspace exists. An operator-configured
 	// default (explicit workspaces.default entry, the legacy "workspace" key
 	// migrated at load, or MUXLIO_WORKSPACE) is honored as-is; only when no
 	// default is configured do we inject the well-known temporary path.
 	// The reserved workspace cannot be removed at runtime either way.
-	if coordinator.Workspaces == nil {
-		coordinator.Workspaces = workers.WorkspaceRegistry{}
+	if baseWorkspaces == nil {
+		baseWorkspaces = workers.WorkspaceRegistry{}
 	}
-	if _, configured := coordinator.Workspaces[defaultWorkspaceID]; !configured {
+	if _, configured := baseWorkspaces[workers.DefaultWorkspaceID]; !configured {
 		wsPath := defaultWorkspacePath()
 		if err := os.MkdirAll(wsPath, 0o700); err != nil {
 			fmt.Fprintf(os.Stderr, "error: could not create default workspace directory %s: %v\n", wsPath, err)
 			return 2
 		}
-		coordinator.Workspaces[defaultWorkspaceID] = workers.WorkspaceBinding{WorkerID: "local", Path: wsPath}
+		baseWorkspaces[workers.DefaultWorkspaceID] = workers.WorkspaceBinding{WorkerID: "local", Path: wsPath}
 	}
 	// Pin local authority once at startup. A configured symlink must never
 	// retarget an existing identity when the next client submits a run.
-	localBindings, err := coordinator.Workspaces.LocalBindings("local")
+	localBindings, err := baseWorkspaces.LocalBindings("local")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: workspace configuration: %v\n", err)
 		return 2
 	}
 	pinnedBindings := workers.WorkspaceRegistry{}
-	for id, binding := range coordinator.Workspaces {
+	for id, binding := range baseWorkspaces {
 		pinnedBindings[id] = binding
 	}
 	for id, binding := range localBindings {
 		pinnedBindings[id] = binding
 	}
-	coordinator.Workspaces = pinnedBindings
+	coordinator.SetWorkspaces(pinnedBindings)
 	if config != nil {
 		config.Workspaces = pinnedBindings
 		coordinator.EnvironmentProfiles = config.EnvironmentProfiles
@@ -1034,7 +1035,7 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 		GrantsCount:     len(grants),
 		TLSCert:         tlsCert,
 		TLSKey:          tlsKey,
-		Workspaces:      coordinator.Workspaces,
+		Workspaces:      coordinator.WorkspaceRegistrySnapshot(),
 		Store:           store,
 	})
 	servers, err := startCoordinatorServers(handler, addr, tlsCert, tlsKey)
@@ -1150,7 +1151,12 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 	if config != nil {
 		executor := workers.NewScriptExecutor(config.Adapters, filepath.Join(dataDir, "work"))
 		executor.Context = context.Background()
-		executor.Workspaces = config.Workspaces
+		// Clone so the in-process executor owns its registry. Sharing
+		// config.Workspaces would let any later in-place config mutation
+		// (e.g. a catalog reload) silently retarget — and race with —
+		// the executor's execution-time authorization reads. Live
+		// catalog changes reach attempts via SharedWorkspaces instead.
+		executor.Workspaces = config.Workspaces.Clone()
 		executor.AgentHome = config.AgentHome
 		executor.Executors = config.Executors
 		executor.WorkerEnv = config.WorkerEnv
@@ -1185,7 +1191,7 @@ func serve(dataDir, addr string, jsonOut bool, config *serviceConfig) int {
 				if workerCtx.Err() != nil || admissionCtx.Err() != nil {
 					return
 				}
-				err := workers.RunRemoteWorker(workerCtx, workers.RemoteWorkerConfig{CoordinatorURL: workerURL, WorkerID: "local", Labels: isolationLabels, Capacity: config.WorkerCapacity, CapacityLimit: func() int { return config.WorkerCapacity }, Capabilities: caps, Token: workerToken, RequireDurableReceipts: true, ReceiptHealth: runner.health, OnRegistered: func() { runner.health.RecordSuccess("local_worker", nil) }, WorkBase: filepath.Join(dataDir, "work"), Workspaces: config.Workspaces, SharedWorkspaces: runner.localWorkspaces, ShutdownGracePeriod: drainDeadline, ForceStop: forceWorker}, executor)
+				err := workers.RunRemoteWorker(workerCtx, workers.RemoteWorkerConfig{CoordinatorURL: workerURL, WorkerID: "local", Labels: isolationLabels, Capacity: config.WorkerCapacity, CapacityLimit: func() int { return config.WorkerCapacity }, Capabilities: caps, Token: workerToken, RequireDurableReceipts: true, ReceiptHealth: runner.health, OnRegistered: func() { runner.health.RecordSuccess("local_worker", nil) }, WorkBase: filepath.Join(dataDir, "work"), Workspaces: config.Workspaces.Clone(), SharedWorkspaces: runner.localWorkspaces, ShutdownGracePeriod: drainDeadline, ForceStop: forceWorker}, executor)
 				if err == nil || workerCtx.Err() != nil || admissionCtx.Err() != nil {
 					workerUnsafe = workerUnsafe || errors.Is(err, workers.ErrUndurableCompletion)
 					return
@@ -1471,7 +1477,10 @@ func (r *serverRunner) syncWorkspaceBaselines() {
 		return
 	}
 	if r.restartBaseline != nil {
-		r.restartBaseline.Workspaces = loaded.Workspaces
+		// Clone: the same freshly loaded map is handed to the runtime
+		// config inspector below, and neither baseline may alias (or be
+		// mutated through) the other's registry.
+		r.restartBaseline.Workspaces = loaded.Workspaces.Clone()
 	}
 	if r.runtimeConfig != nil {
 		r.runtimeConfig.syncWorkspaces(loaded.Workspaces)
@@ -1508,10 +1517,10 @@ func (r *serverRunner) AddWorkspace(req api.WorkspaceCreateRequest) (api.Workspa
 			return api.WorkspaceCatalogEntry{}, err
 		}
 	}
-	if req.ID == defaultWorkspaceID {
+	if req.ID == workers.DefaultWorkspaceID {
 		tempCanonical, terr := workers.CanonicalWorkspace(defaultWorkspacePath())
 		if workerID != "local" || terr != nil || canonicalNew != tempCanonical {
-			return api.WorkspaceCatalogEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeWorkspaceConflict, Message: fmt.Sprintf("workspace %q is reserved for the local temp directory", defaultWorkspaceID)}
+			return api.WorkspaceCatalogEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeWorkspaceConflict, Message: fmt.Sprintf("workspace %q is reserved for the local temp directory", workers.DefaultWorkspaceID)}
 		}
 	}
 	if workerID == "local" {
@@ -1543,7 +1552,7 @@ func (r *serverRunner) AddWorkspace(req api.WorkspaceCreateRequest) (api.Workspa
 			if name != req.ID {
 				return api.WorkspaceCatalogEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeWorkspaceConflict, Message: fmt.Sprintf("workspace identity %q is already in use", name)}
 			}
-			if req.ID != defaultWorkspaceID {
+			if req.ID != workers.DefaultWorkspaceID {
 				// Already exists in the effective registry (possibly only
 				// dynamically bound): a duplicate, not a silent overwrite.
 				return api.WorkspaceCatalogEntry{}, api.WorkspaceHTTPError{Status: http.StatusConflict, Code: api.CodeWorkspaceConflict, Message: fmt.Sprintf("workspace %q already exists", req.ID)}

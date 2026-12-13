@@ -135,7 +135,7 @@ func TestRegisteredSubmissionAuthenticatedReusableAndPersistent(t *testing.T) {
 	workspace := t.TempDir()
 	newRunner := func() *serverRunner {
 		c := api.NewCoordinator(st)
-		c.Workspaces = workers.WorkspaceRegistry{"project": {WorkerID: "local", Path: workspace, Aliases: []string{"alias"}}, "other": {WorkerID: "local", Path: workspace}}
+		c.SetWorkspaces(workers.WorkspaceRegistry{"project": {WorkerID: "local", Path: workspace, Aliases: []string{"alias"}}, "other": {WorkerID: "local", Path: workspace}})
 		return &serverRunner{store: st, exec: c, ctx: context.Background(), engines: map[string]*plan.Engine{}, workers: map[string]chan struct{}{}}
 	}
 	runner := newRunner()
@@ -266,7 +266,7 @@ func TestRegisteredSubmissionCannotOverridePlanWorkspace(t *testing.T) {
 	}
 	defer st.Close()
 	c := api.NewCoordinator(st)
-	c.Workspaces = workers.WorkspaceRegistry{"first": {WorkerID: "local", Path: t.TempDir(), Aliases: []string{"alias"}}, "second": {WorkerID: "local", Path: t.TempDir()}}
+	c.SetWorkspaces(workers.WorkspaceRegistry{"first": {WorkerID: "local", Path: t.TempDir(), Aliases: []string{"alias"}}, "second": {WorkerID: "local", Path: t.TempDir()}})
 	runner := &serverRunner{store: st, exec: c, ctx: context.Background(), engines: map[string]*plan.Engine{}, workers: map[string]chan struct{}{}}
 	var p plan.Plan
 	if err := json.Unmarshal([]byte(`{"irVersion":"1.0","name":"fixed","workspaceId":"alias","root":"root","subgraphs":{"root":{"nodes":[]}}}`), &p); err != nil {

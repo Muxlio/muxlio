@@ -123,7 +123,7 @@ func TestIdempotentSubmissionWorkspaceAuthorization(t *testing.T) {
 	}
 	defer st.Close()
 	c := api.NewCoordinator(st)
-	c.Workspaces = workers.WorkspaceRegistry{"first": {WorkerID: "local", Path: t.TempDir(), Aliases: []string{"alias"}}, "second": {WorkerID: "local", Path: t.TempDir()}}
+	c.SetWorkspaces(workers.WorkspaceRegistry{"first": {WorkerID: "local", Path: t.TempDir(), Aliases: []string{"alias"}}, "second": {WorkerID: "local", Path: t.TempDir()}})
 	runner := &serverRunner{store: st, exec: c, ctx: context.Background(), engines: map[string]*plan.Engine{}, workers: map[string]chan struct{}{}}
 	p := func() *plan.Plan {
 		var p plan.Plan
@@ -132,7 +132,7 @@ func TestIdempotentSubmissionWorkspaceAuthorization(t *testing.T) {
 		}
 		return &p
 	}
-	for _, workspace := range []string{"unknown", c.Workspaces["first"].Path} {
+	for _, workspace := range []string{"unknown", c.WorkspaceRegistrySnapshot()["first"].Path} {
 		if _, _, err := runner.CreateIdempotentRun(p(), json.RawMessage(`{}`), workspace, "key"); err == nil {
 			t.Fatalf("unauthorized selector %s accepted", workspace)
 		}
@@ -157,7 +157,7 @@ func TestIdempotentSubmissionWorkspaceAuthorization(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.Replace(submissionPlan, `,"workspaceMode":"empty"`, "", 1)), &workspacePlan); err != nil {
 		t.Fatal(err)
 	}
-	input, _ := json.Marshal(map[string]string{"workspace": c.Workspaces["second"].Path})
+	input, _ := json.Marshal(map[string]string{"workspace": c.WorkspaceRegistrySnapshot()["second"].Path})
 	if _, _, err := runner.CreateIdempotentRun(&workspacePlan, input, "first", "outside"); err == nil {
 		t.Fatal("input escaped authorized workspace")
 	}

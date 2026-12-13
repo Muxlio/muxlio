@@ -147,9 +147,9 @@ console.log(JSON.stringify(compiled.plan));`)
 			}
 			defer store.Close()
 			coordinator := api.NewCoordinator(store)
-			coordinator.Workspaces = workers.WorkspaceRegistry{
+			coordinator.SetWorkspaces(workers.WorkspaceRegistry{
 				"default": {WorkerID: "command-worker", Path: workspace},
-			}
+			})
 			p.WorkspaceID = "default"
 			if _, err := p.ComputeDigest(); err != nil {
 				t.Fatal(err)

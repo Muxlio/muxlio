@@ -19,10 +19,10 @@ type workspaceCatalogRunner struct {
 func TestRemoteMCPListWorkspaces(t *testing.T) {
 	store := state.New()
 	coordinator := api.NewCoordinator(store)
-	coordinator.Workspaces = workers.WorkspaceRegistry{
+	coordinator.SetWorkspaces(workers.WorkspaceRegistry{
 		"first":   {WorkerID: "local", Path: "/private/first"},
 		"project": {WorkerID: "node", Path: "/private/project", Aliases: []string{"alias"}},
-	}
+	})
 	upstream := newTestServer(t, api.WithAuth(api.NewRouter(store, workspaceCatalogRunner{Coordinator: coordinator}), "admin", "worker",
 		api.AccessGrant{Token: "catalog", Permissions: []string{"workspaces:read"}},
 		api.AccessGrant{Token: "submitter", Permissions: []string{"submit"}},

@@ -50,7 +50,7 @@ func readWorkspaceCatalog(t *testing.T, handler http.Handler, query string) Work
 func TestWorkspaceCatalogAuthorization(t *testing.T) {
 	store := state.New()
 	coordinator := NewCoordinator(store)
-	coordinator.Workspaces = workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: "/private/legacy"}}
+	coordinator.workspaces = workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: "/private/legacy"}}
 	router := NewRouter(store, workspaceCatalogRunner{Coordinator: coordinator})
 	handler := WithAuth(router, "admin", "worker",
 		AccessGrant{Token: "catalog", Permissions: []string{"workspaces:read"}},
@@ -199,7 +199,7 @@ func TestWorkspaceCatalogEmptyAndLegacy(t *testing.T) {
 	if page := readWorkspaceCatalog(t, handler, "?limit=201"); len(page.Workspaces) != 0 || page.Limit != 50 || page.HasMore {
 		t.Fatalf("empty catalog: %+v", page)
 	}
-	coordinator.Workspaces = workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: "/private/legacy"}}
+	coordinator.workspaces = workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: "/private/legacy"}}
 	page := readWorkspaceCatalog(t, handler, "")
 	if len(page.Workspaces) != 1 || page.Workspaces[0].WorkspaceID != "default" || page.Workspaces[0].WorkerID != "local" ||
 		page.Workspaces[0].Status != "configured" || page.Workspaces[0].OwnerConnected || page.Workspaces[0].DigestConfigured {
@@ -224,7 +224,7 @@ func TestWorkspaceCatalogObservationAndRecovery(t *testing.T) {
 		"draining": {WorkerID: "draining", Path: "/private/draining"},
 	}
 	coordinator := NewCoordinator(store)
-	coordinator.Workspaces = registry
+	coordinator.workspaces = registry
 	handler := WithAuth(NewRouter(store, workspaceCatalogRunner{Coordinator: coordinator}), "admin", "")
 
 	if page := readWorkspaceCatalog(t, handler, ""); len(page.Workspaces) != len(registry) || page.Workspaces[3].Status != "owner_offline" {
@@ -280,7 +280,7 @@ func TestWorkspaceCatalogObservationAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	coordinator = NewCoordinator(store)
-	coordinator.Workspaces = registry
+	coordinator.workspaces = registry
 	handler = WithAuth(NewRouter(store, workspaceCatalogRunner{Coordinator: coordinator}), "admin", "")
 	if got := readWorkspaceCatalog(t, handler, "").Workspaces; !reflect.DeepEqual(got, want) {
 		t.Fatalf("reopened catalog changed observations: %+v", got)
@@ -315,7 +315,7 @@ func TestWorkspaceCatalogBoundsAliasHeavyPages(t *testing.T) {
 	store := state.New()
 	coordinator := NewCoordinator(store)
 	alias := strings.Repeat("a", workspaceCatalogRecordBudget*3/4)
-	coordinator.Workspaces = workers.WorkspaceRegistry{
+	coordinator.workspaces = workers.WorkspaceRegistry{
 		"a": {WorkerID: "local", Path: "/private/a", Aliases: []string{alias + "a"}},
 		"b": {WorkerID: "local", Path: "/private/b", Aliases: []string{alias, alias + "b"}},
 		"c": {WorkerID: "local", Path: "/private/c", Aliases: []string{alias + "c"}},

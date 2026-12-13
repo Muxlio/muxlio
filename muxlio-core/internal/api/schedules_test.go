@@ -284,3 +284,114 @@ func TestScheduleLifecycleAndPreviewAPI(t *testing.T) {
 	request(http.MethodPatch, "/v1/schedules/lifecycle-sched", []byte(`{"expectedRevision":5,"overlap":"allow"}`), http.StatusConflict)
 	request(http.MethodPost, "/v1/schedules/lifecycle-sched/pause", []byte(`{"expectedRevision":5}`), http.StatusConflict)
 }
+
+// TestSchedulePatchMissedFireEffectiveDigestAndOwnership pins three PATCH
+// contracts: an explicit empty missedFirePolicy is rejected (omission is
+// not), a digest-only PATCH detaches workflowId without retaining the
+// stale effectivePlanDigest, and a client-supplied managedBy is stripped
+// (the stored deployment owner is preserved).
+func TestSchedulePatchMissedFireEffectiveDigestAndOwnership(t *testing.T) {
+	s, err := sqlite.Open(filepath.Join(t.TempDir(), "coordinator.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	router := NewRouter(s, nil)
+	request := func(method, path string, body []byte, status int) []byte {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(method, path, bytes.NewReader(body)))
+		if rec.Code != status {
+			t.Fatalf("%s %s: %d %s", method, path, rec.Code, rec.Body.String())
+		}
+		return rec.Body.Bytes()
+	}
+	mkPlan := func(name string) (string, []byte) {
+		p := &plan.Plan{
+			Name:      name,
+			IRVersion: "1.0",
+			Root:      "root",
+			Subgraphs: map[string]plan.Subgraph{
+				"root": {Nodes: []plan.Node{{ID: "task", Kind: plan.KindExecute, Executor: "test/task"}}},
+			},
+		}
+		digest, err := p.ComputeDigest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(p)
+		request(http.MethodPost, "/v1/workflow-versions", raw, http.StatusCreated)
+		return digest, raw
+	}
+	digest1, _ := mkPlan("patch-flow-v1")
+	digest2, _ := mkPlan("patch-flow-v2")
+
+	// Stored schedule pins a named workflow at v1, carries the matching
+	// effective digest, and is deployment-managed.
+	def := schedule.Definition{
+		ID:                  "patch-sched",
+		ManagedBy:           "deploy-a",
+		WorkflowID:          "example",
+		WorkflowDigest:      digest1,
+		EffectivePlanDigest: digest1,
+		Input:               json.RawMessage(`{}`),
+		Kind:                "cron",
+		StartAt:             time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		Cron:                "0 * * * *",
+		Timezone:            "UTC",
+		Overlap:             "skip",
+		MaxCatchUp:          1,
+	}
+	if err := s.CreateSchedule(def); err != nil {
+		t.Fatal(err)
+	}
+	get := func() schedule.Schedule {
+		t.Helper()
+		var got schedule.Schedule
+		if err := json.Unmarshal(request(http.MethodGet, "/v1/schedules/patch-sched", nil, http.StatusOK), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := get(); got.Revision != 1 || got.WorkflowID != "example" || got.EffectivePlanDigest != digest1 {
+		t.Fatalf("unexpected stored schedule: %+v", got)
+	}
+
+	// An explicit empty (or bogus) missedFirePolicy on PATCH is rejected
+	// and leaves the schedule untouched; omission below remains allowed.
+	request(http.MethodPatch, "/v1/schedules/patch-sched", []byte(`{"expectedRevision":1,"missedFirePolicy":""}`), http.StatusBadRequest)
+	request(http.MethodPatch, "/v1/schedules/patch-sched", []byte(`{"expectedRevision":1,"missedFirePolicy":"bogus"}`), http.StatusBadRequest)
+	if got := get(); got.Revision != 1 {
+		t.Fatalf("rejected PATCH must not bump revision, got %+v", got)
+	}
+
+	// Digest-only PATCH: detaches the named workflow, drops the stale
+	// effective digest (even though the client echoes the old one), and
+	// strips the client-supplied managedBy.
+	patchedRaw := request(http.MethodPatch, "/v1/schedules/patch-sched",
+		[]byte(`{"expectedRevision":1,"workflowDigest":"`+digest2+`","effectivePlanDigest":"`+digest1+`","managedBy":"evil"}`), http.StatusOK)
+	var patched schedule.Schedule
+	if err := json.Unmarshal(patchedRaw, &patched); err != nil {
+		t.Fatal(err)
+	}
+	if patched.WorkflowID != "" || patched.WorkflowDigest != digest2 || patched.EffectivePlanDigest != digest2 || patched.ManagedBy != "deploy-a" || patched.Revision != 2 {
+		t.Fatalf("digest-only PATCH = %+v, want workflowId cleared, digests at v2, owner preserved, revision 2", patched)
+	}
+	if got := get(); got.WorkflowID != "" || got.EffectivePlanDigest != digest2 || got.ManagedBy != "deploy-a" {
+		t.Fatalf("persisted schedule after digest-only PATCH = %+v", got)
+	}
+
+	// Omission of missedFirePolicy remains allowed, as does an explicit
+	// valid policy.
+	request(http.MethodPatch, "/v1/schedules/patch-sched", []byte(`{"expectedRevision":2,"cron":"30 * * * *"}`), http.StatusOK)
+	request(http.MethodPatch, "/v1/schedules/patch-sched", []byte(`{"expectedRevision":3,"missedFirePolicy":"catch_up"}`), http.StatusOK)
+
+	// Pause/resume apply the same explicit-empty rejection.
+	request(http.MethodPost, "/v1/schedules/patch-sched/pause", []byte(`{"expectedRevision":4,"missedFirePolicy":""}`), http.StatusBadRequest)
+	request(http.MethodPost, "/v1/schedules/patch-sched/pause", []byte(`{"expectedRevision":4}`), http.StatusOK)
+	request(http.MethodPost, "/v1/schedules/patch-sched/resume", []byte(`{"expectedRevision":5,"missedFirePolicy":""}`), http.StatusBadRequest)
+	resumed := request(http.MethodPost, "/v1/schedules/patch-sched/resume", []byte(`{"expectedRevision":5,"missedFirePolicy":"skip"}`), http.StatusOK)
+	if !bytes.Contains(resumed, []byte(`"revision":6`)) {
+		t.Fatalf("unexpected resume response: %s", resumed)
+	}
+}

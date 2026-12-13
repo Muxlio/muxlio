@@ -47,8 +47,12 @@ type ScriptExecutor struct {
 	sessionInstance string
 	adapterDir      string
 	workBase        string
-	Workspaces      WorkspaceRegistry
-	Workspace       string
+	// Workspaces is owned by this executor: assign a Clone() of any
+	// shared registry, never a map another component may mutate or
+	// re-sync. It is read on every execution (authorization + trusted
+	// executable checks), concurrently with other attempts.
+	Workspaces WorkspaceRegistry
+	Workspace  string
 	// AgentHome sets HOME for native executor processes. Isolated processes
 	// always keep their scratch HOME.
 	AgentHome string
@@ -84,9 +88,13 @@ func NewScriptExecutor(adapterDir, workBase string) *ScriptExecutor {
 }
 
 // NewAttempt returns a runner with independent lifecycle settings. Operator
-// configuration is immutable for the lifetime of a worker.
+// configuration is immutable for the lifetime of a worker, but the attempt
+// still owns its workspace registry: the shallow struct copy would otherwise
+// share the template's map, so a later writer on either side could retarget
+// (or race with) the other's execution-time authorization reads.
 func (s *ScriptExecutor) NewAttempt() Executor {
 	clone := *s
+	clone.Workspaces = s.Workspaces.Clone()
 	return &clone
 }
 

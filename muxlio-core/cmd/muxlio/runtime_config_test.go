@@ -226,6 +226,135 @@ func TestRuntimeConfigStandaloneMode(t *testing.T) {
 	}
 }
 
+// TestLoadServiceConfigWithMetaWorkspaceEnvOverride pins that
+// MUXLIO_WORKSPACE is applied to the reserved default workspace at load
+// (taking precedence over a file-configured default), recorded in the
+// env-override metadata, and seen identically by the inspector's
+// candidate reload so no false unapplied-change diff is reported.
+func TestLoadServiceConfigWithMetaWorkspaceEnvOverride(t *testing.T) {
+	root := t.TempDir()
+	runtimeDir := filepath.Join(root, "runtime")
+	adaptersDir := filepath.Join(root, "adapters")
+	uiDir := filepath.Join(root, "ui")
+	fileWS := filepath.Join(root, "file-ws")
+	envWS := filepath.Join(root, "env-ws")
+	otherWS := filepath.Join(root, "other-ws")
+	for _, d := range []string{runtimeDir, adaptersDir, uiDir, fileWS, envWS, otherWS} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, envVar := range []string{"MUXLIO_HOME", "MUXLIO_ADDR", "MUXLIO_ADAPTERS", "MUXLIO_UI", "MUXLIO_TLS_CERT", "MUXLIO_TLS_KEY", "MUXLIO_CAPABILITIES", "MUXLIO_TOKEN", "MUXLIO_WORKER_TOKEN", "MUXLIO_CONFIG"} {
+		t.Setenv(envVar, "")
+	}
+	t.Setenv("MUXLIO_WORKSPACE", envWS)
+
+	cfg := serviceConfig{
+		RuntimeDir:     runtimeDir,
+		Addr:           "127.0.0.1:7600",
+		Adapters:       adaptersDir,
+		UI:             uiDir,
+		Workspaces:     workers.WorkspaceRegistry{workers.DefaultWorkspaceID: {WorkerID: "local", Path: fileWS}, "other": {WorkerID: "local", Path: otherWS}},
+		Capabilities:   []string{"codex"},
+		WorkerCapacity: 1,
+	}
+	configPath := filepath.Join(root, "config.json")
+	rawCfg, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, rawCfg, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, meta, err := loadServiceConfigWithMeta(configPath)
+	if err != nil {
+		t.Fatalf("loadServiceConfigWithMeta: %v", err)
+	}
+	if got := loaded.Workspaces[workers.DefaultWorkspaceID]; got.Path != envWS || got.WorkerID != "local" {
+		t.Fatalf("MUXLIO_WORKSPACE must override the file default, got %+v", got)
+	}
+	if got := loaded.Workspaces["other"]; got.Path != otherWS {
+		t.Fatalf("non-default file workspaces must be preserved, got %+v", got)
+	}
+	if meta.FieldProvenance["workspaces"] != "env:MUXLIO_WORKSPACE" {
+		t.Fatalf("workspaces provenance = %q, want env:MUXLIO_WORKSPACE (%v)", meta.FieldProvenance["workspaces"], meta.FieldProvenance)
+	}
+	foundOverride := false
+	for _, override := range meta.EnvOverrides {
+		if override.EnvVar == "MUXLIO_WORKSPACE" && override.Field == "workspaces" && override.Applied {
+			foundOverride = true
+		}
+	}
+	if !foundOverride {
+		t.Fatalf("MUXLIO_WORKSPACE missing from env overrides: %+v", meta.EnvOverrides)
+	}
+
+	rawCopy := cloneServiceConfig(loaded)
+	inspector := newRuntimeConfigInspector(runtimeConfigInit{
+		StartedAt:       time.Now().UTC(),
+		ServiceVersion:  "0.2.0-test",
+		DeploymentMode:  "service",
+		DataDir:         runtimeDir,
+		Addr:            loaded.Addr,
+		RawConfig:       &rawCopy,
+		EffectiveConfig: &loaded,
+	})
+	snap := inspector.inspect(context.Background())
+	if snap.Comparison.Status != "in_sync" || snap.Comparison.UnappliedChanges {
+		t.Fatalf("workspace env override must not report a false diff, got %+v", snap.Comparison)
+	}
+	if snap.Source.FieldProvenance["workspaces"] != "env:MUXLIO_WORKSPACE" {
+		t.Fatalf("snapshot workspaces provenance = %q, want env:MUXLIO_WORKSPACE", snap.Source.FieldProvenance["workspaces"])
+	}
+
+	// With no file workspaces at all, the env var alone supplies the
+	// reserved default (so service-start validation sees a workspace).
+	cfg.Workspaces = nil
+	rawCfg, err = json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, rawCfg, 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _, err = loadServiceConfigWithMeta(configPath)
+	if err != nil {
+		t.Fatalf("loadServiceConfigWithMeta (env only): %v", err)
+	}
+	if len(loaded.Workspaces) != 1 || loaded.Workspaces[workers.DefaultWorkspaceID].Path != envWS {
+		t.Fatalf("env-only workspaces = %+v, want single default at %s", loaded.Workspaces, envWS)
+	}
+}
+
+func TestStandaloneEnvOverridesIncludeWorkspaceAdaptersUI(t *testing.T) {
+	t.Setenv("MUXLIO_WORKSPACE", "/tmp/muxlio-ws")
+	t.Setenv("MUXLIO_ADAPTERS", "/tmp/muxlio-adapters")
+	t.Setenv("MUXLIO_UI", "/tmp/muxlio-ui")
+
+	want := map[string]string{
+		"MUXLIO_WORKSPACE": "workspaces",
+		"MUXLIO_ADAPTERS":  "adaptersDir",
+		"MUXLIO_UI":        "uiDir",
+	}
+	overrides := detectStandaloneEnvOverrides()
+	for envVar, field := range want {
+		found := false
+		for _, override := range overrides {
+			if override.EnvVar == envVar && override.Field == field && override.Applied {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s (%s) missing from standalone env overrides: %+v", envVar, field, overrides)
+		}
+	}
+	prov := standaloneFieldProvenance(api.RuntimeConfigEffective{})
+	if prov["workspaces"] != "env:MUXLIO_WORKSPACE" || prov["adaptersDir"] != "env:MUXLIO_ADAPTERS" || prov["uiDir"] != "env:MUXLIO_UI" {
+		t.Fatalf("standalone provenance missing workspace/adapters/ui env sources: %v", prov)
+	}
+}
+
 // TestSyncWorkspacesPreservesInjectedDefault pins that re-syncing the
 // inspector baselines from the rewritten config file does not drop the
 // reserved default when the file has no default entry (it exists only in
@@ -239,9 +368,20 @@ func TestSyncWorkspacesPreservesInjectedDefault(t *testing.T) {
 			{WorkspaceID: "removed", WorkerID: "local", Path: "/tmp/removed"},
 		}},
 	}
-	ins.syncWorkspaces(workers.WorkspaceRegistry{
+	synced := workers.WorkspaceRegistry{
 		"added": {WorkerID: "local", Path: "/tmp/added"},
-	})
+	}
+	ins.syncWorkspaces(synced)
+	// The inspector owns its baseline: mutating the caller's registry
+	// after sync must not retarget it.
+	synced["added"] = workers.WorkspaceBinding{WorkerID: "local", Path: "/tmp/elsewhere"}
+	synced["injected"] = workers.WorkspaceBinding{WorkerID: "local", Path: "/tmp/injected"}
+	if got := ins.rawConfig.Workspaces["added"]; got.Path != "/tmp/added" {
+		t.Fatalf("caller mutation leaked into inspector baseline: %+v", got)
+	}
+	if _, ok := ins.rawConfig.Workspaces["injected"]; ok {
+		t.Fatalf("caller-injected workspace leaked into inspector baseline: %v", ins.rawConfig.Workspaces)
+	}
 	got := map[string]string{}
 	for _, ws := range ins.effective.Workspaces {
 		got[ws.WorkspaceID] = ws.Path

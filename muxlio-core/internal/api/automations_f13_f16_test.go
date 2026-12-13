@@ -448,7 +448,7 @@ func TestF14AutomationLaunchContextWorkspaceDerivationAndBackpressure(t *testing
 	}
 
 	coord := NewCoordinator(s)
-	coord.Workspaces = workers.WorkspaceRegistry{
+	coord.workspaces = workers.WorkspaceRegistry{
 		"ws-alpha": {WorkerID: "w-1", Path: wsAlphaDir},
 		"ws-beta":  {WorkerID: "w-1", Path: wsBetaDir},
 	}

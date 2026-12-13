@@ -129,7 +129,7 @@ func TestAnyAgentQueuedRecoveryHonorsOriginalExpiry(t *testing.T) {
 				req.Session = &contract.SessionRequest{Mode: "create"}
 			}
 			if mode == "remote-workspace" {
-				c.Workspaces = workers.WorkspaceRegistry{"project": {WorkerID: "offline", Path: "/offline/project"}}
+				c.workspaces = workers.WorkspaceRegistry{"project": {WorkerID: "offline", Path: "/offline/project"}}
 				req.WorkspaceID, req.WorkspaceWorkerID, req.WorkspaceMode = "project", "offline", "snapshot"
 			}
 			req = enqueueRecoverableAny(t, c, time.Now().Add(-time.Second), req)

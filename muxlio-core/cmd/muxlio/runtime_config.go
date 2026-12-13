@@ -61,15 +61,17 @@ func (ins *runtimeConfigInspector) syncWorkspaces(reg workers.WorkspaceRegistry)
 	if !ins.hasConfig {
 		return
 	}
-	ins.rawConfig.Workspaces = reg
+	// Clone at the ownership boundary: callers (e.g. the restart-baseline
+	// re-sync) may retain or share the passed registry.
+	ins.rawConfig.Workspaces = reg.Clone()
 	// Keep the effective projection in step so the inspector's workspace
 	// list does not go stale after live adds/removes. The file registry may
 	// lack the reserved default (injected/pinned only in the effective
 	// config at startup), so preserve that entry instead of dropping it.
 	projected := projectWorkspaces(reg)
-	if _, hasDefault := reg["default"]; !hasDefault {
+	if _, hasDefault := reg[workers.DefaultWorkspaceID]; !hasDefault {
 		for _, ws := range ins.effective.Workspaces {
-			if ws.WorkspaceID == "default" {
+			if ws.WorkspaceID == workers.DefaultWorkspaceID {
 				projected = append(projected, ws)
 				break
 			}
@@ -769,6 +771,9 @@ func detectStandaloneEnvOverrides() []api.RuntimeConfigEnvOverride {
 		field  string
 	}{
 		{"MUXLIO_HOME", "runtimeDir"},
+		{"MUXLIO_WORKSPACE", "workspaces"},
+		{"MUXLIO_ADAPTERS", "adaptersDir"},
+		{"MUXLIO_UI", "uiDir"},
 		{"MUXLIO_TLS_CERT", "tls"},
 		{"MUXLIO_TLS_KEY", "tls"},
 		{"MUXLIO_TOKEN", "auth.token"},
@@ -792,6 +797,15 @@ func standaloneFieldProvenance(eff api.RuntimeConfigEffective) map[string]string
 	}
 	if os.Getenv("MUXLIO_HOME") != "" {
 		prov["runtimeDir"] = "env:MUXLIO_HOME"
+	}
+	if os.Getenv("MUXLIO_WORKSPACE") != "" {
+		prov["workspaces"] = "env:MUXLIO_WORKSPACE"
+	}
+	if os.Getenv("MUXLIO_ADAPTERS") != "" {
+		prov["adaptersDir"] = "env:MUXLIO_ADAPTERS"
+	}
+	if os.Getenv("MUXLIO_UI") != "" {
+		prov["uiDir"] = "env:MUXLIO_UI"
 	}
 	if os.Getenv("MUXLIO_TLS_CERT") != "" || os.Getenv("MUXLIO_TLS_KEY") != "" {
 		prov["tls"] = "env:MUXLIO_TLS"

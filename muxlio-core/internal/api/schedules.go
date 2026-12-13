@@ -298,6 +298,7 @@ func registerSchedules(mux *http.ServeMux, store state.Store, runners ...Runner)
 				_, hasCron := patchKeys["cron"]
 				_, hasDigest := patchKeys["workflowDigest"]
 				_, hasWorkflowID := patchKeys["workflowId"]
+				_, hasMissedFirePolicy := patchKeys["missedFirePolicy"]
 				// Kind fields are mutually exclusive: a PATCH that changes
 				// kind must not retain the previous kind's fields. An
 				// explicit kind in the body wins over key-presence
@@ -345,20 +346,39 @@ func registerSchedules(mux *http.ServeMux, store state.Store, runners ...Runner)
 				allowPinned := d.WorkflowID != "" && d.WorkflowID == cur.WorkflowID && d.WorkflowDigest == cur.WorkflowDigest
 				if hasDigest && !hasWorkflowID && d.WorkflowDigest != cur.WorkflowDigest {
 					d.WorkflowID = ""
+					d.EffectivePlanDigest = ""
 				}
 				if hasWorkflowID && !hasDigest && strings.TrimSpace(d.WorkflowID) != strings.TrimSpace(cur.WorkflowID) {
 					// Re-pointing at a different named workflow without a
 					// digest resolves to that workflow's current digest,
 					// not the stale pin of the previous workflow.
 					d.WorkflowDigest = ""
+					d.EffectivePlanDigest = ""
+				}
+				// The effective digest is derived from the resolved
+				// (workflow, workspace, environment) tuple by
+				// validateScheduleAndLaunchOpts below; never carry the
+				// stored or client-supplied value across any change of
+				// workflow identity (including an explicit digest-only
+				// detach with workflowId:""), or it would describe the
+				// previous named-workflow resolution next to the new pin.
+				if d.WorkflowID != cur.WorkflowID || d.WorkflowDigest != cur.WorkflowDigest {
+					d.EffectivePlanDigest = ""
 				}
 				// ManagedBy is server-managed deployment ownership: clients
 				// cannot set or clear it, and edits preserve the stored
-				// owner (matching triggers/subscriptions).
+				// owner (matching triggers/subscriptions). Any
+				// client-supplied managedBy is stripped here, mirroring
+				// the MCP dispatcher's stripJSONFields.
 				d.ManagedBy = cur.ManagedBy
 				d.Archived = false
 				d.ArchivedAt = nil
-				if base.MissedFirePolicy != "" && base.MissedFirePolicy != "catch_up" && base.MissedFirePolicy != "skip" {
+				// Validate the request delta, not the merged value: an
+				// explicit "missedFirePolicy":"" (or null, or any bogus
+				// value) is not a valid policy and must be rejected
+				// rather than silently defaulting. Omission retains the
+				// store's default handling for the update.
+				if hasMissedFirePolicy && base.MissedFirePolicy != "catch_up" && base.MissedFirePolicy != "skip" {
 					writeError(w, 400, CodeBadRequest, "missedFirePolicy must be catch_up or skip")
 					return
 				}
@@ -429,8 +449,8 @@ func registerSchedules(mux *http.ServeMux, store state.Store, runners ...Runner)
 				return
 			}
 			var req struct {
-				ExpectedRevision int64  `json:"expectedRevision,omitempty"`
-				MissedFirePolicy string `json:"missedFirePolicy,omitempty"`
+				ExpectedRevision int64   `json:"expectedRevision,omitempty"`
+				MissedFirePolicy *string `json:"missedFirePolicy,omitempty"`
 			}
 			if r.ContentLength > 0 {
 				if decodeOperationalRequest(w, r, &req) != nil {
@@ -438,11 +458,17 @@ func registerSchedules(mux *http.ServeMux, store state.Store, runners ...Runner)
 					return
 				}
 			}
-			if req.MissedFirePolicy != "" && req.MissedFirePolicy != "catch_up" && req.MissedFirePolicy != "skip" {
-				writeError(w, 400, CodeBadRequest, "missedFirePolicy must be catch_up or skip")
-				return
+			// A pointer distinguishes an explicit policy (including "")
+			// from omission: only catch_up/skip may be sent explicitly.
+			missedFirePolicy := ""
+			if req.MissedFirePolicy != nil {
+				if *req.MissedFirePolicy != "catch_up" && *req.MissedFirePolicy != "skip" {
+					writeError(w, 400, CodeBadRequest, "missedFirePolicy must be catch_up or skip")
+					return
+				}
+				missedFirePolicy = *req.MissedFirePolicy
 			}
-			updated, err := adminStore.SetSchedulePaused(id, action == "pause", req.ExpectedRevision, req.MissedFirePolicy, time.Now().UTC())
+			updated, err := adminStore.SetSchedulePaused(id, action == "pause", req.ExpectedRevision, missedFirePolicy, time.Now().UTC())
 			if err != nil {
 				writeScheduleMutationError(w, err)
 				return

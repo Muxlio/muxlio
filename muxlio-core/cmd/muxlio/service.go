@@ -202,6 +202,27 @@ func loadServiceConfigWithMeta(path string) (serviceConfig, serviceConfigMeta, e
 			})
 		}
 	}
+	// MUXLIO_WORKSPACE binds the reserved default workspace to a local
+	// directory. Explicit environment values take precedence over the
+	// config file (including a file-configured default or the migrated
+	// legacy "workspace" key), matching the other env overrides above.
+	// Recording it here — in the loaded config and in the provenance
+	// metadata — keeps the runtime-config inspector's candidate in sync
+	// with the running service instead of reporting a false unapplied
+	// diff for workspaces on every poll. Standalone server mode (no
+	// service config) reads the same variable in serve().
+	if v := os.Getenv("MUXLIO_WORKSPACE"); v != "" {
+		if c.Workspaces == nil {
+			c.Workspaces = workers.WorkspaceRegistry{}
+		}
+		c.Workspaces[workers.DefaultWorkspaceID] = workers.WorkspaceBinding{WorkerID: "local", Path: v}
+		meta.FieldProvenance["workspaces"] = "env:MUXLIO_WORKSPACE"
+		meta.EnvOverrides = append(meta.EnvOverrides, api.RuntimeConfigEnvOverride{
+			EnvVar:  "MUXLIO_WORKSPACE",
+			Field:   "workspaces",
+			Applied: true,
+		})
+	}
 	if v := os.Getenv("MUXLIO_CAPABILITIES"); v != "" {
 		c.Capabilities = strings.Split(v, ",")
 		meta.FieldProvenance["capabilities"] = "env:MUXLIO_CAPABILITIES"
@@ -261,7 +282,7 @@ func decodeServiceConfig(raw []byte, configDir string, c *serviceConfig) error {
 	}
 	if err := json.Unmarshal(raw, &legacy); err == nil && legacy.Workspace != "" && len(c.Workspaces) == 0 {
 		c.Workspaces = workers.WorkspaceRegistry{
-			defaultWorkspaceID: {WorkerID: "local", Path: legacy.Workspace},
+			workers.DefaultWorkspaceID: {WorkerID: "local", Path: legacy.Workspace},
 		}
 	}
 	if c.TLSCert != "" && !filepath.IsAbs(c.TLSCert) {
@@ -308,9 +329,9 @@ func validateServiceConfig(c serviceConfig) error {
 const (
 	defaultShutdownGracePeriod = 10 * time.Second
 	shutdownTeardownTimeout    = 5 * time.Second
-	// defaultWorkspaceID is the reserved workspace ID for the Muxlio-managed
-	// temporary directory. It is always present and cannot be removed.
-	defaultWorkspaceID = "default"
+	// The reserved workspace ID (workers.DefaultWorkspaceID, "default") is
+	// always present and cannot be removed; it is defined once in the
+	// workers package and shared by the coordinator and this CLI.
 )
 
 // defaultWorkspacePath returns the Muxlio-owned temporary workspace path.

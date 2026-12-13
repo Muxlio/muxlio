@@ -10,11 +10,6 @@ import (
 	"github.com/muxlio/muxlio-core/internal/workers"
 )
 
-// defaultWorkspaceID is the reserved workspace identity the server always
-// ensures. An omitted workspaceId at submission resolves to it, so absent
-// and explicit "default" authorize identically.
-const defaultWorkspaceID = "default"
-
 // WorkspaceAuthorizationError reports submission preflight failures without
 // creating a run or granting filesystem authority to an input path.
 type WorkspaceAuthorizationError struct{ Message string }
@@ -43,15 +38,25 @@ func (c *Coordinator) RemoveWorkspaceBinding(id string) {
 	c.dynamicWsMu.Lock()
 	defer c.dynamicWsMu.Unlock()
 	delete(c.dynamicWorkspaces, id)
-	if _, exists := c.Workspaces[id]; exists {
-		next := make(workers.WorkspaceRegistry, len(c.Workspaces)-1)
-		for k, v := range c.Workspaces {
+	if _, exists := c.workspaces[id]; exists {
+		next := make(workers.WorkspaceRegistry, len(c.workspaces)-1)
+		for k, v := range c.workspaces {
 			if k != id {
 				next[k] = v
 			}
 		}
-		c.Workspaces = next
+		c.workspaces = next
 	}
+}
+
+// SetWorkspaces replaces the configured (base) workspace registry with a
+// clone of reg. Callers outside the coordinator must use it (rather than
+// assigning a registry directly) so the map is never shared with or mutated
+// concurrently with workspaceRegistry readers.
+func (c *Coordinator) SetWorkspaces(reg workers.WorkspaceRegistry) {
+	c.dynamicWsMu.Lock()
+	defer c.dynamicWsMu.Unlock()
+	c.workspaces = cloneWorkspaceRegistry(reg)
 }
 
 func (c *Coordinator) ResolveHostWorkspaceSource(workspaceID string) (string, string, error) {
@@ -75,14 +80,7 @@ func (c *Coordinator) ResolveHostWorkspaceSource(workspaceID string) (string, st
 }
 
 func cloneWorkspaceRegistry(in workers.WorkspaceRegistry) workers.WorkspaceRegistry {
-	if in == nil {
-		return nil
-	}
-	out := make(workers.WorkspaceRegistry, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
-	return out
+	return in.Clone()
 }
 
 func (c *Coordinator) workspaceRegistry() workers.WorkspaceRegistry {
@@ -90,7 +88,7 @@ func (c *Coordinator) workspaceRegistry() workers.WorkspaceRegistry {
 	// the read lock; merging after unlocking would race with concurrent
 	// Bind/UnbindDynamicWorkspace writers on the dynamic map.
 	c.dynamicWsMu.RLock()
-	base := cloneWorkspaceRegistry(c.Workspaces)
+	base := cloneWorkspaceRegistry(c.workspaces)
 	dyn := cloneWorkspaceRegistry(c.dynamicWorkspaces)
 	c.dynamicWsMu.RUnlock()
 
@@ -180,7 +178,7 @@ func (c *Coordinator) validationWorkspace(ws string, p *plan.Plan, environmentPr
 			return ws
 		}
 	}
-	if canon, _, err := c.workspaceRegistry().Resolve(defaultWorkspaceID); err == nil {
+	if canon, _, err := c.workspaceRegistry().Resolve(workers.DefaultWorkspaceID); err == nil {
 		return canon
 	}
 	return ws
@@ -254,8 +252,8 @@ func (c *Coordinator) authorizeDispatchWorkspace(req workers.ExecuteRequest, che
 	// validated against the default binding below). Resolution also matches
 	// a binding that merely aliases "default".
 	if req.WorkspaceID == "" {
-		if _, _, err := registry.Resolve(defaultWorkspaceID); err == nil {
-			req.WorkspaceID = defaultWorkspaceID
+		if _, _, err := registry.Resolve(workers.DefaultWorkspaceID); err == nil {
+			req.WorkspaceID = workers.DefaultWorkspaceID
 		}
 	}
 	if req.WorkspaceDigest != "" && req.WorkspaceID == "" {

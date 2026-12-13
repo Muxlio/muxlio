@@ -462,7 +462,8 @@ async function editOperationalSchedule(id: string) {
       environmentProfile: v.environmentProfile?.value?.trim() || '',
     };
     if (missedFirePolicy) extra.missedFirePolicy = missedFirePolicy;
-    if (currentSchedule.managedBy) extra.managedBy = currentSchedule.managedBy;
+    // managedBy is server-managed deployment ownership: never send it in
+    // the PATCH body (the server preserves the stored owner regardless).
     if (currentSchedule.workflowId && v.workflowDigest.value !== currentSchedule.workflowDigest) {
       extra.workflowId = '';
     }

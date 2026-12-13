@@ -360,8 +360,8 @@ func removeWorkspaceQuiet(path string, explicit bool, target string, quiet bool)
 		if err != nil {
 			return workspaceEntry{}, api.WorkspaceHTTPError{Status: http.StatusNotFound, Code: api.CodeNotFound, Message: err.Error()}
 		}
-		if id == defaultWorkspaceID {
-			return workspaceEntry{}, api.WorkspaceHTTPError{Status: http.StatusForbidden, Code: api.CodeWorkspaceConflict, Message: fmt.Sprintf("the %q workspace is reserved and cannot be removed", defaultWorkspaceID)}
+		if id == workers.DefaultWorkspaceID {
+			return workspaceEntry{}, api.WorkspaceHTTPError{Status: http.StatusForbidden, Code: api.CodeWorkspaceConflict, Message: fmt.Sprintf("the %q workspace is reserved and cannot be removed", workers.DefaultWorkspaceID)}
 		}
 		delete(config.rawBindings, id)
 		removedID = id

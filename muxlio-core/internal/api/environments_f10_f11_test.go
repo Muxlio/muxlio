@@ -557,9 +557,9 @@ func TestF10SharedSandboxMultiExecutorSessionContinuityAndHostCompatibility(t *t
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	coord.Context = ctx
-	coord.Workspaces = workers.WorkspaceRegistry{
+	coord.SetWorkspaces(workers.WorkspaceRegistry{
 		"project-a": {WorkerID: "host-worker", Path: hostSourceDir},
-	}
+	})
 
 	runner := &envTestRunner{store: store, coord: coord}
 	defer runner.wg.Wait()
@@ -700,7 +700,9 @@ func TestF10SharedSandboxMultiExecutorSessionContinuityAndHostCompatibility(t *t
 	hostWorkDir := filepath.Join(t.TempDir(), "host-direct-ws")
 	_ = os.MkdirAll(hostWorkDir, 0o755)
 	_ = os.WriteFile(filepath.Join(hostWorkDir, "input.dat"), []byte("host-direct\n"), 0o644)
-	coord.Workspaces["host-direct"] = workers.WorkspaceBinding{WorkerID: "host-worker", Path: hostWorkDir}
+	hostDirectRegistry := coord.WorkspaceRegistrySnapshot()
+	hostDirectRegistry["host-direct"] = workers.WorkspaceBinding{WorkerID: "host-worker", Path: hostWorkDir}
+	coord.SetWorkspaces(hostDirectRegistry)
 	go func() {
 		_ = workers.RunRemoteWorker(ctx, workers.RemoteWorkerConfig{
 			CoordinatorURL: srv.URL,

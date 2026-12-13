@@ -128,6 +128,84 @@ func TestWorkspaceRegistryRejectsAmbiguousAliasesAndRemoteMissingWorktree(t *tes
 	}
 }
 
+// TestWorkspaceRegistryCloneIndependence pins that Clone severs aliasing
+// between a source registry (e.g. service config) and a receiver
+// (e.g. an executor): later mutation of either — including the Aliases
+// slice — must not retarget the other.
+func TestWorkspaceRegistryCloneIndependence(t *testing.T) {
+	var nilRegistry WorkspaceRegistry
+	if got := nilRegistry.Clone(); got != nil {
+		t.Fatalf("nil registry must clone to nil, got %v", got)
+	}
+
+	path := t.TempDir()
+	source := WorkspaceRegistry{"project": {WorkerID: "owner", Path: path, Aliases: []string{"alias"}}}
+	clone := source.Clone()
+
+	clone["project"] = WorkspaceBinding{WorkerID: "owner", Path: "/elsewhere"}
+	clone["injected"] = WorkspaceBinding{WorkerID: "owner", Path: "/injected"}
+	if got := source["project"]; got.Path != path || len(got.Aliases) != 1 || got.Aliases[0] != "alias" {
+		t.Fatalf("clone retargeted source binding: %+v", got)
+	}
+	if _, ok := source["injected"]; ok {
+		t.Fatalf("clone entry leaked into source: %v", source)
+	}
+
+	// Aliases are deep-copied, and the pinned directoryInfo identity
+	// survives cloning (a pinned clone still rejects a replaced checkout).
+	clone["project"] = WorkspaceBinding{WorkerID: "owner", Path: path, Aliases: []string{"alias"}}
+	clone["project"].Aliases[0] = "mutated"
+	if got := source["project"]; got.Aliases[0] != "alias" {
+		t.Fatalf("clone alias mutation leaked into source: %+v", got.Aliases)
+	}
+	pinned, err := source.Clone().LocalBindings("owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyAuthorizedWorkspace(ExecuteRequest{WorkspaceID: "project", WorkspaceWorkerID: "owner"}, "owner", pinned.Clone(), ""); err != nil {
+		t.Fatalf("cloned pinned binding must still authorize: %v", err)
+	}
+
+	shared := NewSharedWorkspaceRegistry(source)
+	source["project"] = WorkspaceBinding{WorkerID: "owner", Path: "/elsewhere"}
+	if got := shared.Snapshot()["project"]; got.Path != path {
+		t.Fatalf("shared registry aliased constructor input: %+v", got)
+	}
+	snap := shared.Snapshot()
+	snap["project"] = WorkspaceBinding{WorkerID: "owner", Path: "/elsewhere"}
+	if got := shared.Snapshot()["project"]; got.Path != path {
+		t.Fatalf("snapshot aliased shared registry: %+v", got)
+	}
+}
+
+// TestScriptExecutorNewAttemptOwnsWorkspaces pins that an attempt clone does
+// not share the template executor's registry map.
+func TestScriptExecutorNewAttemptOwnsWorkspaces(t *testing.T) {
+	template := NewScriptExecutor(t.TempDir(), t.TempDir())
+	template.Workspaces = WorkspaceRegistry{"project": {WorkerID: "owner", Path: t.TempDir(), Aliases: []string{"alias"}}}
+
+	attempt, ok := template.NewAttempt().(*ScriptExecutor)
+	if !ok {
+		t.Fatal("NewAttempt must return a *ScriptExecutor")
+	}
+	// Mutate the attempt's binding (map entry and Aliases slice) every way
+	// a caller plausibly could; none of it may reach the template.
+	binding := attempt.Workspaces["project"]
+	binding.Aliases[0] = "mutated"
+	binding.Aliases = append(binding.Aliases, "extra")
+	binding.Path = "/elsewhere"
+	attempt.Workspaces["project"] = binding
+	attempt.Workspaces["injected"] = WorkspaceBinding{WorkerID: "owner", Path: "/injected"}
+
+	if _, ok := template.Workspaces["injected"]; ok {
+		t.Fatalf("attempt entry leaked into template: %v", template.Workspaces)
+	}
+	got := template.Workspaces["project"]
+	if got.Path == "/elsewhere" || len(got.Aliases) != 1 || got.Aliases[0] != "alias" {
+		t.Fatalf("attempt mutation leaked into template: %+v", got)
+	}
+}
+
 func TestWorkspaceModesKeepTheirMeaning(t *testing.T) {
 	path := t.TempDir()
 	r, err := (WorkspaceRegistry{"project": {WorkerID: "owner", Path: path}}).LocalBindings("owner")

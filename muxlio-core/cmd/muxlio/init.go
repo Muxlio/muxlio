@@ -120,7 +120,7 @@ func cmdInit(args []string, globalDataDir string, globalJSON bool) int {
 			"runtimeDir": root,
 			"addr":       "127.0.0.1:7600",
 			"workspaces": map[string]any{
-				defaultWorkspaceID: map[string]any{
+				workers.DefaultWorkspaceID: map[string]any{
 					"workerId": "local",
 					"path":     ws,
 				},
@@ -189,12 +189,12 @@ func cmdInit(args []string, globalDataDir string, globalJSON bool) int {
 			"workerId": "local",
 			"path":     ws,
 		})
-		if !bytes.Equal(bytes.TrimSpace(workspaces[defaultWorkspaceID]), entry) {
-			workspaces[defaultWorkspaceID] = entry
+		if !bytes.Equal(bytes.TrimSpace(workspaces[workers.DefaultWorkspaceID]), entry) {
+			workspaces[workers.DefaultWorkspaceID] = entry
 			config["workspaces"], _ = json.Marshal(workspaces)
 			configChanged = true
 		}
-	} else if raw := workspaces[defaultWorkspaceID]; len(raw) > 0 {
+	} else if raw := workspaces[workers.DefaultWorkspaceID]; len(raw) > 0 {
 		// Repeated setup preserves the selected default workspace path and installs
 		// skills there, even when invoked from a different working directory.
 		var binding struct {
@@ -211,7 +211,7 @@ func cmdInit(args []string, globalDataDir string, globalJSON bool) int {
 			"workerId": "local",
 			"path":     ws,
 		})
-		workspaces[defaultWorkspaceID] = entry
+		workspaces[workers.DefaultWorkspaceID] = entry
 		config["workspaces"], _ = json.Marshal(workspaces)
 		configChanged = true
 	}

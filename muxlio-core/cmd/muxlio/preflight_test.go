@@ -38,7 +38,7 @@ func TestPreflightCLIWorkspace(t *testing.T) {
 	coordinator := api.NewCoordinator(store)
 	revision := "sha256:" + strings.Repeat("a", 64)
 	otherRevision := "sha256:" + strings.Repeat("b", 64)
-	coordinator.Workspaces = workers.WorkspaceRegistry{
+	coordinator.SetWorkspaces(workers.WorkspaceRegistry{
 		"first":    {WorkerID: "owner", Path: dir, Aliases: []string{"alias"}},
 		"second":   {WorkerID: "other", Path: dir},
 		"prepared": {WorkerID: "owner", Path: dir, Digest: revision, Aliases: []string{"prepared-alias"}},
@@ -47,7 +47,7 @@ func TestPreflightCLIWorkspace(t *testing.T) {
 		"offline":  {WorkerID: "absent", Path: dir},
 		"expired":  {WorkerID: "expired-owner", Path: dir},
 		"local":    {WorkerID: "local", Path: localPath},
-	}
+	})
 	register := func(id string, labels map[string]string) {
 		t.Helper()
 		if _, err := coordinator.Register(api.WorkerRegistration{

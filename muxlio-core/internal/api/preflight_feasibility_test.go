@@ -105,7 +105,7 @@ func TestPreflightPreservesImplicitContractRequirements(t *testing.T) {
 func TestCoordinatorPreflightRejectsUnauthorizedSelectors(t *testing.T) {
 	store := newSQLiteStoreForPreflight(t)
 	c := NewCoordinator(store)
-	c.Workspaces = workers.WorkspaceRegistry{
+	c.workspaces = workers.WorkspaceRegistry{
 		"project": {WorkerID: "owner", Path: "/worker/project"},
 		"other":   {WorkerID: "owner", Path: "/worker/other"},
 	}
@@ -160,7 +160,7 @@ func TestPreflightPermissionAndIsolationContract(t *testing.T) {
 func TestCoordinatorPreflightWorkspaceAndProbeEvidence(t *testing.T) {
 	store := newSQLiteStoreForPreflight(t)
 	c := NewCoordinator(store)
-	c.Workspaces = workers.WorkspaceRegistry{"project": {WorkerID: "owner", Path: "/worker/project", Aliases: []string{"alias"}}}
+	c.workspaces = workers.WorkspaceRegistry{"project": {WorkerID: "owner", Path: "/worker/project", Aliases: []string{"alias"}}}
 	capability := readyCapability("generic", "1")
 	capability.Readiness = &contract.ProbeResult{Ready: false, Checks: []contract.ProbeCheck{{Name: contract.ProbeBinary, Message: "install the required executable"}}}
 	registerWorker(t, store, "owner", []state.WorkerCapability{capability}, map[string]string{workers.WorkspaceIdentityLabelPrefix + "project": "true"})

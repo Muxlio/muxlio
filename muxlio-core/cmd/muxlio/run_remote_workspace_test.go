@@ -57,7 +57,7 @@ func TestRunRemoteWorkspaceSelection(t *testing.T) {
 	t.Cleanup(func() { store.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	coordinator := api.NewCoordinator(store)
-	coordinator.Workspaces = registry
+	coordinator.SetWorkspaces(registry)
 	runner := &serverRunner{store: store, exec: coordinator, engines: map[string]*plan.Engine{}, workers: map[string]chan struct{}{}, ctx: ctx}
 	server := httptest.NewServer(api.WithAuth(api.NewRouterWithArtifacts(store, runner, nil, api.NewWorkerProtocolHandler(coordinator)), "client", "worker"))
 	t.Cleanup(server.Close)

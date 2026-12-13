@@ -28,7 +28,7 @@ func TestSubmittedDiscoveryAcrossClientsAndRestart(t *testing.T) {
 			root := t.TempDir()
 			makeRunner := func() *serverRunner {
 				c := api.NewCoordinator(st)
-				c.Workspaces = workers.WorkspaceRegistry{"project": {WorkerID: "local", Path: root, Aliases: []string{"client-alias"}}, "other": {WorkerID: "local", Path: root}}
+				c.SetWorkspaces(workers.WorkspaceRegistry{"project": {WorkerID: "local", Path: root, Aliases: []string{"client-alias"}}, "other": {WorkerID: "local", Path: root}})
 				return &serverRunner{store: st, exec: c, ctx: context.Background(), engines: map[string]*plan.Engine{}, workers: map[string]chan struct{}{}}
 			}
 			runner := makeRunner()
@@ -130,7 +130,7 @@ func TestSubmittedDiscoveryAcrossClientsAndRestart(t *testing.T) {
 				check()
 			}
 			// Removing execution authority must not hide retained historical runs.
-			runner.exec.(*api.Coordinator).Workspaces = nil
+			runner.exec.(*api.Coordinator).SetWorkspaces(nil)
 			for _, selector := range []string{"project", "unknown"} {
 				w := request("GET", "/v1/runs?workspaceId="+selector+"&limit=10", "", "")
 				if w.Code != 200 {

@@ -57,13 +57,16 @@ type Coordinator struct {
 	completionMu sync.Mutex
 	// Serialize registration with heartbeat snapshots so a late heartbeat cannot
 	// restore a replaced process identity or overwrite its capacity.
-	workerMu             sync.Mutex
-	draining             bool
-	StorageAvailable     func() bool
-	receiptOutboxes      map[string]subsystemhealth.SubsystemReading
-	dynamicWsMu          sync.RWMutex
-	dynamicWorkspaces    workers.WorkspaceRegistry
-	Workspaces           workers.WorkspaceRegistry
+	workerMu          sync.Mutex
+	draining          bool
+	StorageAvailable  func() bool
+	receiptOutboxes   map[string]subsystemhealth.SubsystemReading
+	dynamicWsMu       sync.RWMutex
+	dynamicWorkspaces workers.WorkspaceRegistry
+	// workspaces is the configured (base) registry. It is guarded by
+	// dynamicWsMu together with dynamicWorkspaces; external callers must
+	// use SetWorkspaces / WorkspaceRegistrySnapshot, never the field.
+	workspaces           workers.WorkspaceRegistry
 	EnvironmentProfiles  map[string]environments.RuntimeProfile
 	EnvironmentManager   *environments.Manager
 	ProtectedProfiles    map[string]workers.ProtectedProfile

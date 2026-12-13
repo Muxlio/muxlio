@@ -24,11 +24,11 @@ func TestClientsSelectAuthorizedWorkspacesPerRun(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	c := api.NewCoordinator(store)
-	c.Workspaces = workers.WorkspaceRegistry{
+	c.SetWorkspaces(workers.WorkspaceRegistry{
 		"first":  {WorkerID: "local", Path: t.TempDir(), Aliases: []string{"client-one", "client-two"}},
 		"second": {WorkerID: "local", Path: t.TempDir()},
 		"remote": {WorkerID: "remote", Path: "/only/on/another/machine"},
-	}
+	})
 	labels := map[string]string{workers.WorkspaceIdentityLabelPrefix + "first": "true", workers.WorkspaceIdentityLabelPrefix + "second": "true"}
 	if _, err := c.Register(api.WorkerRegistration{WorkerID: "local", Capacity: 1, Labels: labels, Capabilities: []api.WorkerCapability{{Name: "test"}}}); err != nil {
 		t.Fatal(err)
@@ -89,7 +89,7 @@ func TestClientsSelectAuthorizedWorkspacesPerRun(t *testing.T) {
 		if req.WorkspaceID != wantID || req.WorkspaceWorkerID != "local" || req.Workspace != "" {
 			t.Fatalf("wrong dispatch identity: %+v", req)
 		}
-		bindings, err := c.Workspaces.LocalBindings("local")
+		bindings, err := c.WorkspaceRegistrySnapshot().LocalBindings("local")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -109,12 +109,12 @@ func TestClientsSelectAuthorizedWorkspacesPerRun(t *testing.T) {
 		t.Fatalf("conflicting workspace IDs accepted: %d %s", response.Code, response.Body.String())
 	}
 	p = bytes.Replace(p, []byte(`"workspaceId":"first",`), nil, 1)
-	for _, id := range []string{"", "unknown-client-project", "remote", c.Workspaces["first"].Path} {
+	for _, id := range []string{"", "unknown-client-project", "remote", c.WorkspaceRegistrySnapshot()["first"].Path} {
 		if response := submit(id, map[string]any{}); response.Code != http.StatusBadRequest {
 			t.Fatalf("unauthorized ID %q accepted: %d %s", id, response.Code, response.Body.String())
 		}
 	}
-	if response := submit("first", map[string]any{"workspace": c.Workspaces["second"].Path}); response.Code != http.StatusBadRequest {
+	if response := submit("first", map[string]any{"workspace": c.WorkspaceRegistrySnapshot()["second"].Path}); response.Code != http.StatusBadRequest {
 		t.Fatalf("unauthorized path accepted: %d %s", response.Code, response.Body.String())
 	}
 }

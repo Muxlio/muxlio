@@ -16,7 +16,7 @@ import (
 
 func TestWorkspaceSubmissionPreflight(t *testing.T) {
 	root, outside := t.TempDir(), t.TempDir()
-	c := &Coordinator{Workspaces: workers.WorkspaceRegistry{
+	c := &Coordinator{workspaces: workers.WorkspaceRegistry{
 		"project": {WorkerID: "local", Path: root, Aliases: []string{"client-alias"}},
 		"remote":  {WorkerID: "remote", Path: "/missing/worktree"},
 	}}
@@ -66,7 +66,7 @@ func TestWorkspaceSubmissionPreflight(t *testing.T) {
 // default workspace and pins identically to an explicit "default".
 func TestAuthorizePlanWorkspaceEmptyIDResolvesDefault(t *testing.T) {
 	root := t.TempDir()
-	c := &Coordinator{Workspaces: workers.WorkspaceRegistry{
+	c := &Coordinator{workspaces: workers.WorkspaceRegistry{
 		"default": {WorkerID: "local", Path: root},
 		"project": {WorkerID: "local", Path: t.TempDir()},
 	}}
@@ -107,7 +107,7 @@ func TestAuthorizePlanWorkspaceOmittedIDWithDigestResolvesDefault(t *testing.T) 
 	}
 	defer store.Close()
 	c := NewCoordinator(store)
-	c.Workspaces = workers.WorkspaceRegistry{"default": {WorkerID: "mini", Path: "/only/on/mini", Digest: digest}}
+	c.workspaces = workers.WorkspaceRegistry{"default": {WorkerID: "mini", Path: "/only/on/mini", Digest: digest}}
 	if _, err := c.Register(WorkerRegistration{WorkerID: "mini", Capacity: 1, Labels: map[string]string{
 		workers.WorkspaceIdentityLabelPrefix + "default": "true",
 		workers.WorkspaceDigestLabelPrefix + "default":   digest,
@@ -132,7 +132,7 @@ func TestAuthorizePlanWorkspaceOmittedIDWithDigestResolvesDefault(t *testing.T) 
 // against the reserved default only when the plan actually needs a host
 // workspace and a default is configured.
 func TestValidationWorkspaceResolvesDefaultOnlyWhenNeeded(t *testing.T) {
-	c := &Coordinator{Workspaces: workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: t.TempDir()}}}
+	c := &Coordinator{workspaces: workers.WorkspaceRegistry{"default": {WorkerID: "local", Path: t.TempDir()}}}
 	needs := &plan.Plan{Subgraphs: map[string]plan.Subgraph{"root": {Nodes: []plan.Node{{ID: "work", Kind: "execute"}}}}}
 	emptyOnly := &plan.Plan{Subgraphs: map[string]plan.Subgraph{"root": {Nodes: []plan.Node{{ID: "work", Kind: "execute", WorkspaceMode: "empty"}}}}}
 	if got := c.validationWorkspace("", needs, ""); got != "default" {
@@ -144,7 +144,7 @@ func TestValidationWorkspaceResolvesDefaultOnlyWhenNeeded(t *testing.T) {
 	if got := c.validationWorkspace("project", needs, ""); got != "project" {
 		t.Fatalf("explicit id resolved %q, want project", got)
 	}
-	noDefault := &Coordinator{Workspaces: workers.WorkspaceRegistry{"project": {WorkerID: "local", Path: t.TempDir()}}}
+	noDefault := &Coordinator{workspaces: workers.WorkspaceRegistry{"project": {WorkerID: "local", Path: t.TempDir()}}}
 	if got := noDefault.validationWorkspace("", needs, ""); got != "" {
 		t.Fatalf("omitted id without configured default resolved %q, want empty", got)
 	}
@@ -167,7 +167,7 @@ func TestValidationWorkspaceResolvesDefaultOnlyWhenNeeded(t *testing.T) {
 	}
 	// A binding that merely aliases "default" also makes an omitted id
 	// resolve (to the binding's canonical ID).
-	aliasDefault := &Coordinator{Workspaces: workers.WorkspaceRegistry{"primary": {WorkerID: "local", Path: t.TempDir(), Aliases: []string{"default"}}}}
+	aliasDefault := &Coordinator{workspaces: workers.WorkspaceRegistry{"primary": {WorkerID: "local", Path: t.TempDir(), Aliases: []string{"default"}}}}
 	if got := aliasDefault.validationWorkspace("", needs, ""); got != "primary" {
 		t.Fatalf("alias-named default resolved %q, want primary", got)
 	}
@@ -184,7 +184,7 @@ func TestRemoteDispatchOmitsCoordinatorWorkspace(t *testing.T) {
 	}
 	c := NewCoordinator(store)
 	digest := "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	c.Workspaces = workers.WorkspaceRegistry{"project": {WorkerID: "worker", Path: "/coordinator/authorized", Digest: digest}}
+	c.workspaces = workers.WorkspaceRegistry{"project": {WorkerID: "worker", Path: "/coordinator/authorized", Digest: digest}}
 	if _, err := c.Register(WorkerRegistration{WorkerID: "worker", Labels: map[string]string{workers.WorkspaceIdentityLabelPrefix + "project": "true", workers.WorkspaceDigestLabelPrefix + "project": digest}, Capacity: 1, Capabilities: []WorkerCapability{{Name: "test"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +224,7 @@ func TestRemoteDispatchOmitsCoordinatorWorkspace(t *testing.T) {
 
 func TestWorkspaceWriteIdentityAcrossClients(t *testing.T) {
 	root := t.TempDir()
-	c := &Coordinator{Workspaces: workers.WorkspaceRegistry{
+	c := &Coordinator{workspaces: workers.WorkspaceRegistry{
 		"project":     {WorkerID: "local", Path: root, Aliases: []string{"client-one", "client-two"}},
 		"independent": {WorkerID: "local", Path: t.TempDir()},
 	}}
@@ -244,6 +244,41 @@ func TestWorkspaceWriteIdentityAcrossClients(t *testing.T) {
 	}
 }
 
+// TestCoordinatorWorkspacesGatedAccess pins that the base registry is
+// only reachable through SetWorkspaces / WorkspaceRegistrySnapshot, both
+// of which clone, so caller-side or snapshot-side mutation cannot retarget
+// the coordinator's authority.
+func TestCoordinatorWorkspacesGatedAccess(t *testing.T) {
+	c := &Coordinator{}
+	projectPath := t.TempDir()
+	reg := workers.WorkspaceRegistry{"project": {WorkerID: "local", Path: projectPath}}
+	c.SetWorkspaces(reg)
+	reg["project"] = workers.WorkspaceBinding{WorkerID: "local", Path: "/elsewhere"}
+	reg["injected"] = workers.WorkspaceBinding{WorkerID: "local", Path: "/injected"}
+
+	snap := c.WorkspaceRegistrySnapshot()
+	if got := snap["project"]; got.Path != projectPath {
+		t.Fatalf("caller mutation leaked into coordinator: %+v", got)
+	}
+	if _, ok := snap["injected"]; ok {
+		t.Fatalf("caller-injected workspace leaked into coordinator: %+v", snap)
+	}
+	snap["injected"] = workers.WorkspaceBinding{WorkerID: "local", Path: "/injected"}
+	if _, ok := c.WorkspaceRegistrySnapshot()["injected"]; ok {
+		t.Fatal("snapshot mutation leaked into coordinator")
+	}
+
+	c.SetWorkspaces(nil)
+	if got := c.WorkspaceRegistrySnapshot(); len(got) != 0 {
+		t.Fatalf("nil registry must clear the base, got %+v", got)
+	}
+	// Dynamic bindings still merge over an empty base.
+	c.BindDynamicWorkspace("dynamic", workers.WorkspaceBinding{WorkerID: "local", Path: projectPath})
+	if _, ok := c.WorkspaceRegistrySnapshot()["dynamic"]; !ok {
+		t.Fatal("dynamic workspace must merge over the base registry")
+	}
+}
+
 func TestPreparedWorkspaceSubmissionRevision(t *testing.T) {
 	digest := "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	store, err := sqlite.Open(filepath.Join(t.TempDir(), "coordinator.db"))
@@ -252,7 +287,7 @@ func TestPreparedWorkspaceSubmissionRevision(t *testing.T) {
 	}
 	defer store.Close()
 	c := NewCoordinator(store)
-	c.Workspaces = workers.WorkspaceRegistry{"prepared": {WorkerID: "mini", Path: "/only/on/mini", Digest: digest}}
+	c.workspaces = workers.WorkspaceRegistry{"prepared": {WorkerID: "mini", Path: "/only/on/mini", Digest: digest}}
 	labels := map[string]string{workers.WorkspaceIdentityLabelPrefix + "prepared": "true"}
 	for _, advertised := range []string{"", "sha256:wrong", digest} {
 		labels[workers.WorkspaceDigestLabelPrefix+"prepared"] = advertised

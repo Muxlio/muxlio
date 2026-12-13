@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/muxlio/muxlio-core/internal/integrations"
+	"github.com/muxlio/muxlio-core/internal/workers"
 )
 
 func TestSkillSourcePrefersDistributionOverWorkspace(t *testing.T) {
@@ -123,7 +124,7 @@ func readInitWorkspace(t *testing.T, root string) string {
 	if err := json.Unmarshal(raw, &config); err != nil {
 		t.Fatal(err)
 	}
-	return config.Workspaces[defaultWorkspaceID].Path
+	return config.Workspaces[workers.DefaultWorkspaceID].Path
 }
 
 func TestInitCLIHonorsExplicitWorkspaceAndPreservesItOnRepeat(t *testing.T) {
