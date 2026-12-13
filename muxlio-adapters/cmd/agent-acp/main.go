@@ -126,6 +126,10 @@ func execute(req *adapter.Request) adapter.Response {
 	}
 	client := acp.New(stdout, stdin)
 	meter := newACPAccounting(p.MeteringAuthority)
+	progress := newACPProgressLog(func(stream, value string) {
+		adapter.AppendLogChunk(stream, value)
+	})
+	defer progress.finish()
 	client.SessionReady = func(id string) { meter.session = id }
 	client.ValidateSessionID = func(id string) error {
 		if client.SessionUnavailable {
@@ -143,36 +147,35 @@ func execute(req *adapter.Request) adapter.Response {
 		meter.observe(raw)
 		return nil
 	}
-	client.Negotiated = func(caps acp.Capabilities) {
-		raw, _ := json.Marshal(caps)
-		adapter.AppendLogChunk("acp", "ACP protocol 1; agent capabilities: "+string(raw)+"; permission requests are denied")
+	client.Negotiated = func(_ acp.Capabilities) {
+		progress.diagnostic("[ACP] protocol 1 connected; permission requests are denied\n")
 	}
 	client.Update = func(raw json.RawMessage) error {
+		// Accounting sees the original event, independent of live log limits.
 		meter.observe(raw)
 		var update struct {
-			Kind    string          `json:"sessionUpdate"`
-			Content json.RawMessage `json:"content"`
+			Kind string `json:"sessionUpdate"`
 		}
 		if err := json.Unmarshal(raw, &update); err != nil {
 			return fmt.Errorf("invalid ACP update: %w", err)
 		}
 		switch update.Kind {
 		case "agent_message_chunk", "agent_thought_chunk", "user_message_chunk":
-			var content struct {
-				Type string  `json:"type"`
-				Text *string `json:"text"`
+			var message struct {
+				Content struct {
+					Type string  `json:"type"`
+					Text *string `json:"text"`
+				} `json:"content"`
 			}
-			if json.Unmarshal(update.Content, &content) != nil || content.Type == "" || (content.Type == "text" && content.Text == nil) {
+			if json.Unmarshal(raw, &message) != nil || message.Content.Type == "" || (message.Content.Type == "text" && message.Content.Text == nil) {
 				return fmt.Errorf("invalid ACP message chunk")
 			}
-			if update.Kind == "agent_message_chunk" && content.Type == "text" {
-				adapter.CaptureAgentText(&text, *content.Text)
-				return nil
+			if update.Kind == "agent_message_chunk" && message.Content.Type == "text" {
+				progress.agentText(&text, *message.Content.Text)
 			}
+		case "tool_call", "tool_call_update", "plan":
+			progress.observe(raw)
 		}
-		// Plans, tools, usage/context measurements and future updates are live
-		// diagnostics only. They are never durable checkpoints or token estimates.
-		adapter.AppendLogChunk("acp", string(raw))
 		return nil
 	}
 	prompt, err := adapter.ComposePrompt(req)
@@ -201,7 +204,7 @@ func execute(req *adapter.Request) adapter.Response {
 		_ = cmd.Process.Kill()
 		<-waited
 	}
-	adapter.AppendLogChunk("stderr", stderr.String())
+	progress.stderr(stderr.String())
 	if runErr == nil {
 		runErr = waitErr
 	}

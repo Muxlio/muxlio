@@ -32,12 +32,38 @@ printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"temporary-session","update":{"sessionUpdate":"plan","entries":[]}}}'
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"temporary-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"completed"}}}}'
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"temporary-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"read","status":"completed","content":[{"type":"content","content":{"type":"text","text":"tool result"}}]}}}'
+payload=$(cat large-update.jsonl)
+i=0
+while [ "$i" -lt 128 ]; do
+  printf '%s\n' "$payload"
+  i=$((i + 1))
+done
 printf 'true' > "$TEST_OUTPUT_DIR/valid"
 printf 'not json' > "$TEST_OUTPUT_DIR/invalid"
 printf 'artifact' > "$TEST_OUTPUT_DIR/report.txt"
 printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 `
 	if err := os.WriteFile(program, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// More than 20 MiB of cumulative ACP traffic; each frame is below the
+	// transport limit. The actual prompt response and output ports must survive.
+	private := strings.Repeat("PRIVATE_SOURCE_", 6000)
+	large, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "method": "session/update",
+		"params": map[string]any{"sessionId": "temporary-session", "update": map[string]any{
+			"sessionUpdate": "tool_call_update", "toolCallId": "edit-1", "title": "Edit file", "status": "completed",
+			"rawInput": map[string]any{"oldText": private},
+			"content":  []any{map[string]any{"type": "diff", "oldText": private, "newText": private}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(large)*128 < 20<<20 {
+		t.Fatal("verbose fixture too small")
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "large-update.jsonl"), large, 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("TEST_OUTPUT_DIR", scratch)
@@ -64,18 +90,32 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 	if err != nil {
 		t.Fatal(err)
 	}
-	var observed strings.Builder
+	var observed, agentText strings.Builder
 	for _, line := range strings.Split(strings.TrimSpace(string(progress)), "\n") {
 		var event contract.Progress
 		if err := json.Unmarshal([]byte(line), &event); err != nil || event.Stream == "" || event.OperationRef != nil {
 			t.Fatalf("invalid progress: %s", line)
 		}
 		observed.WriteString(event.Text)
+		if event.Stream == "agent" {
+			agentText.WriteString(event.Text)
+		}
 	}
-	for _, expected := range []string{"protocol 1", "plan", "usage_update", "tool_call_update", "completed"} {
+	if agentText.String() != "completed" {
+		t.Fatalf("unexpected agent stream: %q", agentText.String())
+	}
+	for _, expected := range []string{"protocol 1", "Plan:", "Completed: tool", "Completed: Edit file", "completed"} {
 		if !strings.Contains(observed.String(), expected) {
 			t.Fatalf("missing observable %q: %s", expected, observed.String())
 		}
+	}
+	for _, forbidden := range []string{"usage_update", "tool_call_update", "PRIVATE_SOURCE_", "rawInput", "rawOutput", "tool result"} {
+		if strings.Contains(observed.String(), forbidden) {
+			t.Fatalf("raw protocol data leaked: %q", forbidden)
+		}
+	}
+	if strings.Count(observed.String(), "Completed: Edit file") != 1 || len(progress) > 8<<10 {
+		t.Fatalf("verbose ACP traffic was not compacted: %d bytes", len(progress))
 	}
 	requests, err := os.ReadFile(filepath.Join(workspace, "requests.jsonl"))
 	if err != nil {
