@@ -125,7 +125,10 @@ func (s *Store) CollectGarbage(local *artifacts.Local, policy state.Retention, n
 }
 
 // CollectIdleGarbage requires the caller's HTTP maintenance gate. It refuses
-// cleanup while an engine or unfinished assignment could publish artifacts.
+// cleanup while a run is in progress, an assignment is active or uncertain,
+// or an attempt is unfinished or awaiting reconciliation. Dormant forks
+// and retired queued attempts that never reached a worker allow cleanup of
+// unrelated data. Manual CollectGarbage protects work run by run.
 func (s *Store) CollectIdleGarbage(local *artifacts.Local, policy state.Retention, now time.Time, approval string, workspaceRoot string) (*GCReport, error) {
 	return s.collectGarbage(local, policy, now, approval, true, workspaceRoot)
 }
@@ -142,8 +145,50 @@ func (s *Store) collectGarbage(local *artifacts.Local, policy state.Retention, n
 	}
 	defer tx.Rollback()
 	if idleOnly {
+		// Forks stay in created until an explicit start. A retired attempt
+		// can stay queued if the interpreter never recorded its conclusion.
+		// Cancellation and retry can leave no current dispatch row, so also
+		// check the activation's terminal state and retry boundary. Claims
+		// register a timing row even if no duration was reported.
 		var busy bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM runs WHERE state IN ('running','waiting')) OR EXISTS(SELECT 1 FROM assignments WHERE state IN ('active','uncertain'))`).Scan(&busy); err != nil {
+		if err := tx.QueryRow(`
+			SELECT EXISTS (
+				SELECT 1 FROM runs
+				WHERE state NOT IN ('succeeded','failed','cancelled')
+				  AND (state <> 'created' OR json_type(CAST(fork_json AS TEXT)) IS NOT 'object')
+			) OR EXISTS (
+				SELECT 1 FROM assignments WHERE state IN ('active','uncertain')
+			) OR EXISTS (
+				SELECT 1 FROM execution_attempts e
+				WHERE e.await_reconciliation_reason <> ''
+				   OR (e.state NOT IN ('succeeded','failed','cancelled','resolved') AND NOT (
+					e.state = 'queued' AND e.worker_started_at IS NULL AND e.operation_ref_json IS NULL
+					AND NOT EXISTS (
+						SELECT 1 FROM dispatches d
+						WHERE d.activation_id = e.activation_id AND d.run_id = e.run_id
+						  AND d.attempt_id = e.id AND d.state NOT IN ('cancelled','queue_expired')
+					)
+					AND NOT EXISTS (
+						SELECT 1 FROM assignments a
+						WHERE a.activation_id = e.activation_id AND a.attempt_id = e.id
+					)
+					AND NOT EXISTS (SELECT 1 FROM worker_execution_timings t WHERE t.attempt_id = e.id)
+					AND NOT EXISTS (SELECT 1 FROM worker_results w WHERE w.attempt_id = e.id)
+					AND (
+						EXISTS (
+							SELECT 1 FROM activations a
+							WHERE a.id = e.activation_id AND a.run_id = e.run_id
+							  AND (a.state IN ('succeeded','failed','cancelled')
+							       OR (a.attempt_base > 0 AND e.retry_number <= a.attempt_base))
+						)
+						OR EXISTS (
+							SELECT 1 FROM dispatches d
+							WHERE d.activation_id = e.activation_id AND d.run_id = e.run_id
+							  AND d.attempt_id = e.id AND d.state IN ('cancelled','queue_expired')
+						)
+					)
+				))
+			)`).Scan(&busy); err != nil {
 			return nil, err
 		}
 		if busy {

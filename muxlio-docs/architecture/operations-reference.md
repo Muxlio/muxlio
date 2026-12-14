@@ -21,7 +21,14 @@ names are identifiers; capability and readiness reports determine what is shown.
   write-only and are cleared from the creation form after saving.
 - **Retention** manages run, plan, and artifact pins and explicit run retention
   deadlines. The displayed policy is the CLI's default policy; offline GC flags
-  can override it. The default is 24 hours for event history, logs, artifacts, caches, and disposable run workspaces. Automatic maintenance checks every 15 minutes and proceeds only when there are no active engines, assignments, or HTTP requests. Manual GC retains its preview-and-approval operation.
+  can override it. The default is 24 hours for event history, logs, artifacts,
+  caches, and disposable run workspaces. Automatic maintenance checks every
+  15 minutes. It skips cleanup while an HTTP request is in flight, a run is
+  in progress, an assignment is active or uncertain, or an attempt is unfinished
+  or awaiting reconciliation. Dormant forks and retired queued attempts
+  that never reached a worker allow cleanup of
+  unrelated data. Active, pinned, and uncertain work stays protected. Manual
+  GC retains its preview-and-approval operation.
   Removing a pin does not immediately delete data. Artifact revision history is
   available in a run's Artifacts tab and by run ID in the artifact library.
 

@@ -19,6 +19,13 @@ func withMaintenanceGate(next http.Handler, gate *sync.RWMutex) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { gate.RLock(); defer gate.RUnlock(); next.ServeHTTP(w, r) })
 }
 
+// retentionCleanupInterval is how often automatic retention cleanup checks
+// for expired data. A check proceeds only when the runtime is idle (see
+// cleanupIdleRuntimeAt and Store.CollectIdleGarbage): active and
+// uncertain-state work blocks the check entirely, and pinned work is never
+// selected for removal.
+const retentionCleanupInterval = 15 * time.Minute
+
 // Runtime cleanup is allowed only with no active HTTP request, engine, or
 // unfinished worker assignment. Each apply rechecks idleness and reachability.
 func cleanupIdleRuntime(store *sqlite.Store, driver artifacts.Driver, dataDir string, gate *sync.RWMutex) (*sqlite.GCReport, error) {
@@ -61,7 +68,17 @@ func runRetentionMaintenance(ctx context.Context, store *sqlite.Store, driver ar
 			fmt.Fprintf(os.Stderr, "retention cleanup: %d workspaces, %d artifacts, %d bytes removed\n", len(report.Workspaces), len(report.Artifacts), bytes)
 		}
 	}
-	ticker := time.NewTicker(15 * time.Minute)
+	runRetentionCleanupLoop(ctx, retentionCleanupInterval, cleanup)
+}
+
+// runRetentionCleanupLoop runs cleanup on every tick of interval until ctx
+// is done. The first check happens one interval after startup, matching the
+// documented automatic cleanup cadence.
+func runRetentionCleanupLoop(ctx context.Context, interval time.Duration, cleanup func()) {
+	if interval <= 0 {
+		interval = retentionCleanupInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {

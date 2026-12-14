@@ -423,3 +423,321 @@ func TestGCApprovalRejectsReplacedLogRows(t *testing.T) {
 		t.Fatal("replacement log lost")
 	}
 }
+
+func TestIdleGCWaitsForNonTerminalAndUncertainWork(t *testing.T) {
+	for _, blocker := range []string{"created-run", "paused-run", "waiting-run", "active-assignment", "uncertain-assignment", "running-attempt", "queued-attempt", "detached-attempt", "awaiting-reconciliation-attempt", "reconciliation-attempt"} {
+		t.Run(blocker, func(t *testing.T) {
+			s := openTemp(t)
+			local, err := artifacts.NewLocal(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			blob, err := local.Put([]byte("expired-"+blocker), "")
+			must(err)
+			must(s.CreateRun(&state.Run{ID: "expired", Input: map[string]any{"digest": blob.Digest}}))
+			must(s.SetRunState("expired", "succeeded"))
+			must(s.CreateRun(&state.Run{ID: "blocker"}))
+			switch blocker {
+			case "created-run":
+				must(s.SetRunState("blocker", "created"))
+			case "paused-run":
+				must(s.SetRunState("blocker", "paused"))
+			case "waiting-run":
+				must(s.SetRunState("blocker", "waiting"))
+			case "active-assignment", "uncertain-assignment":
+				must(s.SetRunState("blocker", "succeeded"))
+				_, err = s.db.Exec(`INSERT INTO assignments(activation_id,run_id,worker_id,generation,lease_until,state) VALUES('act','blocker','worker',1,?,?)`, rfc3339(time.Now()), strings.TrimSuffix(blocker, "-assignment"))
+				must(err)
+			case "running-attempt", "queued-attempt", "detached-attempt":
+				must(s.SetRunState("blocker", "succeeded"))
+				must(s.RecordExecutionAttempt(state.ExecutionAttempt{ID: "attempt", RunID: "blocker", ActivationID: "act", State: strings.TrimSuffix(blocker, "-attempt"), Executor: "test"}))
+			case "awaiting-reconciliation-attempt":
+				// The state alone is unfinished/uncertain work, even with no
+				// recorded reconciliation reason.
+				must(s.SetRunState("blocker", "succeeded"))
+				must(s.RecordExecutionAttempt(state.ExecutionAttempt{ID: "attempt", RunID: "blocker", ActivationID: "act", State: "awaiting_reconciliation", Executor: "test"}))
+			case "reconciliation-attempt":
+				must(s.SetRunState("blocker", "succeeded"))
+				must(s.RecordExecutionAttempt(state.ExecutionAttempt{ID: "attempt", RunID: "blocker", ActivationID: "act", State: "failed", Executor: "test", AwaitReconciliationReason: "operator resolution required"}))
+			}
+			policy := state.Retention{EventHistory: time.Hour, StdoutStderr: time.Hour, Artifacts: time.Hour, Caches: time.Hour}
+			now := time.Now().Add(100 * time.Hour)
+			report, err := s.CollectIdleGarbage(local, policy, now, "", "")
+			if err != nil || report != nil {
+				t.Fatalf("idle cleanup ran while %s was pending: %+v %v", blocker, report, err)
+			}
+			if !local.Has(blob.Digest) {
+				t.Fatalf("busy idle cleanup removed expired artifact while %s was pending", blocker)
+			}
+			// Once the blocker reaches a terminal/resolved state the same
+			// idle check proceeds and collects the expired artifact.
+			switch blocker {
+			case "created-run", "paused-run", "waiting-run":
+				must(s.SetRunState("blocker", "succeeded"))
+			case "active-assignment", "uncertain-assignment":
+				_, err = s.db.Exec(`UPDATE assignments SET state='cancelled' WHERE run_id='blocker'`)
+				must(err)
+			case "running-attempt", "queued-attempt", "detached-attempt", "awaiting-reconciliation-attempt", "reconciliation-attempt":
+				_, err = s.db.Exec(`UPDATE execution_attempts SET state='failed',await_reconciliation_reason='' WHERE run_id='blocker'`)
+				must(err)
+			}
+			preview, err := s.CollectIdleGarbage(local, policy, now, "", "")
+			must(err)
+			if preview == nil {
+				t.Fatalf("idle cleanup still blocked after %s resolved", blocker)
+			}
+			applied, err := s.CollectIdleGarbage(local, policy, now, preview.Token, "")
+			must(err)
+			if !applied.Applied || local.Has(blob.Digest) {
+				t.Fatalf("idle cleanup after %s resolved did not collect expired artifact: %+v", blocker, applied)
+			}
+		})
+	}
+}
+
+func TestIdleGCWithDormantForkOrCancelledQueue(t *testing.T) {
+	for _, scope := range []string{
+		"dormant fork", "cancelled queue", "cancelled before enqueue",
+		"cancelled after queue expiry", "completed retry after cancellation", "completed retry after a worker claim",
+	} {
+		t.Run(scope, func(t *testing.T) {
+			s := openTemp(t)
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			local, err := artifacts.NewLocal(t.TempDir())
+			must(err)
+			putRun := func(id string) string {
+				t.Helper()
+				blob, err := local.Put([]byte(id), "")
+				must(err)
+				must(s.CreateRun(&state.Run{ID: id, Input: map[string]any{"digest": blob.Digest}}))
+				return blob.Digest
+			}
+
+			expiredDigest := putRun("expired")
+			must(s.SetRunState("expired", "succeeded"))
+			protectedDigest := putRun("protected")
+			attempt := state.ExecutionAttempt{
+				ID: "attempt", RunID: "protected", ActivationID: "act",
+				RetryNumber: 1, State: "queued", Effect: "pure", Executor: "test",
+			}
+			if scope == "dormant fork" {
+				must(s.SetRunState("protected", "succeeded"))
+				must(s.CreateRun(&state.Run{ID: "fork", Fork: &state.ForkProvenance{SourceRunID: "protected"}}))
+			} else {
+				must(s.SetRunState("protected", "running"))
+				must(s.CreateActivation(&state.Activation{ID: "act", NodeID: "node", RunID: "protected", State: "running"}))
+				must(s.RecordExecutionAttempt(attempt))
+				if scope != "cancelled before enqueue" {
+					request, err := json.Marshal(map[string]any{"executor": "test", "queueDeadline": time.Now().Add(-time.Minute)})
+					must(err)
+					must(s.EnqueueDispatch(state.Dispatch{AssignmentID: "dispatch", ActivationID: "act",
+						RunID: "protected", AttemptID: "attempt", Executor: "test", Request: request}))
+				}
+				if scope == "cancelled after queue expiry" {
+					expired, err := s.ExpireQueuedAttempt(attempt.ID, time.Now())
+					must(err)
+					if !expired {
+						t.Fatal("queue expiry did not apply")
+					}
+				}
+				if scope == "completed retry after a worker claim" {
+					_, err := s.ClaimAssignment(state.Assignment{RunID: "protected", ActivationID: "act",
+						AttemptID: "attempt", AssignmentID: "dispatch", WorkerID: "worker", LeaseUntil: time.Now().Add(time.Minute)})
+					must(err)
+				}
+				changed, err := s.CancelRunWithWork("protected", []string{"running"})
+				must(err)
+				if !changed {
+					t.Fatal("cancellation did not apply")
+				}
+				if strings.HasPrefix(scope, "completed retry") {
+					must(s.RetryRun("protected"))
+					replacement := attempt
+					replacement.ID, replacement.RetryNumber, replacement.State = "replacement", 2, "succeeded"
+					if scope == "completed retry after a worker claim" {
+						generation, err := s.ClaimAssignment(state.Assignment{RunID: "protected", ActivationID: "act",
+							AttemptID: replacement.ID, AssignmentID: "new-dispatch", WorkerID: "worker", LeaseUntil: time.Now().Add(time.Minute)})
+						must(err)
+						completed, err := s.CompleteAssignment("act", generation)
+						must(err)
+						if !completed {
+							t.Fatal("replacement claim did not complete")
+						}
+					}
+					must(s.RecordExecutionAttempt(replacement))
+					must(s.SetActivationState("act", "succeeded"))
+					must(s.SetRunState("protected", "succeeded"))
+				}
+			}
+
+			policy := state.DefaultRetention()
+			now := time.Now().Add(48 * time.Hour)
+			preview, err := s.CollectIdleGarbage(local, policy, now, "", "")
+			must(err)
+			if scope == "completed retry after a worker claim" {
+				if preview != nil {
+					t.Fatal("previous worker claim must still block cleanup")
+				}
+				return
+			}
+			if preview == nil {
+				t.Fatalf("%s blocked automatic cleanup", scope)
+			}
+			report, err := s.CollectIdleGarbage(local, policy, now, preview.Token, "")
+			must(err)
+			if report == nil || !report.Applied || local.Has(expiredDigest) || !local.Has(protectedDigest) {
+				t.Fatalf("cleanup should collect unrelated data and retain protected data: %+v", report)
+			}
+
+			if scope == "dormant fork" {
+				must(s.SetRunState("fork", "running"))
+			} else {
+				attempt.AwaitReconciliationReason = "operator resolution required"
+				must(s.RecordExecutionAttempt(attempt))
+			}
+			report, err = s.CollectIdleGarbage(local, policy, now, "", "")
+			must(err)
+			if report != nil {
+				t.Fatalf("automatic cleanup should wait for active or uncertain work: %+v", report)
+			}
+		})
+	}
+}
+
+func TestIdleGCRetainsPinnedRunPlanAndArtifact(t *testing.T) {
+	s := openTemp(t)
+	local, err := artifacts.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	put := func(name string) string {
+		t.Helper()
+		b, err := local.Put([]byte(name), "")
+		must(err)
+		return b.Digest
+	}
+	expiredBlob := put("expired")
+	pinnedBlob := put("pinned-run")
+	for _, tc := range []struct{ id, digest string }{{"expired", expiredBlob}, {"pinned", pinnedBlob}} {
+		id := tc.id
+		must(s.CreateRun(&state.Run{ID: id, Input: map[string]any{"digest": tc.digest}}))
+		must(s.SetRunState(id, "succeeded"))
+		must(s.AppendLogChunk(state.LogChunk{RunID: id, ActivationID: "old", Stream: "stdout", Seq: 1, Data: []byte("log"), Timestamp: time.Now()}))
+	}
+	must(s.PinRetention("run", "pinned", true))
+	pinnedArtifact := put("pinned-artifact")
+	must(s.PinRetention("artifact", pinnedArtifact, true))
+	planArtifact := put("pinned-plan-artifact")
+	planA := "sha256:" + strings.Repeat("a", 64)
+	must(s.SaveWorkflowVersion(planA, []byte(fmt.Sprintf(`{"file":{"digest":"%s"}}`, planArtifact))))
+	must(s.PinRetention("plan", planA, true))
+	must(s.SaveWorkflowVersion("unused", []byte(`{}`)))
+
+	policy := state.Retention{EventHistory: time.Hour, StdoutStderr: time.Hour, Artifacts: time.Hour, Caches: time.Hour}
+	now := time.Now().Add(100 * time.Hour)
+	preview, err := s.CollectIdleGarbage(local, policy, now, "", "")
+	must(err)
+	if preview == nil {
+		t.Fatal("idle cleanup did not run on an idle runtime")
+	}
+	for _, candidate := range preview.Artifacts {
+		switch candidate.Digest {
+		case pinnedBlob, pinnedArtifact, planArtifact:
+			t.Fatalf("idle cleanup selected pinned artifact %s", candidate.Digest)
+		}
+	}
+	if preview.Events["pinned"] != 0 || preview.Logs["pinned"] != 0 {
+		t.Fatalf("idle cleanup selected pinned run history: %+v", preview)
+	}
+	for _, plan := range preview.Plans {
+		if plan == planA {
+			t.Fatal("idle cleanup selected pinned plan")
+		}
+	}
+	applied, err := s.CollectIdleGarbage(local, policy, now, preview.Token, "")
+	must(err)
+	if !applied.Applied {
+		t.Fatal("idle cleanup did not apply")
+	}
+	if local.Has(expiredBlob) {
+		t.Fatal("idle cleanup retained expired artifact")
+	}
+	for name, digest := range map[string]string{"pinned run": pinnedBlob, "pinned artifact": pinnedArtifact, "pinned plan artifact": planArtifact} {
+		if !local.Has(digest) {
+			t.Errorf("idle cleanup removed %s", name)
+		}
+	}
+	events, err := s.GetEvents("pinned", 0, 0)
+	must(err)
+	if len(events) == 0 {
+		t.Fatal("idle cleanup removed pinned run events")
+	}
+	events, err = s.GetEvents("expired", 0, 0)
+	must(err)
+	if len(events) != 0 {
+		t.Fatalf("idle cleanup retained expired events: %+v", events)
+	}
+}
+
+// Terminal failed/cancelled runs and finished, resolved, or cancelled attempts
+// and assignments must not block the automatic check forever: once work is
+// finished the runtime is idle again and expired data is collected.
+func TestIdleGCProceedsForTerminalRunsAndAttempts(t *testing.T) {
+	s := openTemp(t)
+	local, err := artifacts.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	blob, err := local.Put([]byte("expired-terminal"), "")
+	must(err)
+	must(s.CreateRun(&state.Run{ID: "expired", Input: map[string]any{"digest": blob.Digest}}))
+	must(s.SetRunState("expired", "succeeded"))
+
+	must(s.CreateRun(&state.Run{ID: "failed-run"}))
+	must(s.SetRunState("failed-run", "failed"))
+	must(s.RecordExecutionAttempt(state.ExecutionAttempt{ID: "attempt-failed", RunID: "failed-run", ActivationID: "act-failed", State: "failed", Executor: "test"}))
+	_, err = s.db.Exec(`UPDATE execution_attempts SET state='resolved',await_reconciliation_reason='' WHERE id='attempt-failed'`)
+	must(err)
+	_, err = s.db.Exec(`INSERT INTO assignments(activation_id,run_id,worker_id,generation,lease_until,state) VALUES('act-failed','failed-run','worker',1,?,'cancelled')`, rfc3339(time.Now()))
+	must(err)
+
+	must(s.CreateRun(&state.Run{ID: "cancelled-run"}))
+	must(s.SetRunState("cancelled-run", "cancelled"))
+	must(s.RecordExecutionAttempt(state.ExecutionAttempt{ID: "attempt-cancelled", RunID: "cancelled-run", ActivationID: "act-cancelled", State: "cancelled", Executor: "test"}))
+
+	policy := state.Retention{EventHistory: time.Hour, StdoutStderr: time.Hour, Artifacts: time.Hour, Caches: time.Hour}
+	now := time.Now().Add(100 * time.Hour)
+	preview, err := s.CollectIdleGarbage(local, policy, now, "", "")
+	must(err)
+	if preview == nil {
+		t.Fatal("idle cleanup blocked by terminal failed/cancelled work")
+	}
+	applied, err := s.CollectIdleGarbage(local, policy, now, preview.Token, "")
+	must(err)
+	if !applied.Applied || local.Has(blob.Digest) {
+		t.Fatalf("idle cleanup did not collect expired artifact: %+v", applied)
+	}
+}
