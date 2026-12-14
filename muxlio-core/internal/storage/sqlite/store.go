@@ -3375,6 +3375,32 @@ func (s *Store) recordFencedWorkerCompletion(a state.Assignment, terminalState s
 	if n != 1 {
 		return false, tx.Commit()
 	}
+	// Cancellation and worker return can both commit before the interpreter
+	// records the attempt's final state. Close a stopped, side-effect-free
+	// attempt in the acknowledgement transaction without accepting its result.
+	finishedAt := rfc3339(time.Now())
+	const failure = "Run cancelled and worker termination confirmed"
+	var retryNumber int
+	var executor, startedAt string
+	err = tx.QueryRow(`UPDATE execution_attempts SET state='cancelled', finished_at=?, failure=?
+		WHERE id=? AND run_id=? AND activation_id=? AND state IN ('queued','running')
+		  AND effect IN ('none','pure') AND await_reconciliation_reason=''
+		  AND operation_ref_json IS NULL AND operation_attempt_id=''
+		  AND NOT EXISTS (SELECT 1 FROM worker_results WHERE attempt_id=execution_attempts.id)
+		  AND EXISTS (SELECT 1 FROM runs WHERE id=execution_attempts.run_id AND state='cancelled')
+		RETURNING retry_number,executor,started_at`, finishedAt, failure, a.AttemptID, a.RunID, a.ActivationID).
+		Scan(&retryNumber, &executor, &startedAt)
+	if err != nil && err != sql.ErrNoRows {
+		return false, err
+	}
+	if err == nil {
+		if err := appendEvent(tx, a.RunID, state.EventExecutionAttempt, a.ActivationID, map[string]any{
+			"attemptId": a.AttemptID, "retryNumber": retryNumber, "executor": executor, "state": "cancelled",
+			"startedAt": startedAt, "finishedAt": finishedAt, "failure": failure,
+		}); err != nil {
+			return false, err
+		}
+	}
 	if _, err := tx.Exec(`DELETE FROM exclusive_resources WHERE attempt_id=?`, a.AttemptID); err != nil {
 		return false, err
 	}

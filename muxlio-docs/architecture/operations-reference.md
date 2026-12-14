@@ -25,10 +25,11 @@ names are identifiers; capability and readiness reports determine what is shown.
   caches, and disposable run workspaces. Automatic maintenance checks every
   15 minutes. It skips cleanup while an HTTP request is in flight, a run is
   in progress, an assignment is active or uncertain, or an attempt is unfinished
-  or awaiting reconciliation. Dormant forks and retired queued attempts
-  that never reached a worker allow cleanup of
-  unrelated data. Active, pinned, and uncertain work stays protected. Manual
-  GC retains its preview-and-approval operation.
+  or awaiting reconciliation. Dormant forks, retired attempts that never
+  reached a worker, and cancelled side-effect-free attempts with confirmed
+  worker termination allow cleanup of unrelated data. Active, pinned, and
+  uncertain work stays protected. Manual GC retains its preview-and-approval
+  operation.
   Removing a pin does not immediately delete data. Artifact revision history is
   available in a run's Artifacts tab and by run ID in the artifact library.
 

@@ -615,6 +615,121 @@ func TestIdleGCWithDormantForkOrCancelledQueue(t *testing.T) {
 	}
 }
 
+func TestIdleGCAfterCancelledWorkerReturns(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		returned    bool
+		legacy      bool
+		pending     bool
+		wantCleanup bool
+	}{
+		{name: "confirmed return", returned: true, wantCleanup: true},
+		{name: "legacy confirmed return", returned: true, legacy: true, wantCleanup: true},
+		{name: "evidence only"},
+		{name: "pending remote operation", returned: true, pending: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "coordinator.db")
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			s, err := Open(path)
+			must(err)
+			defer func() { s.Close() }()
+			local, err := artifacts.NewLocal(t.TempDir())
+			must(err)
+			blob, err := local.Put([]byte("unrelated expired data"), "")
+			must(err)
+			must(s.CreateRun(&state.Run{ID: "expired", Input: map[string]any{"digest": blob.Digest}}))
+			must(s.SetRunState("expired", "succeeded"))
+
+			must(s.CreateRun(&state.Run{ID: "run"}))
+			must(s.SetRunState("run", "running"))
+			must(s.CreateActivation(&state.Activation{ID: "act", NodeID: "node", RunID: "run", State: "running"}))
+			must(s.RecordExecutionAttempt(state.ExecutionAttempt{
+				ID: "attempt", RunID: "run", ActivationID: "act", RetryNumber: 1,
+				State: "queued", Effect: "pure", Executor: "test",
+			}))
+			must(s.EnqueueDispatch(state.Dispatch{AssignmentID: "dispatch", ActivationID: "act",
+				RunID: "run", AttemptID: "attempt", Executor: "test", Request: []byte(`{"executor":"test","effect":"pure"}`)}))
+			must(s.RegisterWorker(state.Worker{ID: "worker", Capacity: 1,
+				Capabilities: []state.WorkerCapability{{Name: "test"}}, LastSeen: time.Now()}))
+			dispatch, _, err := s.ClaimDispatch("worker", time.Now().Add(time.Minute))
+			must(err)
+			if dispatch == nil {
+				t.Fatal("dispatch was never claimed")
+			}
+			assignments, err := s.ListAssignments("run")
+			must(err)
+			if len(assignments) != 1 {
+				t.Fatalf("assignments: %+v", assignments)
+			}
+			changed, err := s.CancelRunWithWork("run", []string{"running"})
+			must(err)
+			if !changed {
+				t.Fatal("cancellation did not apply")
+			}
+
+			var payload []byte
+			if tc.legacy || tc.pending || !tc.returned {
+				evidence := map[string]any{"assignment": assignments[0], "executorReturned": tc.returned}
+				if tc.pending {
+					evidence["remoteTask"] = map[string]any{"id": "remote", "pending": true}
+				}
+				payload, err = json.Marshal(evidence)
+				must(err)
+			}
+			must(s.RecordFencedWorkerCompletion(assignments[0], "cancelled", payload, tc.returned))
+			if tc.legacy {
+				// Older coordinators kept the acknowledgement and receipt
+				// but could crash before writing the attempt's final state.
+				_, err = s.db.Exec(`UPDATE execution_attempts SET state='running',finished_at=?,failure='' WHERE id='attempt'`, rfc3339(time.Time{}))
+				must(err)
+			}
+			must(s.Close())
+			s, err = Open(path)
+			must(err)
+			_, err = s.CancelRunWithWork("run", nil)
+			must(err)
+
+			attempts, err := s.ListExecutionAttempts("run", "act")
+			must(err)
+			if len(attempts) != 1 {
+				t.Fatalf("attempts: %+v", attempts)
+			}
+			wantState := "running"
+			if tc.wantCleanup && !tc.legacy {
+				wantState = "cancelled"
+			}
+			if attempts[0].State != wantState || (attempts[0].AwaitReconciliationReason != "") != tc.pending {
+				t.Fatalf("attempt after reopen: %+v", attempts[0])
+			}
+			result, err := s.WorkerResult("attempt")
+			must(err)
+			if result != nil {
+				t.Fatal("fenced acknowledgement committed a worker result")
+			}
+
+			policy, now := state.DefaultRetention(), time.Now().Add(48*time.Hour)
+			preview, err := s.CollectIdleGarbage(local, policy, now, "", "")
+			must(err)
+			if (preview != nil) != tc.wantCleanup {
+				t.Fatalf("idle cleanup preview: %+v", preview)
+			}
+			if tc.wantCleanup {
+				report, err := s.CollectIdleGarbage(local, policy, now, preview.Token, "")
+				must(err)
+				if report == nil || !report.Applied || local.Has(blob.Digest) {
+					t.Fatalf("cleanup did not collect unrelated data: %+v", report)
+				}
+			}
+		})
+	}
+}
+
 func TestIdleGCRetainsPinnedRunPlanAndArtifact(t *testing.T) {
 	s := openTemp(t)
 	local, err := artifacts.NewLocal(t.TempDir())

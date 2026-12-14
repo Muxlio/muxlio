@@ -654,3 +654,55 @@ test("the webhook creation form discovers environment profiles and submits the s
   assert.equal(triggerBody.workflowDigest, digest);
   assert.equal(triggerBody.workspaceId, "default");
 });
+
+test("retention pins summary is spaced from the pins table", async () => {
+  const elements = Object.fromEntries(
+    ["retentionPins", "retentionPolicy"].map((id) => [id, { innerHTML: "" }]),
+  );
+  const context = vm.createContext({
+    document: {
+      addEventListener() {},
+      getElementById: (id) => elements[id] ?? null,
+      querySelectorAll: () => [],
+    },
+    loadWorkers() {},
+    attemptRowMarkup() {},
+    renderRunOperations() {},
+    showWbTab() {},
+    api: async (path: string) => {
+      assert.match(path, /^\/v1\/retention\?offset=0&limit=50$/);
+      return {
+        total: 2,
+        pins: [{ kind: "run", id: "run-a" }],
+        hasMore: false,
+        policy: {},
+      };
+    },
+    replaceHTMLPreservingDetails: (el, html) => (el.innerHTML = html),
+    stateClass: String,
+    esc: String,
+    date: String,
+    fmtDuration: String,
+  });
+  vm.runInContext(hub, context);
+  await vm.runInContext("loadRetention()", context);
+  const html = elements.retentionPins.innerHTML;
+  assert.match(
+    html,
+    /^<p class="subtle retention-pins-summary">/,
+    "summary should be a direct child of #retentionPins so the spacing rule applies",
+  );
+  assert.match(html, /2 explicit pins\./);
+  assert.match(html, /Kind/);
+  assert.match(html, /Pinned identity/);
+  assert.ok(
+    html.indexOf("retention-pins-summary") < html.indexOf("tablebox"),
+    "summary should precede the pins table",
+  );
+  const css = readFileSync(new URL("../dist/app.css", import.meta.url), "utf8");
+  assert.match(
+    css,
+    /#retentionPins>\.retention-pins-summary\{margin:0 0 16px\}/,
+    "retention summary should have bottom spacing before the table",
+  );
+});

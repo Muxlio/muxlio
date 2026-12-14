@@ -127,8 +127,8 @@ func (s *Store) CollectGarbage(local *artifacts.Local, policy state.Retention, n
 // CollectIdleGarbage requires the caller's HTTP maintenance gate. It refuses
 // cleanup while a run is in progress, an assignment is active or uncertain,
 // or an attempt is unfinished or awaiting reconciliation. Dormant forks
-// and retired queued attempts that never reached a worker allow cleanup of
-// unrelated data. Manual CollectGarbage protects work run by run.
+// and retired attempts allow cleanup of unrelated data. Manual CollectGarbage
+// protects work run by run.
 func (s *Store) CollectIdleGarbage(local *artifacts.Local, policy state.Retention, now time.Time, approval string, workspaceRoot string) (*GCReport, error) {
 	return s.collectGarbage(local, policy, now, approval, true, workspaceRoot)
 }
@@ -188,6 +188,35 @@ func (s *Store) collectGarbage(local *artifacts.Local, policy state.Retention, n
 						)
 					)
 				))
+				AND NOT (
+					e.await_reconciliation_reason = '' AND e.state IN ('queued','running')
+					AND e.effect IN ('none','pure') AND e.operation_ref_json IS NULL AND e.operation_attempt_id = ''
+					AND EXISTS (
+						SELECT 1 FROM runs r
+						JOIN assignments a ON a.run_id = r.id AND a.activation_id = e.activation_id AND a.attempt_id = e.id
+						JOIN dispatches d ON d.assignment_id = a.assignment_id AND d.run_id = a.run_id
+						                 AND d.activation_id = a.activation_id AND d.attempt_id = a.attempt_id
+						WHERE r.id = e.run_id AND r.state = 'cancelled' AND d.state = 'cancelled'
+						  AND a.state IN ('succeeded','failed','cancelled')
+						  AND (a.state = 'succeeded' OR EXISTS (
+							SELECT 1 FROM (
+								SELECT CAST(payload_json AS TEXT) AS payload
+								FROM worker_diagnostics WHERE attempt_id = e.id
+							)
+							WHERE CASE WHEN json_valid(payload) THEN
+								json_type(payload, '$.executorReturned') = 'true'
+								AND json_extract(payload, '$.assignment.assignmentId') = a.assignment_id
+								AND json_extract(payload, '$.assignment.attemptId') = a.attempt_id
+								AND json_extract(payload, '$.assignment.runId') = a.run_id
+								AND json_extract(payload, '$.assignment.activationId') = a.activation_id
+								AND json_extract(payload, '$.assignment.workerId') = a.worker_id
+								AND json_extract(payload, '$.assignment.coordinatorEpoch') = a.coordinator_epoch
+								AND json_extract(payload, '$.assignment.generation') IN (a.generation, a.generation - 1)
+								AND json_extract(payload, '$.remoteTask.pending') IS NOT 1
+							ELSE 0 END
+						  ))
+					)
+				)
 			)`).Scan(&busy); err != nil {
 			return nil, err
 		}

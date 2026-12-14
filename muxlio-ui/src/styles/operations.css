@@ -29,6 +29,7 @@
 .ops-comparison-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin:22px 0}.ops-comparison-side{min-width:0}.ops-comparison-side h2{font-size:14px;overflow-wrap:anywhere}.ops-comparison-side p{font-size:12px;color:var(--muted)}.ops-comparison-side .usage-grid{grid-template-columns:1fr}.ops-comparison-side .usage-card dd{font-size:20px}
 .ops-evidence-group{margin:20px 0}.ops-evidence-group h3{font-size:14px}.ops-evidence-group .ops-metric>strong{font-size:18px}
 #automationHistory:not(:empty),#evidenceDetail:not(:empty){margin-top:28px;border-top:1px solid var(--border);padding-top:20px}
+#retentionPins>.retention-pins-summary{margin:0 0 16px}
 #runOperationalControls .ops-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}#runOperationalControls .ops-metric>strong{font-size:16px}
 .rail .nav{flex-shrink:0}.rail{overflow-y:auto}
 @media(max-width:760px){.ops-compare-form,.ops-import-form,.ops-comparison-columns{grid-template-columns:1fr}.ops-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.ops-dialog{padding:18px}.ops-form .btn{justify-self:start}}
