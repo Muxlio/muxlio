@@ -17,6 +17,7 @@
     "test:release-acceptance": "node --test muxlio-testing/acceptance/release-acceptance.test.mjs",
     "test:release-version": "bash scripts/version_test.sh",
     "test:release-candidate": "bash scripts/release-candidate_test.sh",
+    "test:release-publish": "bash scripts/release-publish_test.sh",
     "setup": "bash scripts/setup.sh",
     "release": "bash scripts/release.sh",
     "upgrade": "bash scripts/upgrade.sh",

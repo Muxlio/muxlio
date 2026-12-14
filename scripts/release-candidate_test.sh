@@ -154,15 +154,16 @@ expect_resolve_fail "invalid VERSION at candidate is rejected" "Invalid product 
   --repo "$fixture" --ref "$c_bad_version" --dry-run true
 git -C "$fixture" update-ref refs/heads/main "$c_rc"
 
-# ── Resolution: tag conflicts and duplicates ─────────────────────────────────
+# ── Resolution: tag conflicts and same-candidate retries ─────────────────────
 
 git -C "$fixture" tag v1.2.3 "$c_rc"
 expect_resolve_fail "tag for version at a different commit conflicts" "Release conflict.*already exists" \
   --repo "$fixture" --ref "$c_stable" --dry-run true
 git -C "$fixture" tag -d v1.2.3 >/dev/null
 git -C "$fixture" tag v1.2.3 "$c_stable"
-expect_resolve_fail "tag for version at the candidate is a duplicate" "Duplicate release candidate" \
-  --repo "$fixture" --ref "$c_stable" --dry-run true
+run_resolve "$fixture" "$c_stable" true "$tmp/tag-at-candidate.json"
+[[ "$(manifest_field "$tmp/tag-at-candidate.json" existingTagAtCandidate)" == "true" ]] || fail "existing candidate tag was not recorded"
+ok "tag for version at the candidate is recorded for safe resume/idempotency"
 git -C "$fixture" tag -d v1.2.3 >/dev/null
 git -C "$fixture" tag v9.9.9 "$c_stable"
 expect_resolve_fail "candidate already tagged with another version conflicts" "already tagged" \
@@ -348,13 +349,18 @@ ok "run steps use the explicit bash shell so tee pipelines cannot mask failures"
 
 grep -Eq '^permissions:' "$workflow" || fail "top-level permissions missing"
 grep -Eq 'contents:[[:space:]]*read' "$workflow" || fail "contents: read missing"
-if grep -Eq 'contents:[[:space:]]*write' "$workflow"; then
-  fail "release-candidate jobs must not request contents: write"
+publish_release_block="$(awk '/^  publish-release:/{flag=1} flag{print} /^  [a-z-]+:/{if(flag && NR>1 && $0 !~ /^  publish-release:/) exit}' "$workflow")"
+if printf '%s\n' "$workflow" | awk '/^  publish-release:/{exit} {print}' | grep -Eq 'contents:[[:space:]]*write|attestations:[[:space:]]*write|id-token:[[:space:]]*write'; then
+  fail "only publish-release may request write/attestation permissions"
 fi
+for permission in 'contents: write' 'id-token: write' 'attestations: write'; do
+  printf '%s\n' "$publish_release_block" | grep -Fq "$permission" || fail "publish-release missing scoped permission: $permission"
+done
 secret_refs="$(grep -c 'secrets\.' "$workflow" || true)"
-[[ "$secret_refs" == "1" ]] || fail "expected exactly one secret reference (the optional real-agent job), found $secret_refs"
+[[ "$secret_refs" == "2" ]] || fail "expected only the optional real-agent and protected publisher token references, found $secret_refs"
 grep -q 'secrets.MUXLIO_REAL_CLIENTS' "$workflow" || fail "the single secret reference must be the isolated real-agent manifest"
-ok "jobs are contents:read with no release secrets (optional real-agent job excluded)"
+grep -q 'secrets.GITHUB_TOKEN' "$workflow" || fail "protected publisher token reference is missing"
+ok "write/attestation permissions and credentials are scoped to the protected publisher"
 
 for forbidden in 'release-formula' 'gh release' 'git tag' 'git push' 'action-gh-release' 'softprops'; do
   if grep -Fq "$forbidden" "$workflow"; then
@@ -363,7 +369,7 @@ for forbidden in 'release-formula' 'gh release' 'git tag' 'git push' 'action-gh-
 done
 ok "workflow creates no tags, releases, or formula commits"
 
-for job in resolve typescript-checks go-checks build release-acceptance upgrade-compatibility real-agent-acceptance publish-candidate; do
+for job in resolve typescript-checks go-checks build release-acceptance upgrade-compatibility real-agent-acceptance publish-candidate publish-release; do
   grep -Eq "^  ${job}:" "$workflow" || fail "workflow job missing: $job"
 done
 publish_block="$(awk '/^  publish-candidate:/{flag=1} flag{print} /^  [a-z-]+:/{if(flag && NR>1 && $0 !~ /^  publish-candidate:/) exit}' "$workflow")"
@@ -409,7 +415,7 @@ node_pin_count="$(grep -c 'node-version:[[:space:]]*"22"' "$workflow" || true)"
 [[ "$node_pin_count" -ge 8 ]] || fail "every job that runs Node-based scripts must pin Node 22 (found $node_pin_count setup-node pins; resolve and publish-candidate included)"
 while IFS= read -r uses_line; do
   case "$uses_line" in
-    *actions/checkout@11d5960a326750d5838078e36cf38b85af677262*|*actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff*|*actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020*|*actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02*|*actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093*) ;;
+    *actions/checkout@11d5960a326750d5838078e36cf38b85af677262*|*actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff*|*actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020*|*actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02*|*actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093*|*actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be*) ;;
     *) fail "unpinned or unexpected action: $uses_line" ;;
   esac
 done < <(grep -E '^[[:space:]-]*uses:' "$workflow")

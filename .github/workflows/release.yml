@@ -1,6 +1,8 @@
 name: Release candidate
 
-# Manually dispatched, read-only release-candidate pipeline.
+# Manually dispatched release-candidate pipeline. Candidate validation and
+# build jobs are read-only; publication is a separate protected job gated by
+# every mandatory acceptance result and explicit dry_run=false authorization.
 #
 # A maintainer dispatches this workflow from `main`, names one reviewed
 # commit already on protected main, and (by default) runs it as a dry run.
@@ -9,11 +11,10 @@ name: Release candidate
 # conflicts. Every later job checks out that exact SHA and re-runs the CI
 # checks, builds the four native platform archives, and tests the final
 # archive bytes. The publish gate only uploads a validated candidate
-# bundle as a workflow artifact: this workflow holds `contents: read`,
-# uses no release secrets, and never creates tags, GitHub releases, formula
-# commits, or any other change to `main`. Tagging/formula publication stays
-# a separate, manual maintainer step after inspecting the bundle (see
-# muxlio-docs/release-candidate.md).
+# bundle as a workflow artifact. Only the `publish-release` job receives
+# write/attestation permissions, and it runs behind the protected `release`
+# environment. See muxlio-docs/release-candidate.md for verification and
+# repository immutable-release configuration.
 #
 # Version preparation remains an ordinary reviewed pull request that
 # updates VERSION, CHANGELOG.md, and the Go fallback versions together;
@@ -592,5 +593,94 @@ jobs:
             echo "### Candidate bundle ready: $CANDIDATE_ID"
             echo "Dry run: $DRY_RUN"
             echo "Download artifact \`muxlio-release-candidate-${VERSION}-${COMMIT}\` from this run to inspect the archives, manifests, checksums, and reports."
-            echo "This workflow created no tag, GitHub release, or formula commit; publication remains a manual maintainer step."
+            echo "Publication runs only when dry_run=false and the protected release environment is approved."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ── Separately permissioned immutable release publication ──────────────────
+  publish-release:
+    name: Publish immutable GitHub release
+    needs: [resolve, typescript-checks, go-checks, build, release-acceptance, upgrade-compatibility, publish-candidate]
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      needs.resolve.outputs.dry_run == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      COMMIT: ${{ needs.resolve.outputs.commit }}
+      DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+      BUNDLE: ${{ runner.temp }}/candidate
+      ASSETS: ${{ runner.temp }}/release-assets
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: muxlio-core/go.sum
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Download the validated candidate bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: muxlio-release-candidate-${{ needs.resolve.outputs.version }}-${{ needs.resolve.outputs.commit }}
+          path: ${{ runner.temp }}/candidate
+
+      - name: Recheck candidate identity and validated artifact bytes
+        run: >-
+          bash scripts/release-candidate.sh verify-candidate
+          --manifest "$BUNDLE/candidate-manifest.json"
+          --artifacts-dir "$BUNDLE"
+          --expect-dry-run false
+
+      - name: Assemble release assets without rebuilding
+        run: >-
+          node scripts/release-publish.mjs assemble
+          --repo "$GITHUB_WORKSPACE"
+          --manifest "$BUNDLE/candidate-manifest.json"
+          --artifacts-dir "$BUNDLE"
+          --output-dir "$ASSETS"
+          --expect-commit "$COMMIT"
+          --expect-version "$VERSION"
+
+      - name: Attest exact platform archive digests
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: ${{ runner.temp }}/release-assets/muxlio_*.tar.gz
+
+      - name: Publish or safely resume the draft release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: >-
+          node scripts/release-publish.mjs publish
+          --repo "$GITHUB_WORKSPACE"
+          --manifest "$BUNDLE/candidate-manifest.json"
+          --artifacts-dir "$BUNDLE"
+          --output-dir "$ASSETS"
+          --repo-slug "$GITHUB_REPOSITORY"
+          --expect-commit "$COMMIT"
+          --expect-version "$VERSION"
+
+      - name: Publication summary
+        if: always()
+        run: |
+          {
+            echo "### Release publication"
+            echo "Candidate: $VERSION ($COMMIT)"
+            echo "The release job is restricted to main, dry_run=false, and the protected release environment."
+            echo "Verify asset integrity with checksums.txt and release-manifest.json; verify authenticity with GitHub artifact attestations."
           } >> "$GITHUB_STEP_SUMMARY"

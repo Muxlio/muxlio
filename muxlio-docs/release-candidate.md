@@ -2,12 +2,13 @@
 
 The `Release candidate` workflow (`.github/workflows/release.yml`) builds
 and validates one release candidate from one reviewed commit. It is
-**manually dispatched only**, defaults to a **dry run**, and is read-only:
-every job runs with `contents: read`, no release secrets are used, and the
-workflow never creates a tag, a GitHub release, a formula commit, or any
-other change to `main`. Publication is the validated bundle artifact it
-uploads at the end; tagging and Homebrew formula updates remain separate,
-manual maintainer steps after inspecting that bundle.
+**manually dispatched only**, defaults to a **dry run**, and keeps all
+validation/build jobs read-only. When dispatched from `main` with
+`dry_run=false`, a separate `publish-release` job waits for every required
+acceptance result and approval in the protected `release` environment. That
+job rechecks the candidate and exact saved archive bytes, creates
+attestations, and publishes an immutable release. Homebrew formula updates
+remain a separate maintainer step.
 
 Version preparation stays an ordinary reviewed pull request that updates
 `VERSION`, `CHANGELOG.md`, and the Go fallback versions together (see the
@@ -33,9 +34,10 @@ gh workflow run release.yml --ref main \
 In the GitHub UI (Actions → Release candidate → Run workflow), choose
 `main` as the branch and fill in the same inputs. `dry_run` defaults to
 `true`; leave it there unless you intentionally want the run recorded as a
-non-dry-run candidate. Both modes create no tags, releases, or external
-writes beyond CI artifacts — the difference is only the `dryRun` flag
-recorded in the candidate manifest.
+non-dry-run candidate. With `dry_run=true`, the run only creates CI
+artifacts. With `dry_run=false`, successful mandatory checks make the
+protected publication job eligible; a configured environment reviewer must
+approve it before it can create a tag or release.
 
 Inputs:
 
@@ -54,9 +56,10 @@ Inputs:
    (for example `## 1.2.3`), records prerelease status (the version has a
    `-prerelease` part before any `+build` metadata), and rejects:
    - candidates not on protected `main`,
-   - an existing `v<VERSION>` tag at the candidate (duplicate) or at any
-     other commit (conflict),
-   - a candidate already tagged with a different version.
+   - an existing `v<VERSION>` tag at any other commit (conflict), or a
+     candidate already tagged with a different version. (A `v<VERSION>`
+     tag already at the exact candidate is recorded for safe
+     resume/idempotent re-runs; publication planning re-verifies it.)
    
    It writes `candidate-manifest.json` with the commit, main SHA,
    version, tag, prerelease and dry-run flags, upgrade baseline, and the
@@ -87,8 +90,9 @@ Inputs:
    cross-compiling. Toolchains and actions are pinned to the versions
    already used by CI (Go 1.26 and Node.js 22). Each GitHub Action is
    pinned to a full commit SHA corresponding to the documented major line
-   (checkout v4, setup-go v5, setup-node v4, upload-artifact v4, and
-   download-artifact v4), so a moved action tag cannot change a run.
+   (checkout v4, setup-go v5, setup-node v4, upload-artifact v4,
+   download-artifact v4, and attest-build-provenance v2), so a moved
+   action tag cannot change a run.
    Archives are uploaded with candidate-bound names, for example
    `muxlio_1.2.3_darwin_arm64_<full-sha>`.
 
@@ -186,13 +190,68 @@ it is off by default, the publish gate does not depend on it, and no
 candidate requires paid APIs or agent CLI authentication to pass. Its
 report artifact contains no transcripts.
 
-## After the bundle passes
+## Protected publication, retries, and verification
 
-Publication beyond the candidate bundle is manual. Inspect the bundle,
-then follow the existing release steps — for example
-`scripts/release-formula.sh <version>` tags and updates the Homebrew
-formula from a maintainer's checkout. The release workflow itself never
-does this, in dry-run or otherwise.
+Configure a GitHub environment named `release` with required reviewers (and
+branch restrictions allowing `main`) before enabling publication. The
+`publish-release` job runs only for this workflow dispatch on `main`, only
+when the recorded candidate says `dryRun=false`, and only after `resolve`,
+TypeScript, Go, all four platform builds, release acceptance, upgrade
+compatibility, and candidate-bundle verification succeed. Write and
+attestation permissions exist only on that job. The optional credentialed
+real-agent job is not a required acceptance result and cannot publish by
+itself.
+
+The job downloads the candidate bundle from the same workflow run. If that
+saved artifact has expired, publication fails explicitly; recover by running
+the candidate pipeline again and validating a new candidate bundle. It never
+rebuilds or combines archives during publication. It rechecks candidate SHA,
+VERSION and changelog at that SHA, candidate manifest, platform inventory,
+per-platform manifests, and SHA-256 sidecars. It then generates
+`checksums.txt`, `release-manifest.json`, aggregate and per-platform
+CycloneDX SBOMs for shipped Go and Node components, and GitHub build
+provenance attestations for the exact four archive digests.
+
+The publisher creates an annotated `v<VERSION>` tag at the candidate SHA
+only after the acceptance gates pass. It uploads assets to a draft release,
+checks remote names, sizes, and SHA-256 digests against the local manifest,
+and publishes only when the draft is complete. An interrupted upload can be
+retried with the same candidate and bytes; matching assets are skipped and
+missing assets are uploaded. Any different tag target, release metadata,
+manifest, or asset digest fails closed. An identical already-published
+release is an idempotent success. Published releases and tags are never
+moved, deleted, or overwritten; fix a post-release defect with a new patch.
+SemVer prereleases are marked prerelease and explicitly do not become
+`latest`.
+
+Enable repository immutable releases in **Settings → Releases →
+Enable release immutability**. The publisher refuses to publish when the
+repository setting is reported disabled, and warns when it cannot verify
+the setting. The setting protects published releases; the publisher also
+refuses to edit published assets itself.
+
+Checksums establish **integrity**: they show that downloaded bytes match the
+recorded bytes. They do not prove who built the bytes. Verify authenticity
+with GitHub's attestation for each downloaded archive, for example:
+
+```sh
+shasum -a 256 -c checksums.txt
+gh attestation verify ./muxlio_<version>_<os>_<arch>.tar.gz \
+  -R Muxlio/muxlio --format json
+```
+
+Review the attestation's source repository, workflow identity, and source
+commit against `release-manifest.json`; successful checksum verification
+alone is not provenance verification. The release asset SBOMs describe
+component inventory and likewise do not authenticate the archives. GitHub
+artifact attestations are available for public repositories on current plans;
+private or internal repositories require GitHub Enterprise Cloud. If this
+repository cannot create attestations, the protected publication job fails
+closed before release publication.
+
+After publication, `scripts/release-formula.sh <version>` downloads the
+published tag archive and prepares the Homebrew formula update. It does not
+create or push a tag or release.
 
 ## Local checks
 
@@ -202,4 +261,5 @@ no GitHub access:
 ```sh
 npm run test:release-candidate
 npm run test:release-version
+npm run test:release-publish
 ```

@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+# Prepare the Homebrew formula update for an ALREADY-PUBLISHED release.
+#
+# This script intentionally does not create or push any tag: publication is
+# owned by the protected publish job in .github/workflows/release.yml
+# (scripts/release-publish.mjs), which creates the annotated v<VERSION> tag
+# tied to the exact tested commit and publishes the immutable GitHub
+# release. Run this script only after that release exists; it downloads the
+# published tag archive, verifies it by computing its SHA-256, and rewrites
+# Formula/muxlio.rb for maintainer review/commit.
 set -euo pipefail
 
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,7 +28,7 @@ if [[ "$version" != "$canonical_version" ]]; then
   exit 2
 fi
 tag="v$version"
-# When MUXLIO_RELEASE_TAG is supplied it must match the created tag exactly.
+# When MUXLIO_RELEASE_TAG is supplied it must match the published tag exactly.
 if [[ -n "${MUXLIO_RELEASE_TAG:-}" ]] && ! validate_product_tag "$version" "$MUXLIO_RELEASE_TAG"; then
   printf 'Release tag %s does not match VERSION %s (expected %s)\n' "$MUXLIO_RELEASE_TAG" "$version" "$tag" >&2
   exit 2
@@ -28,20 +37,20 @@ workdir="$(mktemp -d)"
 trap 'rm -rf "$workdir"' EXIT
 
 if ! git -C "$repo" diff --quiet || ! git -C "$repo" diff --cached --quiet; then
-  echo "Commit or stash tracked changes before releasing" >&2
-  exit 1
-fi
-if git -C "$repo" rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-  echo "Tag already exists: $tag" >&2
+  echo "Commit or stash tracked changes before updating the formula" >&2
   exit 1
 fi
 
-git -C "$repo" tag -a "$tag" -m "Muxlio $tag"
-git -C "$repo" push origin "$tag"
+# The tag and release must already exist (created/published by the release
+# workflow's protected publish job). Never create, move, or push one here.
 archive="$workdir/muxlio-$tag.tar.gz"
-curl --fail --location --silent --show-error \
+if ! curl --fail --location --silent --show-error \
   "https://github.com/Muxlio/muxlio/archive/refs/tags/$tag.tar.gz" \
-  --output "$archive"
+  --output "$archive"; then
+  echo "Could not download the published $tag archive." >&2
+  echo "Publish the release first (Release workflow dispatch with dry_run=false); this script creates no tag or release. An already-published identical release needs no action here beyond updating the formula." >&2
+  exit 1
+fi
 sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
 
 python3 - "$formula" "$version" "$tag" "$sha" <<'PY'
@@ -64,5 +73,5 @@ if url_count != 1 or version_count != 1 or sha_count != 1:
 path.write_text(source)
 PY
 
-printf 'Tagged %s, archive sha256 %s\nUpdated %s\n' "$tag" "$sha" "$formula"
-printf 'Review and commit Formula/muxlio.rb, then push the formula repository update.\n'
+printf 'Published release archive for %s, archive sha256 %s\nUpdated %s\n' "$tag" "$sha" "$formula"
+printf 'Review and commit Formula/muxlio.rb, then push the formula repository update. The %s tag/release was not created or modified by this script.\n' "$tag"

@@ -154,9 +154,9 @@ cmd_resolve() {
   [[ "$without_build" == *-* ]] && prerelease=true
   local tag="v$version"
 
-  # Tag/version conflicts. A tag already naming this version is a duplicate
-  # release of the same commit or a conflict with a different one; either
-  # way this candidate must not proceed.
+  # Tag/version conflicts. A tag already naming this version at a different
+  # commit is a hard conflict. The same tag at this exact commit is recorded
+  # for publication planning (resume / idempotent re-run), never moved.
   local tagged_at=""
   if [[ -n "$(git -C "$repo" rev-parse -q --verify "refs/tags/$tag" 2>/dev/null)" ]]; then
     tagged_at="$(git -C "$repo" rev-parse "$tag^{commit}")"
@@ -175,16 +175,28 @@ cmd_resolve() {
     fi
     tagged_at="$remote_sha"
   fi
+  # A tag at a *different* commit is a hard conflict: published tags are
+  # never moved. A tag already at this exact commit is recorded instead of
+  # rejected, so that re-running the separately permissioned publishing job
+  # can resume an identical draft or recognize an identical published
+  # release. The publishing job re-verifies tag, release, manifest, and
+  # asset byte identity and fails closed on any conflict; resolution alone
+  # publishes nothing.
+  local existing_tag_at_candidate=false
   if [[ -n "$tagged_at" ]]; then
     if [[ "$tagged_at" == "$commit" ]]; then
-      echo "Duplicate release candidate: tag $tag already exists at candidate commit $commit" >&2
+      existing_tag_at_candidate=true
+      echo "Note: tag $tag already exists at candidate commit $commit; publication planning will verify release/asset identity before resuming or succeeding idempotently" >&2
     else
       echo "Release conflict: tag $tag already exists at $tagged_at, not candidate commit $commit" >&2
+      exit 1
     fi
-    exit 1
   fi
   local existing_tags_at_commit
-  existing_tags_at_commit="$(git -C "$repo" tag --points-at "$commit" | tr '\n' ' ' | sed 's/ *$//')"
+  # List the tags (other than v$version) that point at this commit. grep exits
+  # non-zero when it filters out everything or gets no input, so tolerate that
+  # under `set -euo pipefail`; an empty result means no conflicting tags.
+  existing_tags_at_commit="$(git -C "$repo" tag --points-at "$commit" 2>/dev/null | grep -vx "$tag" | tr '\n' ' ' | sed 's/ *$//' || true)"
   if [[ -n "$existing_tags_at_commit" ]]; then
     echo "Release conflict: candidate commit $commit is already tagged ($existing_tags_at_commit) but VERSION is $version (tag $tag)" >&2
     exit 1
@@ -213,8 +225,8 @@ cmd_resolve() {
   local candidate_id="${version}-${commit}"
   local manifest_json
   manifest_json="$(node -e "
-    const [version, tag, commitSha, mainSha, requestedRef, dryRun, prerelease, baseline, baselineStatus, candidateId] = process.argv.slice(1);
-    const platformList = process.argv.slice(11);
+    const [version, tag, commitSha, mainSha, requestedRef, dryRun, prerelease, baseline, baselineStatus, candidateId, existingTagAtCandidate] = process.argv.slice(1);
+    const platformList = process.argv.slice(12);
     const manifest = {
       schemaVersion: '1',
       kind: 'muxlio-release-candidate',
@@ -228,10 +240,11 @@ cmd_resolve() {
       dryRun: dryRun === 'true',
       upgradeBaselineCommit: baselineStatus === 'supplied' ? baseline : null,
       upgradeBaselineStatus: baselineStatus,
+      existingTagAtCandidate: existingTagAtCandidate === 'true',
       platforms: platformList,
     };
     process.stdout.write(JSON.stringify(manifest, null, 2) + '\n');
-  " "$version" "$tag" "$commit" "$main_sha" "$ref" "$dry_run" "$prerelease" "$baseline_commit" "$baseline_status" "$candidate_id" "${platforms[@]}")"
+  " "$version" "$tag" "$commit" "$main_sha" "$ref" "$dry_run" "$prerelease" "$baseline_commit" "$baseline_status" "$candidate_id" "$existing_tag_at_candidate" "${platforms[@]}")"
 
   if [[ -n "$manifest_path" ]]; then
     case "$manifest_path" in /*) ;; *) echo "--manifest must be an absolute path" >&2; exit 2 ;; esac
@@ -247,7 +260,8 @@ cmd_resolve() {
     "dry_run=$dry_run" \
     "candidate_id=$candidate_id" \
     "upgrade_baseline_commit=$baseline_commit" \
-    "upgrade_baseline_status=$baseline_status"
+    "upgrade_baseline_status=$baseline_status" \
+    "existing_tag_at_candidate=$existing_tag_at_candidate"
   printf '%s' "$manifest_json"
 }
 
@@ -300,6 +314,15 @@ cmd_verify_candidate() {
     || errors+=("manifest candidateId is '$candidate_id', expected ${version}-${commit}")
   [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]] \
     || errors+=("manifest mainSha is not a full 40-hex SHA: $main_sha")
+  # existingTagAtCandidate is recorded at resolve time (an identical tag may
+  # already exist for resume/idempotency). When present it must be a boolean;
+  # publication re-verifies the actual tag/release identity regardless.
+  local existing_tag_flag
+  existing_tag_flag="$(json_get "$manifest_path" existingTagAtCandidate || true)"
+  case "$existing_tag_flag" in
+    true|false|"") ;;
+    *) errors+=("manifest existingTagAtCandidate is '$existing_tag_flag', expected true or false") ;;
+  esac
   # The upgrade baseline record must agree with itself: a supplied baseline
   # needs a distinct full SHA; a missing baseline must record null. Without
   # this a manifest could claim baseline evidence that was never supplied.
