@@ -5,10 +5,10 @@ Muxlio docs site). Context: [What Muxlio is](../../muxlio-docs/index.md#what-is-
 [Setup defaults](../../muxlio-docs/service.md#setup-defaults).
 
 Unit tests (`npm test`, `go test ./...`) do not require a release or credentials.
-The separate installed-client CI job builds the actual release, then runs this
-suite on Linux and macOS in an OS/client-version matrix. Each job selects a
-single profile, exercises its supported scopes, and uploads a JUnit report even
-when tests fail. Run all profiles locally with:
+The installed-client CI jobs build the actual release and run this suite on
+Linux and macOS. Linux runs one profile per job. macOS runs every profile and
+supported scope on a single runner that builds the release once. Each job
+uploads a JUnit report even when tests fail. Run all profiles locally with:
 
 ```sh
 npm ci
@@ -16,7 +16,7 @@ bash scripts/build-release.sh /absolute/scratch/release
 MUXLIO_ACCEPTANCE_PREFIX=/absolute/scratch/release npm run test:acceptance
 ```
 
-Set `MUXLIO_ACCEPTANCE_PROFILE=codex-0.167.0` to run one matrix cell locally.
+Set `MUXLIO_ACCEPTANCE_PROFILE=codex-0.167.0` to run one profile locally.
 Profile IDs are in `client-profiles.mjs`; unknown profiles fail instead of
 silently running zero tests. The suite compares profiles with the installed
 product's advertised integrations so a new supported client requires coverage.
@@ -90,7 +90,7 @@ rediscovery through MCP, eventual output, exactly two execution attempts, reinst
 preserved results, adapter failure and operator policy denial. The A2A endpoint
 is a protocol fixture; both adapters are real installed binaries. No coordinator,
 worker or UI unit test needs client or provider branching.
-The Codex project cell additionally restarts while the A2A task is detached,
+The Codex project fixture additionally restarts while the A2A task is detached,
 then verifies that recovery polls its durable task ID without another submission.
 Read-only poll attempts are counted separately from the two execution attempts.
 

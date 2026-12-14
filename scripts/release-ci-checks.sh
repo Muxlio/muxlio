@@ -58,7 +58,11 @@ cmd_typescript() {
   # Synthetic archive suites (no MUXLIO_PACKAGE_* env): they validate the
   # packaging/acceptance scripts at this exact SHA without a real archive.
   (cd "$repo" && npm run test:packaging)
-  (cd "$repo" && npm run test:release-acceptance)
+  (
+    # Synthetic archives have their own commit and version identities.
+    unset MUXLIO_EXPECTED_COMMIT MUXLIO_EXPECTED_VERSION
+    cd "$repo" && npm run test:release-acceptance
+  )
   (cd "$repo/muxlio-ui" && npm test)
 }
 

@@ -186,14 +186,18 @@ jobs:
 
   # Installed-product fixtures deliberately run separately from unit tests.
   installed-clients:
-    name: Installed ${{ matrix.profile }} – ${{ matrix.os }}
+    name: Installed ${{ matrix.profile || 'all-clients' }} – ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         profile: [claude-2.1.319, codex-0.167.0, cursor-2.4.0, cursor-2.3.0, kiro-2.37.0, antigravity-unavailable]
+        include:
+          # Share one macOS runner and one release build across all profiles.
+          - os: macos-latest
+            profile: ''
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -208,7 +212,7 @@ jobs:
       - name: Build installed product
         run: bash scripts/build-release.sh "$RUNNER_TEMP/muxlio-release"
       - name: Installed-prefix smoke test
-        if: matrix.profile == 'codex-0.167.0'
+        if: matrix.os == 'macos-latest' || matrix.profile == 'codex-0.167.0'
         run: bash scripts/verify-install.sh "$RUNNER_TEMP/muxlio-release"
       - name: Pinned client configuration/protocol fixtures
         env:
@@ -222,6 +226,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: installed-${{ matrix.os }}-${{ matrix.profile }}
+          name: installed-${{ matrix.os }}-${{ matrix.profile || 'all-clients' }}
           path: ${{ runner.temp }}/installed.xml
           if-no-files-found: ignore

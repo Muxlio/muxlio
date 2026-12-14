@@ -34,9 +34,8 @@ on:
         default: true
         type: boolean
       upgrade_baseline_commit:
-        description: "Optional older full SHA on main to build the upgrade-compatibility baseline from (required for the publish gate to pass)"
-        required: false
-        default: ""
+        description: "Older full SHA on main to build the upgrade-compatibility baseline from"
+        required: true
         type: string
       real_agent_acceptance:
         description: "Also run the optional authenticated real-agent acceptance on the dedicated self-hosted runner (off by default; never required)"
@@ -99,14 +98,15 @@ jobs:
           CANDIDATE_REF: ${{ inputs.candidate_ref }}
           DRY_RUN: ${{ inputs.dry_run }}
           UPGRADE_BASELINE_COMMIT: ${{ inputs.upgrade_baseline_commit }}
-        run: >-
-          bash scripts/release-candidate.sh resolve
-          --repo "$GITHUB_WORKSPACE"
-          --ref "$CANDIDATE_REF"
-          --dry-run "$DRY_RUN"
-          --upgrade-baseline-commit "$UPGRADE_BASELINE_COMMIT"
-          --manifest "$RUNNER_TEMP/candidate-manifest.json"
-          --github-output "$GITHUB_OUTPUT"
+        run: |
+          : "${UPGRADE_BASELINE_COMMIT:?Set upgrade_baseline_commit to an older full SHA on main}"
+          bash scripts/release-candidate.sh resolve \
+            --repo "$GITHUB_WORKSPACE" \
+            --ref "$CANDIDATE_REF" \
+            --dry-run "$DRY_RUN" \
+            --upgrade-baseline-commit "$UPGRADE_BASELINE_COMMIT" \
+            --manifest "$RUNNER_TEMP/candidate-manifest.json" \
+            --github-output "$GITHUB_OUTPUT"
 
       - name: Upload candidate manifest
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -355,7 +355,6 @@ jobs:
       MUXLIO_EXPECTED_COMMIT: ${{ needs.resolve.outputs.commit }}
       TARGET_OS: ${{ matrix.os }}
       TARGET_ARCH: ${{ matrix.arch }}
-      BASELINE_COMMIT: ${{ needs.resolve.outputs.upgrade_baseline_commit }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -399,14 +398,12 @@ jobs:
           tar xzf "$ARCHIVE" -C "$RUNNER_TEMP/candidate-prefix" --strip-components=1
 
       - name: Check out pinned upgrade baseline
-        if: needs.resolve.outputs.upgrade_baseline_commit != ''
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.resolve.outputs.upgrade_baseline_commit }}
           path: baseline-checkout
 
       - name: Build baseline installed prefix
-        if: needs.resolve.outputs.upgrade_baseline_commit != ''
         run: bash "$GITHUB_WORKSPACE/baseline-checkout/scripts/build-release.sh" "$RUNNER_TEMP/baseline-prefix"
 
       - name: Upgrade compatibility against the exact archive bytes
@@ -414,12 +411,10 @@ jobs:
           ARCHIVE: ${{ steps.locate.outputs.archive }}
           REPORT: ${{ runner.temp }}/upgrade-compatibility-${{ matrix.os }}-${{ matrix.arch }}.log
         run: |
-          baseline_arg=""
-          if [ -n "$BASELINE_COMMIT" ]; then baseline_arg="$RUNNER_TEMP/baseline-prefix"; fi
           bash scripts/release-ci-checks.sh upgrade \
             --candidate-prefix "$RUNNER_TEMP/candidate-prefix" \
             --archive "$ARCHIVE" \
-            --baseline-prefix "$baseline_arg" \
+            --baseline-prefix "$RUNNER_TEMP/baseline-prefix" \
             2>&1 | tee "$REPORT"
 
       - name: Upload upgrade-compatibility report

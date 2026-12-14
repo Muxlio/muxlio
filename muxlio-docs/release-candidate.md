@@ -46,7 +46,7 @@ Inputs:
 | --- | --- |
 | `candidate_ref` | Reviewed commit SHA or ref. It must already be an ancestor of `origin/main`; the workflow re-checks ancestry at dispatch time and pins the resolved full SHA for every later job. Branch names, short SHAs, and `HEAD` are accepted only if they resolve to a commit on `main`. |
 | `dry_run` | Defaults to `true`. Recorded in the candidate manifest and checked by the publish gate. |
-| `upgrade_baseline_commit` | Optional older full SHA on `main` (ancestor of the candidate, not the candidate itself). The upgrade-compatibility job builds it into an older installed prefix and upgrades that prefix with the candidate archive. Without it the upgrade job fails closed — see [below](#upgrade-baseline-required-for-publication). |
+| `upgrade_baseline_commit` | Required full SHA of an older ancestor of the candidate on `main`. The upgrade-compatibility job builds it into an installed prefix and upgrades that prefix with the candidate archive. See [baseline requirements](#upgrade-baseline-required-for-publication). |
 | `real_agent_acceptance` | Defaults to `false`. When `true`, an additional optional job runs the authenticated real-agent suite on the dedicated self-hosted runner. It never gates publication and is not needed for a candidate to pass. |
 
 ## What the pipeline does
@@ -174,11 +174,9 @@ Cross-version compatibility needs a real older baseline (see
 [Supported upgrade baseline](release-upgrade.md#supported-upgrade-baseline)).
 This workflow takes that baseline as the pinned
 `upgrade_baseline_commit` source SHA above and builds it natively in the
-upgrade job. If you dispatch without one, the upgrade-compatibility job
-fails with `no pinned baseline prefix supplied` and the publish gate
-stays blocked — deliberately, rather than pretending a same-version
-reinstall is cross-version evidence. Dispatch again with an older SHA on
-`main` (for example the previous release's commit) as the baseline.
+upgrade job. Both dry runs and publication runs require this input.
+Candidate resolution rejects a blank baseline before the build matrix starts.
+Use the previous release's commit when available.
 
 ## Optional real-agent acceptance
 

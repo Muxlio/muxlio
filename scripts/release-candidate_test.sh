@@ -338,7 +338,9 @@ for input in candidate_ref dry_run upgrade_baseline_commit real_agent_acceptance
 done
 grep -A4 '^      dry_run:' "$workflow" | grep -Eq 'default:[[:space:]]*true' \
   || fail "dry_run must default to true"
-ok "dispatch inputs exist and dry_run defaults to true"
+grep -A3 '^      upgrade_baseline_commit:' "$workflow" | grep -Eq 'required:[[:space:]]*true' \
+  || fail "dispatch must require the upgrade baseline"
+ok "dispatch requires an upgrade baseline and dry_run defaults to true"
 
 grep -Eq '^concurrency:' "$workflow" || fail "overall concurrency group missing"
 grep -Eq 'group:[[:space:]]*release-candidate' "$workflow" || fail "release concurrency group missing"
