@@ -374,7 +374,7 @@ func releaseFiles(dir string) ([]string, error) {
 			return fmt.Errorf("unexpected release file type: %s", path)
 		}
 		switch {
-		case relative == "env", relative == "version", relative == "bin/muxlio", relative == "bin/muxlio-mcp",
+		case relative == "env", relative == "version", relative == releaseManifestName, relative == "bin/muxlio", relative == "bin/muxlio-mcp",
 			strings.HasPrefix(relative, releaseAdapterDir+"/"), strings.HasPrefix(relative, "share/muxlio/"),
 			strings.HasPrefix(relative, "skills/"):
 			paths = append(paths, relative)

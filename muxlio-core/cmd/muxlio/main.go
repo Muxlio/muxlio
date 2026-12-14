@@ -54,7 +54,7 @@ Usage:
   muxlio runs [--data-dir dir] [--state state]             List runs in --data-dir (optionally filtered by state)
   muxlio ui [--server URL] [--port port] [--open]     Launch or open the Observability UI
   muxlio env [--shell bash|zsh|fish]                  Display or export environment configuration
-  muxlio doctor [--server URL]                        Run installation and environment health checks
+  muxlio doctor [--server URL] [--integrity] [--json]  Run installation and environment health checks
   muxlio upgrade [--prefix dir]                       Upgrade Muxlio runtime from source repository
   muxlio upgrade --archive FILE [--manifest FILE] [--backup FILE] --prefix dir
                                                         Install/activate a verified prebuilt release archive into an explicit self-contained prefix
@@ -78,7 +78,7 @@ Usage:
   muxlio deployments validate|diff|apply|status|remove Declarative automation configuration lifecycle
   muxlio apply <manifest.json> --server URL            Apply a declarative automation manifest
   muxlio diff <manifest.json> --server URL             Preview declarative automation changes
-  muxlio version                                      Print version info
+  muxlio version [--json]                             Print version info
 
 Options:
   --json                  Emit machine-readable JSON output
@@ -486,7 +486,17 @@ func main() {
 		os.Exit(cmdWorkerStart(workerCoordinator, workerID, workerCapabilities, workerCapacity, adaptersDir, dataDir, workspace, addr, workerTokenFlag, workerTokenFileFlag, bootstrapTokenFlag, bootstrapTokenFileFlag))
 
 	case "version":
-		fmt.Printf("muxlio %s (Plan IR v1.0)\n", CurrentVersion)
+		if jsonOut {
+			id := loadInstalledIdentity(false)
+			out, _ := json.MarshalIndent(map[string]any{
+				"version":  CurrentVersion,
+				"planIR":   "v1.0",
+				"identity": id,
+			}, "", "  ")
+			fmt.Println(string(out))
+		} else {
+			fmt.Printf("muxlio %s (Plan IR v1.0)\n", CurrentVersion)
+		}
 
 	case "triggers", "schedules", "subscriptions":
 		os.Exit(cmdAutomations(cmd, forwardRemoteFlags(args[1:], serverFlag, tokenFlag, tokenFileFlag), dataDir, jsonOut))

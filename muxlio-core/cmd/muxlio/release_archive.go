@@ -46,11 +46,11 @@ type releaseManifestFile struct {
 }
 
 type releaseManifest struct {
-	SchemaVersion       string                          `json:"schemaVersion"`
-	ProductVersion      string                          `json:"productVersion"`
-	CommitSHA           string                          `json:"commitSha"`
-	OS                  string                          `json:"os"`
-	Arch                string                          `json:"arch"`
+	SchemaVersion       string `json:"schemaVersion"`
+	ProductVersion      string `json:"productVersion"`
+	CommitSHA           string `json:"commitSha"`
+	OS                  string `json:"os"`
+	Arch                string `json:"arch"`
 	RuntimeRequirements struct {
 		Node string `json:"node"`
 	} `json:"runtimeRequirements"`
@@ -533,6 +533,19 @@ func installReleaseArchive(prefix, archive, manifestPath, backupPath string) (st
 	if err := extractReleaseArchive(archive, manifest, stage); err != nil {
 		return "", err
 	}
+	// Embed the validated manifest in the release tree so installedRelease
+	// diagnostics (muxlio version --json, muxlio doctor --integrity) can
+	// later verify shipped files against it. The manifest is not part of the
+	// archive inventory; like the installer-written env/version files, it is
+	// added to the stage before publication so it activates atomically with
+	// the release.
+	manifestRaw, err := os.ReadFile(manifestAbs)
+	if err != nil {
+		return "", fmt.Errorf("read release manifest: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(stage, releaseManifestName), manifestRaw, 0644); err != nil {
+		return "", fmt.Errorf("embed release manifest: %w", err)
+	}
 	if err := installRelease("runtime", prefix, stage, manifest.ProductVersion); err != nil {
 		return "", err
 	}
@@ -541,11 +554,11 @@ func installReleaseArchive(prefix, archive, manifestPath, backupPath string) (st
 }
 
 type releaseDirInfo struct {
-	dir      string
-	version  string
-	updated  time.Time
-	hasTime  bool
-	modTime  time.Time
+	dir     string
+	version string
+	updated time.Time
+	hasTime bool
+	modTime time.Time
 }
 
 func readReleaseDirInfo(dir string) (releaseDirInfo, error) {

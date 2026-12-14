@@ -69,6 +69,7 @@ nav:
       - USD cost recovery: usd-cost-recovery.md
   - Benchmarks: benchmarks.md
   - Release candidates: release-candidate.md
+  - Release preparation: releases.md
   - Architecture:
       - Overview: architecture/overview.md
       - Durable Execution: architecture/durable-execution.md

@@ -707,7 +707,7 @@ muxlio signal <run-id> --name <sig> [--data file]   Deliver external signal to w
 muxlio runs [--data-dir dir] [--state state]        List runs in runtime (optionally filtered by state)
 muxlio ui [--server URL] [--port port] [--open]     Launch or open the Observability UI
 muxlio env [--shell bash|zsh|fish]                  Display or export environment configuration
-muxlio doctor [--server URL]                        Run installation and environment health checks
+muxlio doctor [--server URL] [--integrity] [--json]  Run installation and environment health checks
 muxlio upgrade [--prefix dir]                       Upgrade Muxlio runtime from source repository
 muxlio server start|install                         Start or install the coordinator server
 muxlio worker start --workspace dir                 Connect an outbound remote worker (auto-detects capabilities)
@@ -720,7 +720,7 @@ muxlio status [--server URL] [run-id]                Query remote run status
 muxlio pause|resume|cancel [--server URL] run-id      Control a remote run
 muxlio test-event --server URL --secret-file FILE [--idempotency-key KEY] trigger-id payload.json
                                                     Send a signed webhook (creates a real run)
-muxlio version                                      Print version info
+muxlio version [--json]                             Print version info
 ```
 
 Global options: `--json`, `--server <profile|URL>`, `--workspace-id <id>`, `--token <token>`, `--token-file <file>`, `--fake-config <file>`, `--adapters <dir>`, `--workspace <dir>`, `--data-dir <dir>`, `--addr <host:port>`.

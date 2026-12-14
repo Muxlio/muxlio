@@ -60,7 +60,7 @@ muxlio signal <run-id> --name <sig> [--data file]
 muxlio runs [--state state]
 muxlio ui [--server URL] [--port port] [--open]
 muxlio env [--shell bash|zsh|fish]
-muxlio doctor [--server URL]
+muxlio doctor [--server URL] [--integrity] [--json]
 muxlio upgrade [--prefix dir]
 muxlio server start|install
 muxlio worker start
@@ -68,7 +68,7 @@ muxlio service start|stop|restart [--config path]
 muxlio submit [--server URL] [--workspace-id id] plan.json input.json
 muxlio status [--server URL] [run-id]
 muxlio pause|resume|cancel [--server URL] run-id
-muxlio version
+muxlio version [--json]
 ```
 
 Global options: `--json`, `--server <profile|URL>`, `--token <token>`, `--token-file <file>`, `--fake-config <file>`, `--adapters <dir>`, `--workspace <dir>`, `--data-dir <dir>`, `--addr <host:port>`. Runtime data defaults to `~/.muxlio`, including SQLite state, artifacts, and execution work directories. `--data-dir` explicitly overrides that location.

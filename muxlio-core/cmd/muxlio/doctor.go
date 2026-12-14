@@ -29,6 +29,7 @@ func cmdDoctor(args []string, globalDataDir string, globalJSON bool) int {
 	server := fs.String("server", os.Getenv("MUXLIO_SERVER"), "coordinator URL (default: http://127.0.0.1:7600)")
 	dataDir := fs.String("data-dir", globalDataDir, "runtime data directory (default: ~/.muxlio)")
 	jsonOut := fs.Bool("json", globalJSON, "emit machine-readable JSON output")
+	integrity := fs.Bool("integrity", false, "verify manifest-declared release files (slower)")
 
 	if err := fs.Parse(reorderArgs(args)); err != nil {
 		return 2
@@ -45,6 +46,17 @@ func cmdDoctor(args []string, globalDataDir string, globalJSON bool) int {
 
 	checks := make([]doctorCheck, 0)
 	allPassed := true
+
+	// Release identity and optional integrity checks (run once, not on every
+	// command; integrity scan is explicit and only triggered here in doctor).
+	identityChecks := releaseIdentityDoctorChecks(*integrity)
+	checks = append(checks, identityChecks...)
+	for _, c := range identityChecks {
+		if !c.Passed {
+			allPassed = false
+		}
+	}
+
 	capacityCheck := serviceWorkerCapacityCheck(authConfigPath(root))
 	checks = append(checks, capacityCheck)
 	if !capacityCheck.Passed {
@@ -200,7 +212,7 @@ func cmdDoctor(args []string, globalDataDir string, globalJSON bool) int {
 			Name:    "Node.js Runtime",
 			Passed:  false,
 			Message: "node executable not found in PATH",
-			Fix:     "Install Node.js 18+ to enable TypeScript workflow compilation",
+			Fix:     "Install Node.js to enable TypeScript workflow compilation",
 		})
 		allPassed = false
 	}
