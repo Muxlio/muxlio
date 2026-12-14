@@ -11,9 +11,10 @@ name: Release candidate
 # conflicts. Every later job checks out that exact SHA and re-runs the CI
 # checks, builds the four native platform archives, and tests the final
 # archive bytes. The publish gate only uploads a validated candidate
-# bundle as a workflow artifact. Only the `publish-release` job receives
-# write/attestation permissions, and it runs behind the protected `release`
-# environment. See muxlio-docs/release-candidate.md for verification and
+# bundle as a workflow artifact. The `publish-release` job holds release
+# and attestation write permissions behind the protected `release`
+# environment. A separate job dispatches the Homebrew update after stable
+# publication. See muxlio-docs/release-candidate.md for verification and
 # repository immutable-release configuration.
 #
 # Version preparation remains an ordinary reviewed pull request that
@@ -402,20 +403,22 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.resolve.outputs.upgrade_baseline_commit }}
-          path: ${{ runner.temp }}/baseline-checkout
+          path: baseline-checkout
 
       - name: Build baseline installed prefix
         if: needs.resolve.outputs.upgrade_baseline_commit != ''
-        run: bash "$RUNNER_TEMP/baseline-checkout/scripts/build-release.sh" "$RUNNER_TEMP/baseline-prefix"
+        run: bash "$GITHUB_WORKSPACE/baseline-checkout/scripts/build-release.sh" "$RUNNER_TEMP/baseline-prefix"
 
       - name: Upgrade compatibility against the exact archive bytes
         env:
+          ARCHIVE: ${{ steps.locate.outputs.archive }}
           REPORT: ${{ runner.temp }}/upgrade-compatibility-${{ matrix.os }}-${{ matrix.arch }}.log
         run: |
           baseline_arg=""
           if [ -n "$BASELINE_COMMIT" ]; then baseline_arg="$RUNNER_TEMP/baseline-prefix"; fi
           bash scripts/release-ci-checks.sh upgrade \
             --candidate-prefix "$RUNNER_TEMP/candidate-prefix" \
+            --archive "$ARCHIVE" \
             --baseline-prefix "$baseline_arg" \
             2>&1 | tee "$REPORT"
 
@@ -615,8 +618,6 @@ jobs:
       VERSION: ${{ needs.resolve.outputs.version }}
       COMMIT: ${{ needs.resolve.outputs.commit }}
       DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
-      BUNDLE: ${{ runner.temp }}/candidate
-      ASSETS: ${{ runner.temp }}/release-assets
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -640,6 +641,8 @@ jobs:
           path: ${{ runner.temp }}/candidate
 
       - name: Recheck candidate identity and validated artifact bytes
+        env:
+          BUNDLE: ${{ runner.temp }}/candidate
         run: >-
           bash scripts/release-candidate.sh verify-candidate
           --manifest "$BUNDLE/candidate-manifest.json"
@@ -647,6 +650,9 @@ jobs:
           --expect-dry-run false
 
       - name: Assemble release assets without rebuilding
+        env:
+          BUNDLE: ${{ runner.temp }}/candidate
+          ASSETS: ${{ runner.temp }}/release-assets
         run: >-
           node scripts/release-publish.mjs assemble
           --repo "$GITHUB_WORKSPACE"
@@ -663,6 +669,8 @@ jobs:
 
       - name: Publish or safely resume the draft release
         env:
+          BUNDLE: ${{ runner.temp }}/candidate
+          ASSETS: ${{ runner.temp }}/release-assets
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: >-
@@ -684,3 +692,21 @@ jobs:
             echo "The release job is restricted to main, dry_run=false, and the protected release environment."
             echo "Verify asset integrity with checksums.txt and release-manifest.json; verify authenticity with GitHub artifact attestations."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  dispatch-homebrew:
+    name: Dispatch Homebrew formula update
+    needs: [resolve, publish-release]
+    if: >-
+      needs.publish-release.result == 'success' &&
+      needs.resolve.outputs.prerelease == 'false' &&
+      !contains(needs.resolve.outputs.version, '+')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Run the Homebrew workflow for the published stable version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: gh workflow run homebrew-formula.yml --repo "$GITHUB_REPOSITORY" --ref main --raw-field "version=$VERSION"

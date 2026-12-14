@@ -133,7 +133,7 @@ func cmdReleaseInstall(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: release-install runtime|package PREFIX STAGE VERSION")
 		return 2
 	}
-	if err := installRelease(args[0], args[1], args[2], args[3]); err != nil {
+	if err := installRelease(args[0], args[1], args[2], args[3], sqlite.CheckCompatibility); err != nil {
 		fmt.Fprintln(os.Stderr, "release installation:", err)
 		return 1
 	}
@@ -141,7 +141,7 @@ func cmdReleaseInstall(args []string) int {
 	return 0
 }
 
-func installRelease(mode, prefix, stage, version string) error {
+func installRelease(mode, prefix, stage, version string, checkDatabase func(string) error) error {
 	if err := validateRelease(stage, version); err != nil {
 		return err
 	}
@@ -219,7 +219,7 @@ func installRelease(mode, prefix, stage, version string) error {
 		return fmt.Errorf("lock installed bundle (stop other processes using the release): %w", err)
 	}
 	defer bundle.Close()
-	if err := sqlite.CheckCompatibility(filepath.Join(prefix, "data", "coordinator.db")); err != nil {
+	if err := checkDatabase(filepath.Join(prefix, "data", "coordinator.db")); err != nil {
 		return err
 	}
 	return activateRelease(prefix, stage, active, forward, retired)

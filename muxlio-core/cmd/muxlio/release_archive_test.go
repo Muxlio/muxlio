@@ -333,21 +333,25 @@ func setUserVersion(t *testing.T, dbPath string, version int) {
 }
 
 func TestCheckMigrationBackupPolicy(t *testing.T) {
+	targetSchema := sqlite.CurrentSchemaVersion()
 	// Fresh prefix: no database, no backup needed.
-	if err := checkMigrationBackup(filepath.Join(t.TempDir(), "data", "coordinator.db"), ""); err != nil {
+	if err := checkMigrationBackup(filepath.Join(t.TempDir(), "data", "coordinator.db"), "", targetSchema); err != nil {
 		t.Fatalf("fresh install required a backup: %v", err)
 	}
 	// Same-schema database: no migration, backup optional.
 	root := t.TempDir()
 	dbPath := filepath.Join(root, "data", "coordinator.db")
 	openAndCloseDB(t, dbPath)
-	if err := checkMigrationBackup(dbPath, ""); err != nil {
+	if err := checkMigrationBackup(dbPath, "", targetSchema); err != nil {
 		t.Fatalf("same-schema upgrade required a backup: %v", err)
+	}
+	if err := checkMigrationBackup(dbPath, "", targetSchema+1); err == nil || !strings.Contains(err.Error(), "explicit consistent backup") {
+		t.Fatalf("migration to a newer candidate schema without backup accepted: %v", err)
 	}
 	// Downgrade the on-disk version to simulate a populated legacy database
 	// that the candidate will migrate in place.
 	setUserVersion(t, dbPath, 1)
-	if err := checkMigrationBackup(dbPath, ""); err == nil || !strings.Contains(err.Error(), "explicit consistent backup") {
+	if err := checkMigrationBackup(dbPath, "", targetSchema); err == nil || !strings.Contains(err.Error(), "explicit consistent backup") {
 		t.Fatalf("migration without backup accepted: %v", err)
 	}
 	// A backup of the wrong schema must not satisfy the gate.
@@ -357,7 +361,7 @@ func TestCheckMigrationBackupPolicy(t *testing.T) {
 	if code := cmdRuntimeBackup([]string{"--output", backupV2}, backupV2Root); code != 0 {
 		t.Fatal("backup creation failed")
 	}
-	if err := checkMigrationBackup(dbPath, backupV2); err == nil || !strings.Contains(err.Error(), "does not match") {
+	if err := checkMigrationBackup(dbPath, backupV2, targetSchema); err == nil || !strings.Contains(err.Error(), "does not match") {
 		t.Fatalf("wrong-schema backup accepted: %v", err)
 	}
 	// A consistent backup at the pre-migration schema satisfies the gate.
@@ -368,15 +372,14 @@ func TestCheckMigrationBackupPolicy(t *testing.T) {
 	if code := cmdRuntimeBackup([]string{"--output", backupV1}, backupV1Root); code != 0 {
 		t.Fatal("v1 backup creation failed")
 	}
-	if err := checkMigrationBackup(dbPath, backupV1); err != nil {
+	if err := checkMigrationBackup(dbPath, backupV1, targetSchema); err != nil {
 		t.Fatalf("matching backup rejected: %v", err)
 	}
 	// Newer-than-supported schema fails closed regardless of backup.
 	setUserVersion(t, dbPath, 999)
-	if err := checkMigrationBackup(dbPath, backupV1); err == nil || !strings.Contains(err.Error(), "999") {
+	if err := checkMigrationBackup(dbPath, backupV1, targetSchema); err == nil || !strings.Contains(err.Error(), "999") {
 		t.Fatalf("incompatible schema accepted: %v", err)
 	}
-	_ = sqlite.CurrentSchemaVersion
 }
 
 func writeSyntheticRelease(t *testing.T, prefix, name, version string, supportedSchema int, withProbe bool, extra map[string]string) string {

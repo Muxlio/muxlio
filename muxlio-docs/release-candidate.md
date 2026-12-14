@@ -60,8 +60,8 @@ Inputs:
    - an existing `v<VERSION>` tag at any other commit (conflict), or a
      candidate already tagged with a different version. (A `v<VERSION>`
      tag already at the exact candidate is recorded for safe
-     resume/idempotent re-runs; publication planning re-verifies it.)
-   
+   resume/idempotent re-runs; publication planning re-verifies it.)
+
    It writes `candidate-manifest.json` with the commit, main SHA,
    version, tag, prerelease and dry-run flags, upgrade baseline, and the
    four platform targets. The manifest is uploaded as
@@ -104,9 +104,11 @@ Inputs:
 
 5. **Upgrade compatibility** — per platform, extracts the candidate
    archive, builds the pinned baseline commit into an older prefix, and
-   runs the installed-product suite with that prefix as the upgrade
-   source (`scripts/release-ci-checks.sh upgrade`). State seeded under
-   the baseline must survive the upgrade to the candidate archive; see
+   seeds runtime state in a disposable copy. The suite runs
+   `muxlio upgrade --archive` with the downloaded archive, checks
+   preserved runs, artifacts, and configuration, and verifies that
+   rollback succeeds only when the baseline reports a compatible
+   schema. See
    [Packaged release upgrades](release-upgrade.md).
 
 6. **Publish gate** — runs only if every mandatory job above succeeded.
@@ -254,7 +256,10 @@ After publication, `scripts/release-formula.sh <version>` reads the published
 `release-manifest.json`, `checksums.txt`, and GitHub release asset digests,
 then prepares the Homebrew formula update for the tested prebuilt archives.
 It does not create a tag or release, and it does not push. A separate
-Homebrew formula workflow opens a pull request for that diff. Retrying an
+Homebrew formula workflow opens a pull request for that diff. The publisher
+dispatches it after successful publication of a `MAJOR.MINOR.PATCH` release.
+Rerun the dispatch job or start the Homebrew workflow manually if dispatch
+fails after publication. Retrying an
 older release does not downgrade a newer formula. The workflow's
 `HOMEBREW_FORMULA_TOKEN` must be a fine-grained token or GitHub App token
 that can open pull requests; the workflow does not push with `GITHUB_TOKEN`,

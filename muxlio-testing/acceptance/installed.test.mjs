@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn, execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, writeFile, rm, realpath } from 'node:fs/promises';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { mkdtemp, mkdir, readFile, readlink, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir, release } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:http';
@@ -13,7 +13,10 @@ import { MCP } from './mcp-fixture.mjs';
 const profile = process.env.MUXLIO_ACCEPTANCE_PROFILE;
 const clients = selectProfiles(profile);
 const source = process.env.MUXLIO_ACCEPTANCE_PREFIX;
+const baseline = process.env.MUXLIO_ACCEPTANCE_UPGRADE_FROM;
+const archive = process.env.MUXLIO_ACCEPTANCE_UPGRADE_ARCHIVE;
 assert.ok(source, 'Build a release and set MUXLIO_ACCEPTANCE_PREFIX (acceptance is separate from unit CI)');
+assert.ok(!archive || baseline, 'Archive upgrade acceptance requires an older installed prefix');
 // Keep links relative to the copied prefix and replace flat files when upgrading.
 const copyRelease = (from, to) => execFileSync('cp', ['-RPf', `${resolve(from)}/.`, to]);
 const delay = ms => new Promise(r => setTimeout(r, ms));
@@ -64,17 +67,19 @@ for (const client of clients) for (const scope of client.projectOnly ? ['project
     const prefix = join(root, 'installed product');
     const workspace = join(root, 'workspace');
     const home = join(root, 'home');
-    const runtime = join(root, 'runtime');
+    const runtime = archive ? prefix : join(root, 'runtime');
     const stub = join(root, 'fixture-bin');
-    copyRelease(process.env.MUXLIO_ACCEPTANCE_UPGRADE_FROM ?? source, prefix);
+    copyRelease(baseline ?? source, prefix);
     await Promise.all([mkdir(workspace), mkdir(home), mkdir(stub)]);
     // Pin Cursor's skill capability discovery independently of ambient installs.
     await writeFile(join(stub, 'cursor'), `#!/bin/sh\nprintf '%s\\n' '${client.version}'\n`, { mode: 0o700 });
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('MUXLIO_') && !['HOME', 'CODEX_HOME'].includes(key)));
     Object.assign(env, { HOME: home, CODEX_HOME: '', PATH: `${stub}:${process.env.PATH}`, MUXLIO_CONFIG: join(runtime, 'config.json') });
     const binary = join(prefix, 'bin/muxlio');
-    const cli = (...args) => execFileSync(binary, args, { env, cwd: workspace, timeout: 45000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-    t.diagnostic(`fixture client=${client.name} version=${client.version}; product=${cli('version').trim()}; os=${process.platform}/${release()}/${process.arch}; node=${process.version}`);
+    const cliOptions = { env, cwd: workspace, timeout: 45000, encoding: 'utf8' };
+    const cli = (...args) => execFileSync(binary, args, { ...cliOptions, stdio: ['ignore', 'pipe', 'pipe'] });
+    const baselineVersion = cli('version').trim();
+    t.diagnostic(`fixture client=${client.name} version=${client.version}; product=${baselineVersion}; os=${process.platform}/${release()}/${process.arch}; node=${process.version}`);
     cli('init', '--client', client.name, '--scope', scope, '--data-dir', runtime, '--workspace', workspace);
     const advertised = JSON.parse(cli('integrations', 'list', '--scope', scope, '--json'));
     assert.deepEqual(new Set(advertised.map(c => c.client)), new Set(profiles.map(c => c.name)), 'client-configuration: supported clients and acceptance profiles differ');
@@ -192,9 +197,25 @@ for (const client of clients) for (const scope of client.projectOnly ? ['project
     assert.equal((await mcp.value('start_run', args)).runId, first.runId);
     await mcp.close(); mcp = null;
     stop();
-    // Reinstall the release over the existing prefix, then rerun setup/repair.
-    // This is a same-version upgrade; version-to-version probes are opt-in.
-    copyRelease(source, prefix);
+    let baselineSchema;
+    let candidateSchema;
+    let candidatePointer;
+    if (archive) {
+      const installer = join(source, 'bin/muxlio');
+      const probe = spawnSync(binary, ['release-install', 'schema'], cliOptions);
+      baselineSchema = probe.status === 0 && /^\d+$/.test(probe.stdout.trim()) ? Number(probe.stdout.trim()) : undefined;
+      candidateSchema = Number(execFileSync(installer, ['release-install', 'schema'], cliOptions).trim());
+      assert.ok(Number.isInteger(candidateSchema) && candidateSchema >= 0);
+      const configBefore = await readFile(env.MUXLIO_CONFIG, 'utf8');
+      const backup = join(root, 'before-upgrade.tar.gz');
+      execFileSync(installer, ['runtime', 'backup', '--data-dir', runtime, '--output', backup], cliOptions);
+      execFileSync(installer, ['upgrade', '--prefix', prefix, '--archive', archive, '--backup', backup], cliOptions);
+      candidatePointer = await readlink(join(prefix, '.muxlio-active'));
+      assert.equal(cli('version').trim(), execFileSync(installer, ['version'], cliOptions).trim());
+      assert.equal(await readFile(env.MUXLIO_CONFIG, 'utf8'), configBefore, 'archive upgrade changed runtime config');
+    } else {
+      copyRelease(source, prefix);
+    }
     cli('init', '--client', client.name, '--scope', scope, '--data-dir', runtime, '--workspace', workspace);
     assert.equal(await readFile(configPath, 'utf8'), installed, 'upgrade: registration changed');
     // An upgrade may update instructions while preserving discovery/activation.
@@ -205,6 +226,7 @@ for (const client of clients) for (const scope of client.projectOnly ? ['project
     await mcp.connect();
     assert.equal((await mcp.value('get_run', { runId: first.runId })).output.result, 'installed-result', 'upgrade: lost result');
     assert.equal((await mcp.value('get_attempts', { runId: first.runId })).attempts.length, records.length, 'upgrade: repeated effects');
+    assert.equal((await mcp.value('read_artifact', { digest: result.output.report.digest })).content, 'remote result', 'upgrade: lost artifact');
     // A real adapter error must remain distinguishable from client setup.
     const failingPlan = structuredClone(plan);
     failingPlan.subgraphs.root.nodes = [failingPlan.subgraphs.root.nodes[0]];
@@ -215,6 +237,27 @@ for (const client of clients) for (const scope of client.projectOnly ? ['project
       assert.equal((await mcp.value('get_run', { runId: failed.runId })).state, 'failed');
     }, 'worker-adapter: command failure was not surfaced');
     await mcp.close(); mcp = null;
+    if (archive) {
+      stop();
+      const rollback = ['upgrade', '--prefix', prefix, '--rollback', '--confirm-rollback'];
+      if (baselineSchema === candidateSchema) {
+        cli(...rollback);
+        assert.notEqual(await readlink(join(prefix, '.muxlio-active')), candidatePointer);
+        assert.equal(cli('version').trim(), baselineVersion);
+        start();
+        mcp = new MCP(entry, env, workspace, { name: `fixture/${client.name}`, version: client.version });
+        await mcp.connect();
+        assert.equal((await mcp.value('get_run', { runId: first.runId })).output.result, 'installed-result', 'rollback lost the original run');
+        await mcp.close(); mcp = null;
+      } else {
+        const refused = spawnSync(binary, rollback, cliOptions);
+        assert.equal(refused.status, 1, refused.stderr);
+        assert.match(refused.stderr, baselineSchema === undefined
+          ? /cannot establish schema compatibility/
+          : /newer than release .* supports/);
+        assert.equal(await readlink(join(prefix, '.muxlio-active')), candidatePointer);
+      }
+    }
     stop();
     cfg.executors.command.allow = false;
     await writeFile(env.MUXLIO_CONFIG, JSON.stringify(cfg));

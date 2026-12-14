@@ -438,17 +438,19 @@ func extractReleaseArchive(archive string, manifest *releaseManifest, stage stri
 // by an explicit, verified, consistent backup of that exact schema version.
 // Fresh installs and same-schema upgrades need no backup. An installer never
 // silently restores (or deletes) an older database.
-func checkMigrationBackup(dbPath, backupPath string) error {
+func checkMigrationBackup(dbPath, backupPath string, targetSchema int) error {
 	version, hasRuns, exists, err := sqlite.ExistingSchemaVersion(dbPath)
 	if err != nil {
 		return err
 	}
-	if !exists || !hasRuns {
+	if !exists {
 		return nil
 	}
-	current := sqlite.CurrentSchemaVersion()
-	if version < 0 || version > current {
-		return fmt.Errorf("SQLite schema version %d is incompatible with this release (supports 0-%d); refusing archive upgrade; use a compatible release or restore an explicit backup into a new runtime directory", version, current)
+	if version < 0 || version > targetSchema {
+		return fmt.Errorf("SQLite schema version %d is incompatible with this release (supports 0-%d); refusing archive upgrade; use a compatible release or restore an explicit backup into a new runtime directory", version, targetSchema)
+	}
+	if !hasRuns && version == 0 {
+		return nil
 	}
 	verify := func() error {
 		manifest, errs, err := verifyBackupArchive(backupPath)
@@ -463,16 +465,16 @@ func checkMigrationBackup(dbPath, backupPath string) error {
 		}
 		return nil
 	}
-	if version == current {
+	if version == targetSchema {
 		if backupPath != "" {
 			return verify()
 		}
 		return nil
 	}
-	// version < current: first start of the new release will migrate the
+	// First start of the new release will migrate the
 	// schema in place. Require an explicit consistent backup taken offline.
 	if backupPath == "" {
-		return fmt.Errorf("refusing archive upgrade: it will migrate SQLite schema %d -> %d in place; stop the service, take an explicit consistent backup (muxlio runtime backup --output <file> with the service stopped), then retry with --backup <file>", version, current)
+		return fmt.Errorf("refusing archive upgrade: it will migrate SQLite schema %d -> %d in place; stop the service, take an explicit consistent backup (muxlio runtime backup --output <file> with the service stopped), then retry with --backup <file>", version, targetSchema)
 	}
 	return verify()
 }
@@ -513,10 +515,6 @@ func installReleaseArchive(prefix, archive, manifestPath, backupPath string) (st
 	if err := verifyArchiveChecksum(archive); err != nil {
 		return "", err
 	}
-	dbPath := filepath.Join(prefix, "data", "coordinator.db")
-	if err := checkMigrationBackup(dbPath, backupPath); err != nil {
-		return "", err
-	}
 	if err := os.MkdirAll(prefix, 0755); err != nil {
 		return "", err
 	}
@@ -546,7 +544,13 @@ func installReleaseArchive(prefix, archive, manifestPath, backupPath string) (st
 	if err := os.WriteFile(filepath.Join(stage, releaseManifestName), manifestRaw, 0644); err != nil {
 		return "", fmt.Errorf("embed release manifest: %w", err)
 	}
-	if err := installRelease("runtime", prefix, stage, manifest.ProductVersion); err != nil {
+	if err := installRelease("runtime", prefix, stage, manifest.ProductVersion, func(dbPath string) error {
+		targetSchema, err := probeReleaseSchema(stage)
+		if err != nil {
+			return fmt.Errorf("read candidate SQLite schema version: %w", err)
+		}
+		return checkMigrationBackup(dbPath, backupPath, targetSchema)
+	}); err != nil {
 		return "", err
 	}
 	activated = true
@@ -625,8 +629,8 @@ func probeReleaseSchema(releaseDir string) (int, error) {
 		return 0, err
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(string(out)))
-	if err != nil {
-		return 0, fmt.Errorf("unparsable schema version %q", strings.TrimSpace(string(out)))
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid schema version %q", strings.TrimSpace(string(out)))
 	}
 	return n, nil
 }

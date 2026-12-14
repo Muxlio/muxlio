@@ -27,7 +27,7 @@ usage() {
 Usage:
   scripts/release-ci-checks.sh typescript
   scripts/release-ci-checks.sh go
-  scripts/release-ci-checks.sh upgrade --candidate-prefix DIR \
+  scripts/release-ci-checks.sh upgrade --candidate-prefix DIR --archive FILE \
       --baseline-prefix DIR [--profile PROFILE]
 EOF
 }
@@ -73,11 +73,12 @@ cmd_go() {
 }
 
 cmd_upgrade() {
-  local candidate_prefix="" baseline_prefix="" profile="codex-0.167.0"
+  local candidate_prefix="" baseline_prefix="" archive="" profile="codex-0.167.0"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --candidate-prefix) [[ $# -ge 2 ]] || { echo "--candidate-prefix requires a value" >&2; exit 2; }; candidate_prefix="$2"; shift 2 ;;
       --baseline-prefix) [[ $# -ge 2 ]] || { echo "--baseline-prefix requires a value" >&2; exit 2; }; baseline_prefix="$2"; shift 2 ;;
+      --archive) [[ $# -ge 2 ]] || { echo "--archive requires a value" >&2; exit 2; }; archive="$2"; shift 2 ;;
       --profile) [[ $# -ge 2 ]] || { echo "--profile requires a value" >&2; exit 2; }; profile="$2"; shift 2 ;;
       *) echo "Unknown upgrade argument: $1" >&2; usage; exit 2 ;;
     esac
@@ -97,6 +98,11 @@ cmd_upgrade() {
     echo "Upgrade baseline prefix has no executable bin/muxlio: $baseline_prefix" >&2
     exit 1
   fi
+  if [[ ! -f "$archive" ]]; then
+    echo "Upgrade compatibility requires the candidate archive (--archive FILE)" >&2
+    exit 2
+  fi
+  archive="$(cd -- "$(dirname -- "$archive")" && pwd)/$(basename -- "$archive")"
   local candidate_real baseline_real
   candidate_real="$(cd -- "$candidate_prefix" && pwd)"
   baseline_real="$(cd -- "$baseline_prefix" && pwd)"
@@ -105,13 +111,14 @@ cmd_upgrade() {
     exit 1
   fi
   # The installed suite seeds state under the baseline prefix, reinstalls
-  # the candidate archive over it, and checks preserved runs/configuration.
+  # the candidate archive using the installer, and checks preserved state.
   # Its exit status propagates unchanged (set -e), so a failed upgrade
   # blocks the release-candidate publish gate.
   (
     cd "$repo"
     MUXLIO_ACCEPTANCE_PREFIX="$candidate_real" \
     MUXLIO_ACCEPTANCE_UPGRADE_FROM="$baseline_real" \
+    MUXLIO_ACCEPTANCE_UPGRADE_ARCHIVE="$archive" \
     MUXLIO_ACCEPTANCE_PROFILE="$profile" \
       node --test --test-reporter=spec --test-reporter-destination=stdout \
         muxlio-testing/acceptance/installed.test.mjs

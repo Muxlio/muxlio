@@ -53,27 +53,28 @@ esac
 EOF
 chmod 700 "$askpass"
 
-push_formula() {
+git_with_formula_token() {
   GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
-    git -c credential.helper= \
-    push "$1" "HEAD:${dest}"
+    git -c credential.helper= "$@"
 }
 remote_url="https://github.com/${repo_slug}.git"
-if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
-  git fetch --no-tags origin "$branch"
+if git_with_formula_token ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+  git_with_formula_token fetch --no-tags origin "$branch"
   remote_formula="$(mktemp)"
   if git show "origin/${branch}:Formula/muxlio.rb" > "$remote_formula" 2>/dev/null && cmp -s Formula/muxlio.rb "$remote_formula"; then
     rm -f "$remote_formula"
     echo "Formula branch ${branch} already contains this release"
   else
     rm -f "$remote_formula"
-    GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
-      git -c credential.helper= \
-      push --force-with-lease="refs/heads/${branch}:refs/remotes/origin/${branch}" \
+    git_with_formula_token push --force-with-lease="refs/heads/${branch}:refs/remotes/origin/${branch}" \
       "$remote_url" "HEAD:${dest}"
   fi
 else
-  push_formula "$remote_url"
+  status=$?
+  if [[ "$status" -ne 2 ]]; then
+    exit "$status"
+  fi
+  git_with_formula_token push "$remote_url" "HEAD:${dest}"
 fi
 
 export GH_TOKEN="$token"

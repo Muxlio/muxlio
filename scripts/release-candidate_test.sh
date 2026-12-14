@@ -316,6 +316,14 @@ fi
 grep -q "baseline prefix" "$tmp/upgrade-out.txt" || fail "upgrade missing-baseline message"
 ok "upgrade gate fails when the baseline prefix is missing"
 
+mkdir -p "$tmp/baseline-prefix/bin"
+cp "$tmp/candidate-prefix/bin/muxlio" "$tmp/baseline-prefix/bin/muxlio"
+if bash "$checks_script" upgrade --candidate-prefix "$tmp/candidate-prefix" --baseline-prefix "$tmp/baseline-prefix" >"$tmp/upgrade-out.txt" 2>&1; then
+  fail "upgrade gate passed without an archive"
+fi
+grep -q "requires the candidate archive" "$tmp/upgrade-out.txt" || fail "upgrade missing-archive message"
+ok "upgrade gate requires the packaged candidate archive"
+
 # ── Workflow validation (static contract) ────────────────────────────────────
 
 [[ -f "$workflow" ]] || fail "release workflow missing: $workflow"
@@ -436,6 +444,17 @@ if grep 'steps\.locate\.outputs' "$workflow" | grep -Ev 'ARCHIVE:|MANIFEST:'; th
   fail "steps.locate.outputs must be consumed via a later step env (ARCHIVE:), not interpolated into the producing step"
 fi
 ok "locate step outputs are consumed by later steps only"
+
+grep -Eq '^          path: baseline-checkout$' "$workflow" ||
+  fail "baseline checkout must stay inside the GitHub workspace"
+if grep -Eq '^      (BUNDLE|ASSETS):.*runner\.' "$workflow"; then
+  fail "job-level env must not use the runner context"
+fi
+grep -Fq 'needs.publish-release.result' "$workflow" ||
+  fail "the formula dispatch must depend on publication"
+grep -Fq 'gh workflow run homebrew-formula.yml' "$workflow" ||
+  fail "published releases need an explicit formula workflow dispatch"
+ok "workflow uses runner paths in steps and dispatches Homebrew after publication"
 
 # Parse the YAML when a parser is available; structural greps above remain
 # the portable contract when a runner has none.
