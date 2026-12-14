@@ -98,7 +98,22 @@ baseline commit and fails closed when none is supplied.
 
 ## Homebrew upgrade procedure
 
-Before a Homebrew upgrade, stop or drain the service using the installed
-service manager. Then run `brew upgrade muxlio`, restart the service using the
-same manager, and check `muxlio doctor` plus the service health endpoint. Do
-not point `scripts/install-archive.sh` or the self-updater at a Homebrew prefix.
+Homebrew installs the tested prebuilt archive once the stable formula is
+published. Node.js is the runtime dependency. `brew install --HEAD` builds
+from source and is a different path from that archive.
+
+Stop the service before upgrading, then start it again. Muxlio's service
+commands are the lifecycle; this formula does not use `brew services`.
+
+```sh
+brew tap Muxlio/muxlio https://github.com/Muxlio/muxlio
+brew install Muxlio/muxlio/muxlio
+muxlio service stop
+brew upgrade Muxlio/muxlio/muxlio
+muxlio service start
+```
+
+`muxlio service restart` is the stop-then-start when the installed files are
+not changing. Check `muxlio doctor` and the service health endpoint after
+startup. Do not point `scripts/install-archive.sh` or the self-updater at a
+Homebrew prefix.

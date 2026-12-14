@@ -18,6 +18,7 @@
     "test:release-version": "bash scripts/version_test.sh",
     "test:release-candidate": "bash scripts/release-candidate_test.sh",
     "test:release-publish": "bash scripts/release-publish_test.sh",
+    "test:homebrew-formula": "bash scripts/homebrew-formula_test.sh",
     "setup": "bash scripts/setup.sh",
     "release": "bash scripts/release.sh",
     "upgrade": "bash scripts/upgrade.sh",

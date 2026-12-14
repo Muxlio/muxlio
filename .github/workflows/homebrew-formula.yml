@@ -1,0 +1,83 @@
+name: Homebrew formula
+
+# After a stable GitHub release is published, update Formula/muxlio.rb from
+# the immutable release manifest and open a pull request. Publication itself
+# stays in release.yml. This workflow does not create tags or releases, does
+# not push the protected default branch, and does not use GITHUB_TOKEN to
+# push: that token cannot trigger the pull_request checks branch protection
+# requires. Retry a failed or skipped update with workflow_dispatch; a retry
+# for an older release refuses to downgrade a newer formula.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Published stable version without the v prefix, for example 1.2.3"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: homebrew-formula
+  cancel-in-progress: false
+
+jobs:
+  update-formula:
+    name: Update Homebrew formula
+    if: github.event_name == 'workflow_dispatch' || github.event.release.prerelease == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Resolve the published version
+        id: version
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            ver="${{ inputs.version }}"
+          else
+            tag="${{ github.event.release.tag_name }}"
+            ver="${tag#v}"
+          fi
+          printf 'version=%s\n' "$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Update the formula from the published release
+        id: formula
+        env:
+          MUXLIO_HOMEBREW_FROM_RELEASE: "1"
+        run: |
+          bash scripts/release-formula.sh "${{ steps.version.outputs.version }}"
+          if git diff --quiet -- Formula/muxlio.rb; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git diff -- Formula/muxlio.rb > "$RUNNER_TEMP/homebrew-formula.patch"
+          fi
+
+      - name: Upload the formula patch
+        if: steps.formula.outputs.changed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: homebrew-formula-${{ steps.version.outputs.version }}
+          path: ${{ runner.temp }}/homebrew-formula.patch
+          if-no-files-found: error
+
+      - name: Open or update the formula pull request
+        if: steps.formula.outputs.changed == 'true'
+        env:
+          HOMEBREW_FORMULA_TOKEN: ${{ secrets.HOMEBREW_FORMULA_TOKEN }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: bash scripts/homebrew-formula-pr.sh "${{ steps.version.outputs.version }}"

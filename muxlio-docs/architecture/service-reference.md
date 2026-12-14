@@ -35,10 +35,11 @@ removing or moving the checkout. Relative resource discovery uses the installed
 executable, never its build directory. The bundled compiler can build
 TypeScript workflows with Node.js 22.15 or later.
 
-The Homebrew formula uses the same release builder to install the current main
-branch. See the [installation guide](../service.md#install). Maintainers can use
-`scripts/release-formula.sh <version>` to prepare a tagged source release and
-add its verified checksum to the formula.
+The Homebrew formula installs a published prebuilt archive for stable releases
+and uses the release builder only for `brew install --HEAD`. See the
+[installation guide](../service.md#install). After publication, maintainers run
+`scripts/release-formula.sh <version>` to pin the formula to that release's
+archives and checksums. The script does not create a tag or release.
 
 ## Configure and start
 

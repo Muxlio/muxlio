@@ -107,13 +107,23 @@ Default capabilities match the shipped adapters: `agent/a2a`, `agent/acp`, `agen
 
 ```sh
 brew tap Muxlio/muxlio https://github.com/Muxlio/muxlio
-brew install --HEAD Muxlio/muxlio/muxlio
+brew install Muxlio/muxlio/muxlio
 ```
 
-The HEAD formula builds the main branch using `scripts/build-release.sh` and
-installs the same runtime assets as a source release. To prepare a stable tagged
-formula release, maintainers run `scripts/release-formula.sh <version>`, review
-the generated archive checksum and formula, then publish the formula update.
+The stable formula installs the tested prebuilt archive for the host OS and
+architecture, with that archive's published SHA-256. Node.js is a runtime
+dependency. `brew install --HEAD Muxlio/muxlio/muxlio` still builds main with
+`scripts/build-release.sh`; Go is only a dependency of that source build.
+
+Before upgrading, stop the service with `muxlio service stop`, run
+`brew upgrade Muxlio/muxlio/muxlio`, then `muxlio service start`. Muxlio does
+not use `brew services`. Do not point the self-updater at the Homebrew prefix.
+
+After a stable release is already published, maintainers run
+`scripts/release-formula.sh <version>`. It rewrites the formula from the
+published release manifest and does not create a tag or release. Review the
+diff and open a pull request. The Homebrew formula workflow does the same
+update and opens that pull request; it never pushes the protected branch.
 
 ### Author a workflow
 

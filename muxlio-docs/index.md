@@ -58,9 +58,14 @@ hide:
 
 ```sh
 brew tap Muxlio/muxlio https://github.com/Muxlio/muxlio
-brew install --HEAD Muxlio/muxlio/muxlio
+brew install Muxlio/muxlio/muxlio
 muxlio version
 ```
+
+The stable formula installs the tested prebuilt archive. Until that formula
+update is merged, use `brew install --HEAD Muxlio/muxlio/muxlio` to build main.
+Before an upgrade, run `muxlio service stop`, then `brew upgrade Muxlio/muxlio/muxlio`,
+then `muxlio service start`. Muxlio does not use `brew services`.
 
 Then, from the workspace you want to use:
 

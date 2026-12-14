@@ -23,14 +23,31 @@ With [Homebrew](https://brew.sh) on macOS or Linux:
 
 ```sh
 brew tap Muxlio/muxlio https://github.com/Muxlio/muxlio
-brew install --HEAD Muxlio/muxlio/muxlio
+brew install Muxlio/muxlio/muxlio
 muxlio version
 ```
 
-Homebrew builds the current main branch and installs the CLI, MCP server,
-adapters, and UI. You do not need to clone Muxlio. Install the agent CLIs your
-workflow uses and sign in to them on the worker machine. Install any tools your
-workflow commands need as well.
+A stable install uses the tested prebuilt archive for this OS and architecture
+and needs Node.js at runtime. It does not compile the archive. Until that
+formula update is merged, or whenever you want the current main branch, build
+from source:
+
+```sh
+brew install --HEAD Muxlio/muxlio/muxlio
+```
+
+You do not need to clone Muxlio. Install the agent CLIs your workflow uses and
+sign in to them on the worker machine. Install any tools your workflow commands
+need as well.
+
+Before a Homebrew upgrade, stop the service. Upgrade with Homebrew, then start
+the service again. Muxlio does not use `brew services`.
+
+```sh
+muxlio service stop
+brew upgrade Muxlio/muxlio/muxlio
+muxlio service start
+```
 
 ## Set up your workspace
 

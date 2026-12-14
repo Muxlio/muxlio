@@ -8,7 +8,8 @@ validation/build jobs read-only. When dispatched from `main` with
 acceptance result and approval in the protected `release` environment. That
 job rechecks the candidate and exact saved archive bytes, creates
 attestations, and publishes an immutable release. Homebrew formula updates
-remain a separate maintainer step.
+run only after that publication, from the published release manifest, and
+land through a pull request.
 
 Version preparation stays an ordinary reviewed pull request that updates
 `VERSION`, `CHANGELOG.md`, and the Go fallback versions together (see the
@@ -249,9 +250,15 @@ private or internal repositories require GitHub Enterprise Cloud. If this
 repository cannot create attestations, the protected publication job fails
 closed before release publication.
 
-After publication, `scripts/release-formula.sh <version>` downloads the
-published tag archive and prepares the Homebrew formula update. It does not
-create or push a tag or release.
+After publication, `scripts/release-formula.sh <version>` reads the published
+`release-manifest.json`, `checksums.txt`, and GitHub release asset digests,
+then prepares the Homebrew formula update for the tested prebuilt archives.
+It does not create a tag or release, and it does not push. A separate
+Homebrew formula workflow opens a pull request for that diff. Retrying an
+older release does not downgrade a newer formula. The workflow's
+`HOMEBREW_FORMULA_TOKEN` must be a fine-grained token or GitHub App token
+that can open pull requests; the workflow does not push with `GITHUB_TOKEN`,
+because that token cannot trigger required pull request checks.
 
 ## Local checks
 

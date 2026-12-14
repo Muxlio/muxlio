@@ -1,30 +1,27 @@
 #!/usr/bin/env bash
-# Prepare the Homebrew formula update for an ALREADY-PUBLISHED release.
+# Prepare the Homebrew formula update for an ALREADY-PUBLISHED stable release.
 #
-# This script intentionally does not create or push any tag: publication is
-# owned by the protected publish job in .github/workflows/release.yml
-# (scripts/release-publish.mjs), which creates the annotated v<VERSION> tag
-# tied to the exact tested commit and publishes the immutable GitHub
-# release. Run this script only after that release exists; it downloads the
-# published tag archive, verifies it by computing its SHA-256, and rewrites
-# Formula/muxlio.rb for maintainer review/commit.
+# Publication is owned by the protected publish job in
+# .github/workflows/release.yml (scripts/release-publish.mjs). Run this
+# script only after that release exists. It reads the published
+# release-manifest.json, checksums.txt, and GitHub release asset digests,
+# and rewrites the stable block in Formula/muxlio.rb. It does not create a
+# tag or release, and it does not push a branch.
+#
+# A delayed run for an older release leaves a newer formula untouched.
 set -euo pipefail
 
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$repo/scripts/version.sh"
-formula="$repo/Formula/muxlio.rb"
+default_formula="$repo/Formula/muxlio.rb"
+formula="${MUXLIO_HOMEBREW_FORMULA:-$default_formula}"
 version="${1:?Usage: scripts/release-formula.sh <version> (must match VERSION, without the v prefix)}"
 if [[ "$#" -ne 1 ]]; then
   echo 'Expected exactly one bare release version' >&2
   exit 2
 fi
-canonical_version="$(read_product_version "$repo")"
 if ! validate_product_version "$version"; then
   echo "Invalid release version: $version" >&2
-  exit 2
-fi
-if [[ "$version" != "$canonical_version" ]]; then
-  printf 'Release version %s does not match VERSION %s\n' "$version" "$canonical_version" >&2
   exit 2
 fi
 tag="v$version"
@@ -33,45 +30,95 @@ if [[ -n "${MUXLIO_RELEASE_TAG:-}" ]] && ! validate_product_tag "$version" "$MUX
   printf 'Release tag %s does not match VERSION %s (expected %s)\n' "$MUXLIO_RELEASE_TAG" "$version" "$tag" >&2
   exit 2
 fi
+
+from_release="${MUXLIO_HOMEBREW_FROM_RELEASE:-}"
+if [[ "$from_release" != "1" ]]; then
+  canonical_version="$(read_product_version "$repo")"
+  if [[ "$version" != "$canonical_version" ]]; then
+    printf 'Release version %s does not match VERSION %s\n' "$version" "$canonical_version" >&2
+    exit 2
+  fi
+fi
+
+if [[ "$formula" == "$default_formula" ]]; then
+  if ! git -C "$repo" diff --quiet || ! git -C "$repo" diff --cached --quiet; then
+    echo "Commit or stash tracked changes before updating the formula" >&2
+    exit 1
+  fi
+fi
+
 workdir="$(mktemp -d)"
 trap 'rm -rf "$workdir"' EXIT
 
-if ! git -C "$repo" diff --quiet || ! git -C "$repo" diff --cached --quiet; then
-  echo "Commit or stash tracked changes before updating the formula" >&2
-  exit 1
+manifest="$workdir/release-manifest.json"
+checksums="$workdir/checksums.txt"
+release_json="$workdir/release.json"
+version_file="$workdir/VERSION"
+
+if [[ -n "${MUXLIO_HOMEBREW_MANIFEST:-}${MUXLIO_HOMEBREW_CHECKSUMS:-}${MUXLIO_HOMEBREW_RELEASE:-}" ]]; then
+  if [[ -z "${MUXLIO_HOMEBREW_MANIFEST:-}" || -z "${MUXLIO_HOMEBREW_CHECKSUMS:-}" || -z "${MUXLIO_HOMEBREW_RELEASE:-}" ]]; then
+    echo "Fixture mode requires manifest, checksums, and release files together" >&2
+    exit 2
+  fi
+  cp "$MUXLIO_HOMEBREW_MANIFEST" "$manifest"
+  cp "$MUXLIO_HOMEBREW_CHECKSUMS" "$checksums"
+  cp "$MUXLIO_HOMEBREW_RELEASE" "$release_json"
+else
+  # The tag and release must already exist. Never create, move, or push one here.
+  curl_args=(--fail --location --silent --show-error --retry 3 --retry-delay 2)
+  curl_args+=(-H "User-Agent: muxlio-homebrew-formula" -H "Accept: application/vnd.github+json")
+  token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+  if [[ -n "$token" ]]; then
+    curl_args+=(-H "Authorization: Bearer ${token}")
+  fi
+  if ! curl "${curl_args[@]}" \
+    "https://github.com/Muxlio/muxlio/releases/download/${tag}/release-manifest.json" \
+    --output "$manifest"; then
+    echo "Could not download the published ${tag} release-manifest.json." >&2
+    echo "Publish the stable release first. An already-published release is retried here without creating another tag or release." >&2
+    exit 1
+  fi
+  if ! curl "${curl_args[@]}" \
+    "https://github.com/Muxlio/muxlio/releases/download/${tag}/checksums.txt" \
+    --output "$checksums"; then
+    echo "Could not download the published ${tag} checksums.txt." >&2
+    exit 1
+  fi
+  if ! curl "${curl_args[@]}" \
+    "https://api.github.com/repos/Muxlio/muxlio/releases/tags/${tag}" \
+    --output "$release_json"; then
+    echo "Could not read the published ${tag} GitHub release." >&2
+    exit 1
+  fi
 fi
 
-# The tag and release must already exist (created/published by the release
-# workflow's protected publish job). Never create, move, or push one here.
-archive="$workdir/muxlio-$tag.tar.gz"
-if ! curl --fail --location --silent --show-error \
-  "https://github.com/Muxlio/muxlio/archive/refs/tags/$tag.tar.gz" \
-  --output "$archive"; then
-  echo "Could not download the published $tag archive." >&2
-  echo "Publish the release first (Release workflow dispatch with dry_run=false); this script creates no tag or release. An already-published identical release needs no action here beyond updating the formula." >&2
-  exit 1
+if [[ -n "${MUXLIO_HOMEBREW_VERSION_FILE:-}" ]]; then
+  cp "$MUXLIO_HOMEBREW_VERSION_FILE" "$version_file"
+elif [[ "$from_release" == "1" ]]; then
+  if [[ -z "${curl_args[*]+x}" ]]; then
+    echo "Reading VERSION from the published commit requires the downloaded release manifest" >&2
+    exit 2
+  fi
+  commit="$(node -e "const m=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); if(!/^[0-9a-f]{40}$/.test(m.commitSha||'')) process.exit(2); process.stdout.write(m.commitSha)" "$manifest")" || {
+    echo "Published release manifest has no full commit SHA" >&2
+    exit 1
+  }
+  if ! curl "${curl_args[@]}" \
+    "https://raw.githubusercontent.com/Muxlio/muxlio/${commit}/VERSION" \
+    --output "$version_file"; then
+    echo "Could not read VERSION at published commit ${commit}." >&2
+    exit 1
+  fi
+else
+  cp "$repo/VERSION" "$version_file"
 fi
-sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
 
-python3 - "$formula" "$version" "$tag" "$sha" <<'PY'
-from pathlib import Path
-import re
-import sys
+node "$repo/scripts/homebrew-formula.mjs" \
+  --formula "$formula" \
+  --version "$version" \
+  --manifest "$manifest" \
+  --checksums "$checksums" \
+  --release "$release_json" \
+  --version-file "$version_file"
 
-path = Path(sys.argv[1])
-version, tag, sha = sys.argv[2:]
-source = path.read_text()
-if not re.search(r'^  url ', source, re.M):
-    source = source.replace('  head ', f'  url "https://github.com/Muxlio/muxlio/archive/refs/tags/{tag}.tar.gz"\n  version "{version}"\n  sha256 "{sha}"\n  head ', 1)
-
-source, url_count = re.subn(r'url "https://github\.com/Muxlio/muxlio/archive/refs/tags/[^" ]+\.tar\.gz"',
-                            f'url "https://github.com/Muxlio/muxlio/archive/refs/tags/{tag}.tar.gz"', source, count=1)
-source, version_count = re.subn(r'version "[^"]+"', f'version "{version}"', source, count=1)
-source, sha_count = re.subn(r'sha256 "[^"]+"', f'sha256 "{sha}"', source, count=1)
-if url_count != 1 or version_count != 1 or sha_count != 1:
-    raise SystemExit("Could not uniquely update formula URL, version, and sha256")
-path.write_text(source)
-PY
-
-printf 'Published release archive for %s, archive sha256 %s\nUpdated %s\n' "$tag" "$sha" "$formula"
-printf 'Review and commit Formula/muxlio.rb, then push the formula repository update. The %s tag/release was not created or modified by this script.\n' "$tag"
+printf 'Prepared the Homebrew formula for already-published %s from release-manifest.json. Review the formula diff and open a pull request. This script does not create a tag or release.\n' "$tag"

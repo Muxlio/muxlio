@@ -36,6 +36,16 @@ jobs:
       - name: Test product release versioning
         run: npm run test:release-version
 
+      - name: Test Homebrew formula generation
+        run: npm run test:homebrew-formula
+
+      - name: Reject a Homebrew formula downgrade
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch origin "${{ github.base_ref }}" --depth=1
+          git show "origin/${{ github.base_ref }}:Formula/muxlio.rb" > "$RUNNER_TEMP/base-formula.rb"
+          node scripts/homebrew-formula.mjs check --base "$RUNNER_TEMP/base-formula.rb" --proposed Formula/muxlio.rb
+
       - name: Test release candidate pipeline fixtures
         run: npm run test:release-candidate
 
@@ -114,7 +124,7 @@ jobs:
   release-acceptance:
     name: Release acceptance – ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -157,6 +167,22 @@ jobs:
           MUXLIO_PACKAGE_ARCHIVE: ${{ steps.locate.outputs.archive }}
           MUXLIO_PACKAGE_MANIFEST: ${{ steps.locate.outputs.manifest }}
         run: npm run test:release-acceptance
+
+      - name: Check Homebrew formula style
+        if: matrix.os == 'macos-latest'
+        run: brew style Formula/muxlio.rb
+
+      - name: Install and test the Homebrew formula from the packaged archive
+        if: matrix.os == 'macos-latest'
+        env:
+          MUXLIO_HOMEBREW_INSTALL_TEST: "1"
+        run: bash scripts/homebrew-formula-install-test.sh stable "${{ steps.locate.outputs.archive }}"
+
+      - name: Install and test the Homebrew HEAD formula
+        if: matrix.os == 'macos-latest'
+        env:
+          MUXLIO_HOMEBREW_INSTALL_TEST: "1"
+        run: bash scripts/homebrew-formula-install-test.sh head
 
   # Installed-product fixtures deliberately run separately from unit tests.
   installed-clients:

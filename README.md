@@ -72,21 +72,41 @@ With [Homebrew](https://brew.sh) available on macOS or Linux:
 
 ```sh
 brew tap Muxlio/muxlio https://github.com/Muxlio/muxlio
-brew install --HEAD Muxlio/muxlio/muxlio
+brew install Muxlio/muxlio/muxlio
 muxlio version
 ```
 
-This builds the current `main` branch and installs the CLI, MCP server, adapters,
-and web UI. Homebrew handles the build dependencies; you do not clone the repo.
+A stable install uses the tested prebuilt archive for this machine's OS and
+architecture. Node.js is the runtime dependency; the stable formula does not
+compile Go or npm packages. Until the first stable formula update is merged,
+install the current main branch from source:
+
+```sh
+brew install --HEAD Muxlio/muxlio/muxlio
+```
+
+`--HEAD` is also how you build main after a stable formula exists. Homebrew
+handles the build dependencies for that path. You do not clone the repo.
 Install and sign in to the agent CLIs your workflows will use separately.
 
 ### Upgrade
 
-For a Homebrew installation, upgrade with Homebrew. For a self-contained
-installation, run `bash scripts/upgrade.sh` from the target source checkout
-or use `muxlio upgrade --prefix /path/to/runtime`. The source installer
-builds and checks the full release before draining the service. It keeps
-configuration, credentials, data, and user-installed adapters in place.
+Stop the service, upgrade the Homebrew formula, then start it again:
+
+```sh
+muxlio service stop
+brew upgrade Muxlio/muxlio/muxlio
+muxlio service start
+```
+
+`muxlio service restart` stops and starts the service when the installed files
+are not changing. Muxlio does not use `brew services`. Homebrew owns the Cellar
+prefix; do not point `scripts/install-archive.sh` or `muxlio upgrade` at it.
+
+For a self-contained installation, run `bash scripts/upgrade.sh` from the target
+source checkout or use `muxlio upgrade --prefix /path/to/runtime`. The source
+installer builds and checks the full release before draining the service. It
+keeps configuration, credentials, data, and user-installed adapters in place.
 Stop any separately launched workers or UI processes that use the installation
 before upgrading.
 
