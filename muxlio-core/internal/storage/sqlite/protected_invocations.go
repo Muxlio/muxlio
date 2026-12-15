@@ -283,9 +283,9 @@ func (s *Store) ListProtectedEffects(runID string) ([]state.ProtectedEffectRecor
 		err  error
 	)
 	if runID != "" {
-		rows, err = s.db.Query(`SELECT `+protectedEffectColumns+` FROM protected_effects WHERE run_id=? ORDER BY created_at ASC, effect_key ASC`, runID)
+		rows, err = s.db.Query(`SELECT `+protectedEffectColumns+` FROM protected_effects WHERE run_id=? ORDER BY `+runTimestamp("created_at")+` ASC, effect_key ASC`, runID)
 	} else {
-		rows, err = s.db.Query(`SELECT ` + protectedEffectColumns + ` FROM protected_effects ORDER BY created_at ASC, effect_key ASC`)
+		rows, err = s.db.Query(`SELECT ` + protectedEffectColumns + ` FROM protected_effects ORDER BY ` + runTimestamp("created_at") + ` ASC, effect_key ASC`)
 	}
 	if err != nil {
 		return nil, err
