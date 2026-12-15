@@ -170,15 +170,26 @@ func (s *Store) UpdateSchedule(d schedule.Definition, expectedRevision int64, mi
 	if err := d.Validate(); err != nil {
 		return schedule.Schedule{}, err
 	}
-	next, err := d.First()
-	if err != nil {
-		return schedule.Schedule{}, err
+	// An unchanged grid keeps its cursor. Resetting to First replays receipts
+	// already recorded for those due times.
+	var next *time.Time
+	if recurrenceUnchanged(cur.Definition, d) {
+		next = cur.NextFire
+	} else {
+		next, err = d.First()
+		if err != nil {
+			return schedule.Schedule{}, err
+		}
 	}
 	if missedFirePolicy != "catch_up" && d.Kind != "once" && next != nil && next.Before(now) {
 		next, err = d.Next(now.Add(-time.Nanosecond))
 		if err != nil {
 			return schedule.Schedule{}, err
 		}
+	}
+	next, err = advancePastScheduledCoverage(tx, d, next)
+	if err != nil {
+		return schedule.Schedule{}, err
 	}
 	d.Revision = cur.Revision + 1
 	defBytes, err := json.Marshal(d)
@@ -563,12 +574,29 @@ func (s *Store) TickSchedulesWithAuthority(now time.Time, check func(schedule.De
 		if err := json.Unmarshal(chosenPlan, &p); err != nil {
 			return nil, err
 		}
-		next := e.next
+		// Recorded scheduled decisions and inclusive catch_up_limit ranges are
+		// not due again. Skipping them must happen before a fire is inserted
+		// or MaxCatchUp is spent, including when an edit rewound the cursor.
+		// Manual receipts do not cover earlier due times.
+		coverage, err := loadScheduledCoverage(tx, e.d.ID)
+		if err != nil {
+			return nil, err
+		}
+		next, err := coverage.advance(e.d, e.next)
+		if err != nil {
+			return nil, err
+		}
 		for count := 0; next != nil && !next.After(now) && count < e.d.MaxCatchUp; count++ {
-			if _, err := tx.Exec(`INSERT INTO schedule_fires(schedule_id,due_at,state,revision,trigger_kind) VALUES(?,?,'queued',?,'scheduled')`, e.d.ID, scheduleTime(next), e.d.Revision); err != nil {
+			due := *next
+			if _, err := tx.Exec(`INSERT INTO schedule_fires(schedule_id,due_at,state,revision,trigger_kind) VALUES(?,?,'queued',?,'scheduled')`, e.d.ID, scheduleTime(&due), e.d.Revision); err != nil {
 				return nil, err
 			}
-			next, err = e.d.Next(*next)
+			coverage.note(due)
+			next, err = e.d.Next(due)
+			if err != nil {
+				return nil, err
+			}
+			next, err = coverage.advance(e.d, next)
 			if err != nil {
 				return nil, err
 			}
@@ -578,6 +606,10 @@ func (s *Store) TickSchedulesWithAuthority(now time.Time, check func(schedule.De
 				return nil, err
 			}
 			next, err = e.d.Next(now)
+			if err != nil {
+				return nil, err
+			}
+			next, err = coverage.advance(e.d, next)
 			if err != nil {
 				return nil, err
 			}
@@ -713,4 +745,127 @@ func (s *Store) TickSchedulesWithAuthority(now time.Time, check func(schedule.De
 		return nil, err
 	}
 	return ids, nil
+}
+
+// recurrenceUnchanged reports whether the edit keeps the same occurrence grid.
+func recurrenceUnchanged(cur, next schedule.Definition) bool {
+	return cur.Kind == next.Kind &&
+		cur.StartAt.Equal(next.StartAt) &&
+		cur.IntervalSeconds == next.IntervalSeconds &&
+		cur.Cron == next.Cron &&
+		cur.Timezone == next.Timezone
+}
+
+// scheduledCoverage is the set of due times that already have a fire row, plus
+// inclusive catch_up_limit spans. Manual rows occupy their exact due time so a
+// tick cannot collide with them; they do not cover any earlier occurrence.
+type scheduledCoverage struct {
+	exact  map[int64]struct{}
+	ranges []struct{ from, through time.Time }
+}
+
+func loadScheduledCoverage(tx *sql.Tx, id string) (*scheduledCoverage, error) {
+	rows, err := tx.Query(`SELECT due_at, through_at, state, trigger_kind FROM schedule_fires WHERE schedule_id=?`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	coverage := &scheduledCoverage{exact: map[int64]struct{}{}}
+	for rows.Next() {
+		var dueText, state, kind string
+		var through sql.NullString
+		if err := rows.Scan(&dueText, &through, &state, &kind); err != nil {
+			return nil, err
+		}
+		due, err := time.Parse(time.RFC3339Nano, dueText)
+		if err != nil {
+			return nil, err
+		}
+		coverage.note(due)
+		if kind == "scheduled" && state == "catch_up_limit" && through.Valid && through.String != "" {
+			thru, err := time.Parse(time.RFC3339Nano, through.String)
+			if err != nil {
+				return nil, err
+			}
+			if !thru.Before(due) {
+				coverage.ranges = append(coverage.ranges, struct{ from, through time.Time }{due, thru})
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return coverage, nil
+}
+
+func (c *scheduledCoverage) note(due time.Time) {
+	if c == nil {
+		return
+	}
+	if c.exact == nil {
+		c.exact = map[int64]struct{}{}
+	}
+	c.exact[due.UTC().UnixNano()] = struct{}{}
+}
+
+// advance moves next to the first occurrence that is not already recorded and
+// not inside a catch_up_limit range. A covered range is jumped in one step.
+func (c *scheduledCoverage) advance(d schedule.Definition, next *time.Time) (*time.Time, error) {
+	if next == nil || c == nil {
+		return next, nil
+	}
+	for guard := 0; guard < 1000000 && next != nil; guard++ {
+		if thru, covered := c.rangeThrough(*next); covered {
+			stepped, err := d.Next(thru)
+			if err != nil {
+				return nil, err
+			}
+			if stepped != nil && !stepped.After(*next) {
+				return nil, fmt.Errorf("schedule %q cursor did not advance past a recorded catch-up range", d.ID)
+			}
+			next = stepped
+			continue
+		}
+		if _, ok := c.exact[next.UTC().UnixNano()]; !ok {
+			return next, nil
+		}
+		stepped, err := d.Next(*next)
+		if err != nil {
+			return nil, err
+		}
+		if stepped != nil && !stepped.After(*next) {
+			return nil, fmt.Errorf("schedule %q cursor did not advance past a recorded fire", d.ID)
+		}
+		next = stepped
+	}
+	if next != nil {
+		return nil, fmt.Errorf("schedule %q has too many recorded fires to advance the cursor", d.ID)
+	}
+	return nil, nil
+}
+
+func (c *scheduledCoverage) rangeThrough(due time.Time) (time.Time, bool) {
+	var best time.Time
+	found := false
+	for _, r := range c.ranges {
+		if due.Before(r.from) || due.After(r.through) {
+			continue
+		}
+		if !found || r.through.After(best) {
+			best = r.through
+			found = true
+		}
+	}
+	return best, found
+}
+
+func advancePastScheduledCoverage(tx *sql.Tx, d schedule.Definition, next *time.Time) (*time.Time, error) {
+	if next == nil {
+		return nil, nil
+	}
+	coverage, err := loadScheduledCoverage(tx, d.ID)
+	if err != nil {
+		return nil, err
+	}
+	return coverage.advance(d, next)
 }
