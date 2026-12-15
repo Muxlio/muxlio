@@ -142,6 +142,13 @@ function zodTypeToJsonSchema(schema: z.ZodTypeAny): JSONSchema {
       if (check.kind === 'min') out['minItems'] = check.value;
       if (check.kind === 'max') out['maxItems'] = check.value;
     }
+    const exactLength = def.exactLength?.value;
+    if (exactLength != null) {
+      const minItems = out['minItems'] as number | undefined;
+      const maxItems = out['maxItems'] as number | undefined;
+      out['minItems'] = Math.max(minItems ?? exactLength, exactLength);
+      out['maxItems'] = Math.min(maxItems ?? exactLength, exactLength);
+    }
     return out;
   }
   if (schema instanceof z.ZodObject) {

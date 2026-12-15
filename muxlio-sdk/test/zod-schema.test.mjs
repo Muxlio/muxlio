@@ -11,6 +11,63 @@ test('zod array min/max maps to JSON Schema bounds', () => {
   assert.equal(schema.maxItems, 20);
 });
 
+function matchesItemCount(schema, items) {
+  return (schema.minItems == null || items.length >= schema.minItems)
+    && (schema.maxItems == null || items.length <= schema.maxItems);
+}
+
+test('zod array length accepts only the exact item count', () => {
+  const schema = zodToJsonSchema(z.array(z.string()).length(2));
+  assert.equal(matchesItemCount(schema, []), false);
+  assert.equal(matchesItemCount(schema, ['a']), false);
+  assert.equal(matchesItemCount(schema, ['a', 'b']), true);
+  assert.equal(matchesItemCount(schema, ['a', 'b', 'c']), false);
+});
+
+test('zod array length zero accepts only an empty array', () => {
+  const schema = zodToJsonSchema(z.array(z.string()).length(0));
+  assert.equal(schema.minItems, 0);
+  assert.equal(schema.maxItems, 0);
+  assert.equal(matchesItemCount(schema, []), true);
+  assert.equal(matchesItemCount(schema, ['a']), false);
+});
+
+test('zod array length preserves conflicting min and max bounds', () => {
+  const array = z.array(z.string()).length(2);
+  const withMin = zodToJsonSchema(array.min(3));
+  assert.equal(withMin.minItems, 3);
+  assert.equal(withMin.maxItems, 2);
+
+  const withMax = zodToJsonSchema(array.max(1));
+  assert.equal(withMax.minItems, 2);
+  assert.equal(withMax.maxItems, 1);
+
+  // The contradictory bounds reject every item count, not just 2.
+  for (const schema of [withMin, withMax]) {
+    for (let count = 0; count <= 4; count += 1) {
+      assert.equal(matchesItemCount(schema, Array(count).fill('a')), false);
+    }
+  }
+});
+
+test('zod array length tightens looser bounds regardless of chaining order', () => {
+  const looserMinFirst = zodToJsonSchema(z.array(z.string()).min(1).length(2));
+  assert.equal(looserMinFirst.minItems, 2);
+  assert.equal(looserMinFirst.maxItems, 2);
+
+  const looserMax = zodToJsonSchema(z.array(z.string()).length(2).max(5));
+  assert.equal(looserMax.minItems, 2);
+  assert.equal(looserMax.maxItems, 2);
+
+  const conflictingMinFirst = zodToJsonSchema(z.array(z.string()).min(3).length(2));
+  assert.equal(conflictingMinFirst.minItems, 3);
+  assert.equal(conflictingMinFirst.maxItems, 2);
+
+  const conflictingMaxFirst = zodToJsonSchema(z.array(z.string()).max(1).length(2));
+  assert.equal(conflictingMaxFirst.minItems, 2);
+  assert.equal(conflictingMaxFirst.maxItems, 1);
+});
+
 test('zod refinements preserve the underlying JSON Schema shape', () => {
   const schema = zodToJsonSchema(z.string().min(3).refine((value) => value.includes('@')));
   assert.deepEqual(schema, { type: 'string', minLength: 3 });
