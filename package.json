@@ -19,6 +19,7 @@
     "test:release-candidate": "bash scripts/release-candidate_test.sh",
     "test:release-publish": "bash scripts/release-publish_test.sh",
     "test:homebrew-formula": "bash scripts/homebrew-formula_test.sh",
+    "test:start": "node --test scripts/start.test.mjs",
     "setup": "bash scripts/setup.sh",
     "release": "bash scripts/release.sh",
     "upgrade": "bash scripts/upgrade.sh",
