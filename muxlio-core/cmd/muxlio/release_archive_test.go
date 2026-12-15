@@ -2,12 +2,14 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -252,6 +254,78 @@ func TestExtractReleaseArchiveVerifiesInventory(t *testing.T) {
 			t.Fatalf("incomplete archive accepted: %v", err)
 		}
 	})
+}
+
+func TestExtractReleaseArchiveValidatesTrailer(t *testing.T) {
+	archive, _, manifest := writeSyntheticArchive(t, t.TempDir(), "9.9.9", defaultSyntheticEntries(), nil, nil)
+	compressed, err := os.ReadFile(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := io.ReadAll(gz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		padding []byte
+		mutate  func([]byte) []byte
+		want    string
+	}{
+		{name: "one tar block", padding: make([]byte, 512)},
+		{name: "two tar blocks", padding: make([]byte, 1024)},
+		{name: "maximum GNU tar padding", padding: make([]byte, 19*512)},
+		{name: "partial tar block", padding: make([]byte, 511), want: "zero-filled tar blocks"},
+		{name: "excessive padding", padding: make([]byte, 20*512), want: "zero-filled tar blocks"},
+		{name: "nonzero payload", padding: append(make([]byte, 511), 1), want: "zero-filled tar blocks"},
+		{name: "invalid gzip checksum", padding: make([]byte, 512), mutate: func(raw []byte) []byte {
+			raw[len(raw)-8] ^= 0xff
+			return raw
+		}, want: "invalid checksum"},
+		{name: "truncated gzip trailer", mutate: func(raw []byte) []byte {
+			return raw[:len(raw)-1]
+		}, want: "unexpected EOF"},
+		{name: "concatenated gzip member", mutate: func(raw []byte) []byte {
+			return append(raw, compressed...)
+		}, want: "data follows the gzip member"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var archiveBytes bytes.Buffer
+			gz := gzip.NewWriter(&archiveBytes)
+			if _, err := gz.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := gz.Write(tc.padding); err != nil {
+				t.Fatal(err)
+			}
+			if err := gz.Close(); err != nil {
+				t.Fatal(err)
+			}
+			data := archiveBytes.Bytes()
+			if tc.mutate != nil {
+				data = tc.mutate(data)
+			}
+			path := filepath.Join(t.TempDir(), filepath.Base(archive))
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := extractReleaseArchive(path, manifest, t.TempDir())
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("extractReleaseArchive() error = %v, want %q", err, tc.want)
+			}
+		})
+	}
 }
 
 func TestInstallReleaseArchiveCorruptLeavesPrefixUntouched(t *testing.T) {

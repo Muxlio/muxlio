@@ -2,6 +2,8 @@ package main
 
 import (
 	"archive/tar"
+	"bufio"
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
@@ -34,6 +36,9 @@ const (
 	maxArchiveBytes      = 4 << 30
 	releaseManifestName  = ".manifest.json"
 	releaseArchiveSuffix = ".tar.gz"
+	tarBlockSize         = 512
+	// GNU tar's default record holds 20 blocks, so alignment adds at most 19.
+	maxReleaseArchivePadding = 19 * tarBlockSize
 )
 
 type releaseManifestFile struct {
@@ -309,11 +314,13 @@ func extractReleaseArchive(archive string, manifest *releaseManifest, stage stri
 		return err
 	}
 	defer f.Close()
-	gz, err := gzip.NewReader(f)
+	compressed := bufio.NewReader(f)
+	gz, err := gzip.NewReader(compressed)
 	if err != nil {
 		return fmt.Errorf("open release archive: %w", err)
 	}
 	defer gz.Close()
+	gz.Multistream(false)
 	tr := tar.NewReader(gz)
 	root := manifest.archiveRoot()
 	want := manifest.fileMap()
@@ -419,8 +426,18 @@ func extractReleaseArchive(archive string, manifest *releaseManifest, stage stri
 			return fmt.Errorf("unsupported archive entry type %q for %q", hdr.Typeflag, hdr.Name)
 		}
 	}
-	if n, err := io.Copy(io.Discard, gz); err != nil || n != 0 {
-		return fmt.Errorf("invalid archive trailer: %d extra bytes, error %v (corrupt or incomplete candidate)", n, err)
+	padding, err := io.ReadAll(io.LimitReader(gz, maxReleaseArchivePadding+1))
+	if err != nil {
+		return fmt.Errorf("invalid archive trailer: %w", err)
+	}
+	if len(padding) > maxReleaseArchivePadding || len(padding)%tarBlockSize != 0 || bytes.Count(padding, []byte{0}) != len(padding) {
+		return fmt.Errorf("invalid archive trailer: expected at most %d bytes of zero-filled tar blocks", maxReleaseArchivePadding)
+	}
+	if _, err := compressed.Peek(1); err != io.EOF {
+		if err != nil {
+			return fmt.Errorf("invalid archive trailer: %w", err)
+		}
+		return fmt.Errorf("invalid archive trailer: data follows the gzip member")
 	}
 	for rel := range want {
 		if !extracted[rel] {
