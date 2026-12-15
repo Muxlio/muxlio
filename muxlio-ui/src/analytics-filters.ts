@@ -9,6 +9,16 @@ const ANALYTICS_RANGE_PRESETS = {
 
 const ANALYTICS_RUN_STATES = ['created', 'running', 'waiting', 'paused', 'succeeded', 'failed', 'cancelled'];
 
+const ANALYTICS_PAGE_SIZE = 200;
+
+function analyticsNormalizePage(page: unknown) {
+  // Validate URL text before converting it. Number can round a fraction to an integer.
+  if (typeof page === 'string' && /^\d+$/.test(page.trim())) page = Number(page);
+  if (typeof page !== 'number' || !Number.isSafeInteger(page) || page < 1) return 1;
+  if (!Number.isSafeInteger((page - 1) * ANALYTICS_PAGE_SIZE)) return 1;
+  return page;
+}
+
 function analyticsDefaultFilters(now = new Date()) {
   const range = analyticsResolveRange({ preset: '30d' }, now);
   return {
@@ -55,6 +65,7 @@ function analyticsNormalizeFilters(filters) {
     filters.from = new Date(filters.from).toISOString();
     filters.to = new Date(filters.to).toISOString();
   }
+  filters.page = analyticsNormalizePage(filters.page);
   return filters;
 }
 
@@ -74,7 +85,7 @@ function analyticsFiltersFromURL(hash = currentRoute()) {
   filters.tz = params.get('tz') || 'UTC';
   filters.measureId = params.get('measure') || '';
   filters.drill = params.get('drill') || '';
-  filters.page = Math.max(1, Number(params.get('page')) || 1);
+  filters.page = analyticsNormalizePage(params.get('page'));
   return analyticsNormalizeFilters(filters);
 }
 
@@ -91,7 +102,8 @@ function analyticsFiltersToURL(filters) {
   if (filters.tz && filters.tz !== 'UTC') params.set('tz', filters.tz);
   if (filters.measureId) params.set('measure', filters.measureId);
   if (filters.drill) params.set('drill', filters.drill);
-  if (filters.page > 1) params.set('page', String(filters.page));
+  const page = analyticsNormalizePage(filters.page);
+  if (page > 1) params.set('page', String(page));
   const qs = params.toString();
   return qs ? `/analytics?${qs}` : '/analytics';
 }
@@ -208,8 +220,8 @@ function analyticsFiltersQueryString(filters, range) {
   if (filters.workflow) params.set('workflow', filters.workflow);
   if (filters.executor) params.set('executor', filters.executor);
   if (range.bucketUnit === 'hour') params.set('bucket', 'hour');
-  params.set('limit', '200');
-  params.set('offset', String(Math.max(0, (filters.page - 1) * 200)));
+  params.set('limit', String(ANALYTICS_PAGE_SIZE));
+  params.set('offset', String((analyticsNormalizePage(filters.page) - 1) * ANALYTICS_PAGE_SIZE));
   return params.toString();
 }
 

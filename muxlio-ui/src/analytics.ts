@@ -21,12 +21,13 @@ async function loadAnalyticsApiPage(filters, range, signal) {
     attemptsByRun,
     totalRuns: data.totalRuns ?? runs.length,
     populations: data.populations,
-    offset: data.offset ?? Math.max(0, ((filters.page || 1) - 1) * 200),
+    offset: data.offset ?? (analyticsNormalizePage(filters.page) - 1) * ANALYTICS_PAGE_SIZE,
     hasMore: !!data.hasMore,
   };
 }
 
 async function loadAnalyticsData(filters = analyticsFiltersFromURL(), signal) {
+  filters = { ...filters, page: analyticsNormalizePage(filters.page) };
   const range = analyticsResolveRange(filters);
   const attemptErrors = new Map();
   const snapshot=await loadAnalyticsApiPage(filters,range,signal);
@@ -34,7 +35,7 @@ async function loadAnalyticsData(filters = analyticsFiltersFromURL(), signal) {
   const model = buildAnalyticsModel(runs, attemptsByRun, attemptErrors, {
     accountingData:snapshot.accountingData,
     range,
-    filters: { ...filters },
+    filters,
     totalRuns,
     hasMore,
     populations,
@@ -307,8 +308,11 @@ function analyticsFilterBarMarkup(model) {
   const comparisonNote = compare?.priorRunCount > 0
     ? ` · ${compare.priorRunCount} in the previous period`
     : '';
-  const previous = (f.page || 1) > 1 ? renderViewTemplate("analytics/previous-btn", [viewValue(f.page - 1)]) : '';
-  const next = model.hasMore ? renderViewTemplate("analytics/next-btn", [viewValue((f.page || 1) + 1)]) : '';
+  const page = analyticsNormalizePage(f.page);
+  const previous = page > 1 ? renderViewTemplate("analytics/previous-btn", [viewValue(page - 1)]) : '';
+  const nextPage = page + 1;
+  const next = model.hasMore && analyticsNormalizePage(nextPage) === nextPage
+    ? renderViewTemplate("analytics/next-btn", [viewValue(nextPage)]) : '';
   const paging = renderViewTemplate("analytics/paging-analytics-pager", [esc(scopeNote + comparisonNote), previous, next]);
   return renderViewTemplate("analytics/analytics-filter-bar-markup-analytics-panel", [
     rangeOptions, esc(f.workflow), moreLabel, f.preset === 'custom' ? '' : ' hidden',
@@ -449,7 +453,7 @@ function analyticsWireInteractiveUI(container, model, options: Record<string, an
   const reset = container.querySelector('#analyticsResetFilters');
   if (reset) reset.onclick = () => applyFilters(analyticsDefaultFilters());
   container.querySelectorAll('[data-analytics-page]').forEach(button => {
-    button.onclick = () => applyFilters({ ...(model.filters || analyticsDefaultFilters()), page: Number(button.dataset.analyticsPage) || 1 });
+    button.onclick = () => applyFilters({ ...(model.filters || analyticsDefaultFilters()), page: analyticsNormalizePage(button.dataset.analyticsPage) });
   });
   container.querySelectorAll('[data-analytics-drill]').forEach(el => {
     el.onclick = () => {
@@ -560,13 +564,14 @@ async function loadAnalytics(filters) {
     const model = await loadAnalyticsData(filters, controller.signal);
     if (request !== analyticsRequest || controller.signal.aborted) return;
     const pageAligned = !model.hasMore && model.runs.length >= (model.totalRuns ?? model.runs.length);
+    const page = model.filters.page;
     model.filters = {
-      ...filters,
-      page: pageAligned ? 1 : (filters.page || 1),
+      ...model.filters,
+      page: pageAligned ? 1 : page,
       measureId: filters.measureId || model.defaultMeasure,
     };
     renderAnalytics(model, { measureId: model.filters.measureId, drill: filters.drill });
-    if (pageAligned && (filters.page || 1) > 1) {
+    if (pageAligned && page > 1) {
       const hash = analyticsFiltersToURL(model.filters);
       if (currentRoute() !== hash) window.history.replaceState(null, '', hash);
     }

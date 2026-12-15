@@ -2,57 +2,57 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { test as regression } from "node:test";
+const analyticsSource = [
+  "./.generated/format.js",
+  "./.generated/usage-summary.js",
+  "./.generated/analytics-accounting.js",
+  "./.generated/analytics-filters.js",
+  "./.generated/analytics-retry-latency.js",
+  "./.generated/analytics.js",
+]
+  .map((p) => readFileSync(new URL(p, import.meta.url), "utf8"))
+  .join("\n");
+// Build a minimal execution context that satisfies analytics.js dependencies.
+function makeCtx(overrides = {}) {
+  return {
+    api: async () => {
+      throw new Error("api not wired in test context");
+    },
+    esc: (s) =>
+      String(s ?? "").replace(
+        /[&<>"']/g,
+        (c) =>
+          ({
+            "&": "&amp;",
+            "<": "&lt;",
+            ">": "&gt;",
+            '"': "&quot;",
+            "'": "&#39;",
+          })[c],
+      ),
+    document: { getElementById: () => null },
+    URLSearchParams,
+    AbortController,
+    Intl,
+    location: { pathname: "/analytics", search: "" },
+    currentRoute: () => "/analytics",
+    ...overrides,
+  };
+}
+
+// Helper to extract buildAnalyticsModel and rendering helpers from source.
+function getHelpers(ctx) {
+  return vm.runInNewContext(
+    `${analyticsSource}; ({buildAnalyticsModel, fmtTok, barChartMarkup, sparklineMarkup, renderAnalytics, loadAnalyticsData, loadAnalytics, analyticsAttemptBucketTime, analyticsMeasureCatalog, analyticsFiltersFromURL, analyticsFiltersToURL, analyticsFiltersQueryString, analyticsDefaultFilters, analyticsResolveRange, analyticsRangeThroughNow, analyticsRunInRange, analyticsDayBuckets, analyticsBucketForTimestamp, analyticsDateTimeLocalValue, buildAnalyticsRetryLatency, analyticsAttemptRecoveredFailure, analyticsAttemptTiming, analyticsPercentile, analyticsDrillRecords, analyticsMeasureExact, analyticsPrecisionWarning, analyticsMeasureValueForAttempt})`,
+    ctx,
+  );
+}
+
 regression("analytics regression", async () => {
-  const analyticsSource = [
-    "./.generated/format.js",
-    "./.generated/usage-summary.js",
-    "./.generated/analytics-accounting.js",
-    "./.generated/analytics-filters.js",
-    "./.generated/analytics-retry-latency.js",
-    "./.generated/analytics.js",
-  ]
-    .map((p) => readFileSync(new URL(p, import.meta.url), "utf8"))
-    .join("\n");
   const indexSource = readFileSync(
     new URL("../index.html", import.meta.url),
     "utf8",
   );
-
-  // Build a minimal execution context that satisfies analytics.js dependencies.
-  function makeCtx(overrides = {}) {
-    return {
-      api: async () => {
-        throw new Error("api not wired in test context");
-      },
-      esc: (s) =>
-        String(s ?? "").replace(
-          /[&<>"']/g,
-          (c) =>
-            ({
-              "&": "&amp;",
-              "<": "&lt;",
-              ">": "&gt;",
-              '"': "&quot;",
-              "'": "&#39;",
-            })[c],
-        ),
-      document: { getElementById: () => null },
-      URLSearchParams,
-      AbortController,
-      Intl,
-      location: { pathname: "/analytics", search: "" },
-      currentRoute: () => "/analytics",
-      ...overrides,
-    };
-  }
-
-  // Helper to extract buildAnalyticsModel and rendering helpers from source.
-  function getHelpers(ctx) {
-    return vm.runInNewContext(
-      `${analyticsSource}; ({buildAnalyticsModel, fmtTok, barChartMarkup, sparklineMarkup, renderAnalytics, loadAnalyticsData, loadAnalytics, analyticsAttemptBucketTime, analyticsMeasureCatalog, analyticsFiltersFromURL, analyticsDefaultFilters, analyticsResolveRange, analyticsRangeThroughNow, analyticsRunInRange, analyticsDayBuckets, analyticsBucketForTimestamp, analyticsDateTimeLocalValue, buildAnalyticsRetryLatency, analyticsAttemptRecoveredFailure, analyticsAttemptTiming, analyticsPercentile, analyticsDrillRecords, analyticsMeasureExact, analyticsPrecisionWarning, analyticsMeasureValueForAttempt})`,
-      ctx,
-    );
-  }
 
   const complete = (value) => ({
     collectedSubtotal: value,
@@ -562,4 +562,144 @@ regression("analytics regression", async () => {
   console.log(
     "Canonical analytics grouping, precision, paging, timing, and failure checks passed",
   );
+});
+
+regression("analytics page input", async () => {
+  const container = {
+    innerHTML: "",
+    querySelectorAll: (selector) =>
+      selector === "[data-analytics-page]" &&
+      /data-analytics-page="1">Previous</.test(container.innerHTML)
+        ? [previous]
+        : [],
+    querySelector: () => null,
+  };
+  const requests = [];
+  const navigations = [];
+  const previous = { dataset: { analyticsPage: "1" }, onclick: () => {} };
+  const h = getHelpers(
+    makeCtx({
+      navigateTo: (url) => navigations.push(url),
+      document: {
+        getElementById: (id) => (id === "analyticsContent" ? container : null),
+      },
+      api: async (path) => {
+        requests.push(path);
+        return { runs: [], attemptsByRun: {}, totalRuns: 0 };
+      },
+    }),
+  );
+
+  const unrelated = "range=7d&state=failed&workflow=demo";
+  async function assertInvalid(label, page = null) {
+    const hash =
+      page == null
+        ? `/analytics?${unrelated}`
+        : `/analytics?${unrelated}&page=${encodeURIComponent(page)}`;
+    const filters = h.analyticsFiltersFromURL(hash);
+    assert.equal(filters.page, 1, label);
+    assert.equal(filters.preset, "7d", label);
+    assert.equal(filters.workflow, "demo", label);
+    assert.equal(filters.states.join(","), "failed", label);
+
+    const rawPages = page == null ? [undefined] : new Set([String(page), page]);
+    for (const candidate of [
+      filters,
+      ...Array.from(rawPages, (raw) => ({ ...filters, page: raw })),
+    ]) {
+      const linkParams = new URL(
+        h.analyticsFiltersToURL(candidate),
+        "http://localhost",
+      ).searchParams;
+      assert.equal(linkParams.has("page"), false, label);
+      assert.equal(linkParams.get("range"), "7d", label);
+      assert.equal(linkParams.get("state"), "failed", label);
+      assert.equal(linkParams.get("workflow"), "demo", label);
+      const queried = new URLSearchParams(
+        h.analyticsFiltersQueryString(
+          candidate,
+          h.analyticsResolveRange(candidate),
+        ),
+      );
+      assert.equal(queried.get("offset"), "0", label);
+      assert.equal(queried.get("limit"), "200", label);
+      assert.equal(queried.get("workflow"), "demo", label);
+      const before = requests.length;
+      const loaded = await h.loadAnalyticsData(candidate);
+      const requested = new URL(requests[before], "http://localhost")
+        .searchParams;
+      assert.equal(requests.length, before + 1, label);
+      assert.equal(requested.get("offset"), "0", label);
+      assert.equal(requested.get("state"), "failed", label);
+      assert.equal(requested.get("workflow"), "demo", label);
+      assert.equal(loaded.offset, 0, label);
+      assert.equal(loaded.filters.page, 1, label);
+      assert.equal(loaded.filters.workflow, "demo", label);
+      h.renderAnalytics(loaded);
+      assert.doesNotMatch(container.innerHTML, />Previous</, label);
+      const model = h.buildAnalyticsModel([], new Map(), new Map(), {
+        filters: candidate,
+        range: h.analyticsResolveRange(candidate),
+      });
+      h.renderAnalytics(model);
+      assert.doesNotMatch(container.innerHTML, />Previous</, label);
+    }
+  }
+
+  await assertInvalid("missing");
+  await assertInvalid("fractional", 1.5);
+  await assertInvalid("fraction rounded by Number", "2.0000000000000001");
+  await assertInvalid("infinite", Infinity);
+  await assertInvalid("zero", 0);
+  await assertInvalid("negative", -2);
+  await assertInvalid("oversized", Number.MAX_SAFE_INTEGER);
+  const lastPage = Math.floor(Number.MAX_SAFE_INTEGER / 200) + 1;
+  await assertInvalid("oversized offset", lastPage + 1);
+
+  const boundary = h.analyticsFiltersFromURL(`/analytics?page=${lastPage}`);
+  assert.equal(boundary.page, lastPage);
+  assert.equal(
+    h.analyticsFiltersToURL(boundary),
+    `/analytics?page=${lastPage}`,
+  );
+  const boundaryModel = await h.loadAnalyticsData(boundary);
+  assert.equal(boundaryModel.offset, (lastPage - 1) * 200);
+  h.renderAnalytics({ ...boundaryModel, hasMore: true });
+  assert.match(container.innerHTML, />Previous</);
+  assert.doesNotMatch(container.innerHTML, />Next</);
+
+  const pageTwo = h.analyticsFiltersFromURL("/analytics?page=2&workflow=demo");
+  assert.equal(pageTwo.page, 2);
+  assert.equal(pageTwo.workflow, "demo");
+  const canonical = h.analyticsFiltersToURL(pageTwo);
+  assert.equal(canonical, "/analytics?workflow=demo&page=2");
+  const roundTrip = h.analyticsFiltersFromURL(canonical);
+  assert.equal(roundTrip.page, 2);
+  assert.equal(roundTrip.workflow, "demo");
+  const back = h.analyticsFiltersToURL({ ...pageTwo, page: 1 });
+  assert.equal(back, "/analytics?workflow=demo");
+  assert.equal(
+    new URL(back, "http://localhost").searchParams.has("page"),
+    false,
+  );
+
+  const pageTwoQuery = new URLSearchParams(
+    h.analyticsFiltersQueryString(pageTwo, h.analyticsResolveRange(pageTwo)),
+  );
+  assert.equal(pageTwoQuery.get("offset"), "200");
+  assert.equal(pageTwoQuery.get("limit"), "200");
+  assert.equal(pageTwoQuery.get("workflow"), "demo");
+  const before = requests.length;
+  const loadedPage = await h.loadAnalyticsData(pageTwo);
+  assert.equal(
+    new URL(requests[before], "http://localhost").searchParams.get("offset"),
+    "200",
+  );
+  assert.equal(loadedPage.offset, 200);
+  assert.equal(loadedPage.filters.page, 2);
+  assert.equal(loadedPage.filters.workflow, "demo");
+  h.renderAnalytics(loadedPage);
+  assert.match(container.innerHTML, /data-analytics-page="1">Previous</);
+  previous.onclick();
+  assert.deepEqual(navigations, [back]);
 });
