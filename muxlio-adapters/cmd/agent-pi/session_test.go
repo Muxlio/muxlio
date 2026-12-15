@@ -334,3 +334,265 @@ printf '{"type":"response","id":"muxlio-final-stats","command":"get_session_stat
 		}
 	})
 }
+
+func writePiSessionFileAt(t *testing.T, path, id string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writePiSessionHeader(t, path, id, "/workspace")
+}
+
+func writePiSessionRawAt(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func piExactHeaderFixture(t *testing.T) (stateRoot, sessionsDir, metadataDir, workspace string) {
+	t.Helper()
+	stateRoot = t.TempDir()
+	sessionsDir, metadataDir = piSessionDirs(stateRoot)
+	for _, dir := range []string{sessionsDir, metadataDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	workspace = t.TempDir()
+	return stateRoot, sessionsDir, metadataDir, workspace
+}
+
+func piExactHeaderResumeRequest(id string) *adapter.Request {
+	return &adapter.Request{
+		Authorization: fixtureAuthorization(),
+		Session: &contract.SessionRequest{Mode: "resume", TurnNumber: 2, Handle: &contract.SessionHandle{
+			ID: id, Executor: "agent/pi", RunnerVersion: "1.0.0",
+			OwnerWorker: "worker-1", OwnerEnvironment: "env-1",
+			ExpiresAt: time.Now().UTC().Add(time.Hour), Recoverable: true,
+		}},
+	}
+}
+
+func writePiStoredMetadata(t *testing.T, metadataDir, workspace, sessionFile string) {
+	t.Helper()
+	meta := piSessionMetadata{
+		SessionID:       "sess-1",
+		SessionFile:     sessionFile,
+		WorkspaceDir:    workspace,
+		RunnerVersion:   "1.0.0",
+		ExecutorVersion: "1",
+		EffectiveConfig: piEffectiveConfig{ProjectApproved: true},
+		CompletedTurns:  1,
+	}
+	if err := writePiSessionMetadata(metadataDir, meta); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readPiPersistedMetadata(t *testing.T, metadataDir, id string) piSessionMetadata {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(metadataDir, id+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta piSessionMetadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	return meta
+}
+
+func TestFindPiSessionFileExactHeaderID(t *testing.T) {
+	t.Run("selects_only_exact_header_among_filename_prefixes", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		want := filepath.Join(sessionsDir, "2024_sess-1.jsonl")
+		other := filepath.Join(sessionsDir, "2024_sess-10.jsonl")
+		writePiSessionFileAt(t, want, "sess-1")
+		writePiSessionFileAt(t, other, "sess-10")
+
+		got, err := findPiSessionFile(sessionsDir, "sess-1")
+		if err != nil {
+			t.Fatalf("find sess-1: %v", err)
+		}
+		if got != want {
+			t.Fatalf("got %q, want only the exact sess-1 file %q", got, want)
+		}
+	})
+
+	t.Run("two_genuine_matches_are_ambiguous", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		writePiSessionFileAt(t, filepath.Join(sessionsDir, "2024_sess-1.jsonl"), "sess-1")
+		writePiSessionFileAt(t, filepath.Join(sessionsDir, "nested", "2025_sess-1.jsonl"), "sess-1")
+		writePiSessionFileAt(t, filepath.Join(sessionsDir, "2024_sess-10.jsonl"), "sess-10")
+
+		got, err := findPiSessionFile(sessionsDir, "sess-1")
+		if got != "" || err == nil || !strings.Contains(err.Error(), "ambiguous") {
+			t.Fatalf("got %q err %v, want ambiguous error", got, err)
+		}
+	})
+
+	t.Run("no_exact_match_is_missing", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		writePiSessionFileAt(t, filepath.Join(sessionsDir, "2024_sess-10.jsonl"), "sess-10")
+
+		got, err := findPiSessionFile(sessionsDir, "sess-1")
+		if got != "" || err == nil || !strings.Contains(err.Error(), "missing") ||
+			!strings.Contains(err.Error(), "refusing to start a new conversation") {
+			t.Fatalf("got %q err %v, want missing-state error", got, err)
+		}
+	})
+
+	t.Run("malformed_header_is_an_error", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		writePiSessionFileAt(t, filepath.Join(sessionsDir, "2024_sess-1.jsonl"), "sess-1")
+		writePiSessionRawAt(t, filepath.Join(sessionsDir, "2024_sess-1-malformed.jsonl"), "not a session header\n")
+
+		got, err := findPiSessionFile(sessionsDir, "sess-1")
+		if got != "" || err == nil || !strings.Contains(err.Error(), "malformed") {
+			t.Fatalf("got %q err %v, want malformed candidate error", got, err)
+		}
+	})
+}
+
+func TestPreparePiSessionFallbackUsesExactHeaderID(t *testing.T) {
+	stateRoot, sessionsDir, metadataDir, workspace := piExactHeaderFixture(t)
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", "")
+	t.Setenv("MUXLIO_PI_SESSION_DIR", stateRoot)
+
+	want := filepath.Join(sessionsDir, "--workspace--", "2024_sess-1.jsonl")
+	writePiSessionFileAt(t, want, "sess-1")
+	writePiSessionFileAt(t, filepath.Join(sessionsDir, "--workspace--", "2024_sess-10.jsonl"), "sess-10")
+	// Stored path empty: prepare must fall back to the exact-header file.
+	writePiStoredMetadata(t, metadataDir, workspace, "")
+
+	req := piExactHeaderResumeRequest("sess-1")
+	req.WorkDir = t.TempDir()
+	ctx, err := preparePiSession(req, workspace, "1.0.0", "1")
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if ctx == nil || ctx.priorMeta == nil {
+		t.Fatalf("prepare returned no prior metadata: %+v", ctx)
+	}
+	if ctx.priorMeta.SessionFile != want {
+		t.Fatalf("fallback selected %q, want only the exact sess-1 file %q", ctx.priorMeta.SessionFile, want)
+	}
+}
+
+func piFinalizeExactHeaderContext(sessionsDir, metadataDir, workspace string) *piSessionContext {
+	return &piSessionContext{
+		sessionsDir:     sessionsDir,
+		metadataDir:     metadataDir,
+		workspaceDir:    workspace,
+		runnerVersion:   "1.0.0",
+		executorVersion: "1",
+	}
+}
+
+func TestFinalizePiSessionFallbackUsesExactHeaderID(t *testing.T) {
+	t.Run("create_with_empty_observed_path", func(t *testing.T) {
+		_, sessionsDir, metadataDir, workspace := piExactHeaderFixture(t)
+		want := filepath.Join(sessionsDir, "--workspace--", "2024_sess-1.jsonl")
+		writePiSessionFileAt(t, want, "sess-1")
+		writePiSessionFileAt(t, filepath.Join(sessionsDir, "--workspace--", "2024_sess-10.jsonl"), "sess-10")
+
+		ctx := piFinalizeExactHeaderContext(sessionsDir, metadataDir, workspace)
+		ctx.allocSessionID = "sess-1"
+		req := &adapter.Request{Session: &contract.SessionRequest{Mode: "create", TurnNumber: 1}}
+
+		handle, errStr := finalizePiSession(ctx, req, "sess-1", "", true, "")
+		if errStr != "" || handle == nil || handle.ID != "sess-1" {
+			t.Fatalf("finalize handle=%+v err=%q", handle, errStr)
+		}
+		if meta := readPiPersistedMetadata(t, metadataDir, "sess-1"); meta.SessionFile != want {
+			t.Fatalf("persisted session file %q, want only the exact sess-1 file %q", meta.SessionFile, want)
+		}
+	})
+
+	t.Run("resume_with_empty_stored_and_observed_paths", func(t *testing.T) {
+		_, sessionsDir, metadataDir, workspace := piExactHeaderFixture(t)
+		want := filepath.Join(sessionsDir, "--workspace--", "2024_sess-1.jsonl")
+		writePiSessionFileAt(t, want, "sess-1")
+		writePiSessionFileAt(t, filepath.Join(sessionsDir, "--workspace--", "2024_sess-10.jsonl"), "sess-10")
+
+		ctx := piFinalizeExactHeaderContext(sessionsDir, metadataDir, workspace)
+		ctx.priorMeta = &piSessionMetadata{SessionID: "sess-1", SessionFile: "", CompletedTurns: 2}
+		req := piExactHeaderResumeRequest("sess-1")
+
+		handle, errStr := finalizePiSession(ctx, req, "sess-1", "", true, "")
+		if errStr != "" || handle == nil || handle.ID != "sess-1" {
+			t.Fatalf("finalize handle=%+v err=%q", handle, errStr)
+		}
+		meta := readPiPersistedMetadata(t, metadataDir, "sess-1")
+		if meta.SessionFile != want {
+			t.Fatalf("persisted session file %q, want only the exact sess-1 file %q", meta.SessionFile, want)
+		}
+		if meta.CompletedTurns != 3 {
+			t.Fatalf("completed turns %d, want 3", meta.CompletedTurns)
+		}
+	})
+}
+
+func TestPiSessionExplicitPathMismatchDoesNotFallback(t *testing.T) {
+	t.Run("prepare_stored_path", func(t *testing.T) {
+		stateRoot, sessionsDir, metadataDir, workspace := piExactHeaderFixture(t)
+		t.Setenv("PI_CODING_AGENT_SESSION_DIR", "")
+		t.Setenv("MUXLIO_PI_SESSION_DIR", stateRoot)
+
+		// An exact sess-1 fallback candidate exists, but the explicit
+		// stored path points at the sess-10 header and must not fall back.
+		writePiSessionFileAt(t, filepath.Join(sessionsDir, "--workspace--", "2024_sess-1.jsonl"), "sess-1")
+		mismatched := filepath.Join(sessionsDir, "--workspace--", "2024_sess-10.jsonl")
+		writePiSessionFileAt(t, mismatched, "sess-10")
+		writePiStoredMetadata(t, metadataDir, workspace, mismatched)
+
+		req := piExactHeaderResumeRequest("sess-1")
+		req.WorkDir = t.TempDir()
+		ctx, err := preparePiSession(req, workspace, "1.0.0", "1")
+		if ctx != nil || err == nil || !strings.Contains(err.Error(), "identity mismatch") {
+			t.Fatalf("ctx=%+v err=%v, want identity mismatch without fallback", ctx, err)
+		}
+	})
+
+	t.Run("finalize_observed_path", func(t *testing.T) {
+		_, sessionsDir, metadataDir, workspace := piExactHeaderFixture(t)
+		writePiSessionFileAt(t, filepath.Join(sessionsDir, "--workspace--", "2024_sess-1.jsonl"), "sess-1")
+		mismatched := filepath.Join(sessionsDir, "--workspace--", "2024_sess-10.jsonl")
+		writePiSessionFileAt(t, mismatched, "sess-10")
+
+		ctx := piFinalizeExactHeaderContext(sessionsDir, metadataDir, workspace)
+		ctx.allocSessionID = "sess-1"
+		req := &adapter.Request{Session: &contract.SessionRequest{Mode: "create", TurnNumber: 1}}
+
+		handle, errStr := finalizePiSession(ctx, req, "sess-1", mismatched, true, "")
+		if handle != nil || !strings.Contains(errStr, "identity mismatch") {
+			t.Fatalf("handle=%+v err=%q, want identity mismatch without fallback", handle, errStr)
+		}
+		if _, err := os.Stat(filepath.Join(metadataDir, "sess-1.json")); !os.IsNotExist(err) {
+			t.Fatalf("metadata persisted for mismatched explicit path: %v", err)
+		}
+	})
+
+	t.Run("finalize_stored_path", func(t *testing.T) {
+		_, sessionsDir, metadataDir, workspace := piExactHeaderFixture(t)
+		writePiSessionFileAt(t, filepath.Join(sessionsDir, "--workspace--", "2024_sess-1.jsonl"), "sess-1")
+		mismatched := filepath.Join(sessionsDir, "--workspace--", "2024_sess-10.jsonl")
+		writePiSessionFileAt(t, mismatched, "sess-10")
+
+		ctx := piFinalizeExactHeaderContext(sessionsDir, metadataDir, workspace)
+		ctx.priorMeta = &piSessionMetadata{SessionID: "sess-1", SessionFile: mismatched, CompletedTurns: 1}
+		req := piExactHeaderResumeRequest("sess-1")
+
+		handle, errStr := finalizePiSession(ctx, req, "sess-1", "", true, "")
+		if handle != nil || !strings.Contains(errStr, "identity mismatch") {
+			t.Fatalf("handle=%+v err=%q, want identity mismatch without fallback", handle, errStr)
+		}
+		if _, err := os.Stat(filepath.Join(metadataDir, "sess-1.json")); !os.IsNotExist(err) {
+			t.Fatalf("metadata persisted for mismatched explicit path: %v", err)
+		}
+	})
+}

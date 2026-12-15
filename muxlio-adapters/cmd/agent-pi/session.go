@@ -178,7 +178,11 @@ func findPiSessionFile(sessionsDir, sessionID string) (string, error) {
 	if !validPiSessionID(sessionID) {
 		return "", fmt.Errorf("invalid Pi session ID")
 	}
-	var matches []string
+	// Keep the filename prefilter narrow and cheap, but do not count a
+	// candidate as a match on its name alone: session IDs can be prefixes
+	// of other IDs (for example sess-1 and sess-10), so a filename that
+	// merely contains the requested ID may belong to a different session.
+	var candidates []string
 	_ = filepath.WalkDir(sessionsDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d == nil || d.IsDir() {
 			return nil
@@ -192,9 +196,23 @@ func findPiSessionFile(sessionsDir, sessionID string) (string, error) {
 		if !isPiPathWithin(sessionsDir, path) {
 			return nil
 		}
-		matches = append(matches, path)
+		candidates = append(candidates, path)
 		return nil
 	})
+	// Read every eligible header before counting matches. A valid header
+	// for another ID is ignored, but unreadable or malformed candidate
+	// state is preserved as an error rather than silently discounted.
+	var matches []string
+	for _, path := range candidates {
+		headerID, err := readPiSessionHeaderID(path)
+		if err != nil {
+			return "", fmt.Errorf("unreadable or malformed Pi session candidate %q for session %q: %w", path, sessionID, err)
+		}
+		if headerID != sessionID {
+			continue
+		}
+		matches = append(matches, path)
+	}
 	switch len(matches) {
 	case 0:
 		return "", fmt.Errorf("pi conversation state missing for session %q; refusing to start a new conversation", sessionID)
