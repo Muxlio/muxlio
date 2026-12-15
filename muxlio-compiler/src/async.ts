@@ -36,18 +36,18 @@ import type {
 // field expressions. It is deliberately NOT thenable: `await tracedValue`
 // resolves to the traced value itself without any async work.
 
+const traces = new WeakMap<object, { binding: Binding; expr: Expr }>();
+
 function createTraced(binding: Binding): any {
   const expr = bindingToExpr(binding);
-  const handler: ProxyHandler<Record<string, unknown>> = {
+  const proxy = new Proxy({}, {
     get(_t, prop) {
-      if (prop === '__isTraced') return true;
-      if (prop === '__binding') return binding;
-      if (prop === '__expr') return expr;
       if (typeof prop === 'symbol') return undefined;
       return createTraced({ expr: accessExpr(expr, String(prop)) });
     },
-  };
-  return new Proxy({}, handler);
+  });
+  traces.set(proxy, { binding, expr });
+  return proxy;
 }
 
 /** Canonical non-negative integer keys index arrays; other keys read fields. */
@@ -58,14 +58,13 @@ function accessExpr(expr: Expr, name: string): Expr {
   return { op: 'field', expr, name };
 }
 
-function isTraced(v: unknown): v is { __binding: Binding; __expr: Expr } {
-  if (v === null || typeof v !== 'object' || (v as any).__isTraced !== true) return false;
-  return (v as any).__binding !== undefined;
+function getTrace(value: unknown) {
+  return value !== null && typeof value === 'object' ? traces.get(value) : undefined;
 }
 
 function assertLiteralParams(params: unknown): void {
   const visit = (value: unknown): void => {
-    if (isTraced(value)) {
+    if (getTrace(value)) {
       throw new Error('muxlio: traced values belong in inputs, not params');
     }
     if (Array.isArray(value)) {
@@ -85,29 +84,29 @@ function bindingToExpr(b: Binding): Expr {
   throw new Error('muxlio: empty binding has no expression');
 }
 
-function isExecuteResult(v: unknown): v is { __nodeId: string; outputs: Record<string, unknown> } {
-  return v !== null && typeof v === 'object' && !isTraced(v) &&
-    typeof (v as any).__nodeId === 'string' &&
-    typeof (v as any).outputs === 'object' && (v as any).outputs !== null;
+function isExecuteResult(value: unknown): value is { outputs: Record<string, unknown> } {
+  return value !== null && typeof value === 'object' && executeResults.has(value);
 }
 
 function containsTraced(value: unknown): boolean {
-  if (isTraced(value) || isExecuteResult(value)) return true;
+  if (getTrace(value) || isExecuteResult(value)) return true;
   if (Array.isArray(value)) return value.some(containsTraced);
   if (value !== null && typeof value === 'object') return Object.values(value).some(containsTraced);
   return false;
 }
 
 function toBinding(value: unknown): Binding {
-  if (isTraced(value)) return value.__binding;
+  const trace = getTrace(value);
+  if (trace) return trace.binding;
   return { expr: toExpr(value) };
 }
 
 /** Output bindings for a body or run result; `undefined` values produce no port. */
 function toBindings(value: unknown): Record<string, Binding> {
   if (value === undefined) return {};
-  if (isTraced(value)) {
-    return { result: value.__binding };
+  const trace = getTrace(value);
+  if (trace) {
+    return { result: trace.binding };
   }
   if (isExecuteResult(value)) return toBindings(value.outputs);
   if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
@@ -121,7 +120,8 @@ function toBindings(value: unknown): Record<string, Binding> {
 }
 
 function toExpr(value: unknown): Expr {
-  if (isTraced(value)) return value.__expr;
+  const trace = getTrace(value);
+  if (trace) return trace.expr;
   if (isExecuteResult(value)) return toExpr(value.outputs);
   if (value === undefined) {
     throw new Error('muxlio: undefined is not a JSON value; omit the property or use null');
@@ -144,12 +144,16 @@ function toExpr(value: unknown): Expr {
 // A plain object (not thenable, not a proxy). `await` returns it directly.
 // `result.outputs.portName` returns a Traced value for that port.
 
+const executeResults = new WeakSet<object>();
+
 function createExecuteResult(nodeId: string, ports: string[]): any {
   const outputs: Record<string, any> = {};
   for (const port of ports) {
     outputs[port] = createTraced({ ref: { node: nodeId, port } });
   }
-  return { __nodeId: nodeId, outputs };
+  const result = { outputs };
+  executeResults.add(result);
+  return result;
 }
 
 // --- Recording context ---

@@ -15,6 +15,113 @@ test('async numeric property access preserves the key for runtime object or arra
   assert.equal(value.expr.name, 'values');
 });
 
+test('async input fields can use names that resemble trace metadata', async () => {
+  const { plan } = await defineAsyncWorkflow({
+    name: 'metadata-fields',
+    run: async (_ctx, input) => ({
+      a: input.__expr,
+      b: input.__isTraced,
+      c: input.__binding,
+    }),
+  });
+  assert.deepEqual(plan.subgraphs.root.output, {
+    a: { expr: { op: 'field', expr: { op: 'input' }, name: '__expr' } },
+    b: { expr: { op: 'field', expr: { op: 'input' }, name: '__isTraced' } },
+    c: { expr: { op: 'field', expr: { op: 'input' }, name: '__binding' } },
+  });
+});
+
+test('async output preserves literal objects shaped like execute results', async () => {
+  const literal = { __nodeId: 'demo', outputs: { x: 1 }, other: 2 };
+  const { plan: rootPlan } = await defineAsyncWorkflow({
+    name: 'literal-root',
+    run: async () => literal,
+  });
+  assert.deepEqual(rootPlan.subgraphs.root.output, {
+    __nodeId: { expr: { op: 'literal', value: 'demo' } },
+    outputs: { expr: { op: 'literal', value: { x: 1 } } },
+    other: { expr: { op: 'literal', value: 2 } },
+  });
+
+  const { plan: arrayPlan } = await defineAsyncWorkflow({
+    name: 'literal-array',
+    run: async () => [literal],
+  });
+  assert.deepEqual(arrayPlan.subgraphs.root.output, {
+    result: { expr: { op: 'literal', value: [literal] } },
+  });
+});
+
+test('async awaited execute results still lower to port references', async () => {
+  const params = { __isTraced: true, __binding: { value: 1 }, __expr: 'literal' };
+  const { plan } = await defineAsyncWorkflow({
+    name: 'awaited-ports',
+    run: async ctx => {
+      const source = await ctx.execute('source', {
+        executor: 'test',
+        outputs: { x: { mime: 'application/json' } },
+      });
+      return await ctx.execute('target', {
+        executor: 'test',
+        inputs: { direct: source.outputs.x, nested: [source] },
+        outputs: { y: { mime: 'application/json' } },
+        params,
+      });
+    },
+  });
+  const { nodes, output } = plan.subgraphs.root;
+  assert.deepEqual(nodes[1].params, params);
+  assert.deepEqual(nodes[1].inputs, {
+    direct: { ref: { node: 'source', port: 'x' } },
+    nested: { expr: { op: 'array', elements: [
+      { op: 'object', fields: { x: { op: 'ref', node: 'source', port: 'x' } } },
+    ] } },
+  });
+  assert.deepEqual(output, { y: { ref: { node: 'target', port: 'y' } } });
+});
+
+test('async literal params reject traced values nested in objects and arrays', async () => {
+  await assert.rejects(
+    defineAsyncWorkflow({
+      name: 'traced-params',
+      run: async (ctx, input) => {
+        await ctx.execute('target', {
+          executor: 'test',
+          params: { items: [input.__binding] },
+        });
+      },
+    }),
+    /traced values belong in inputs, not params/,
+  );
+});
+
+test('async literal params reject execute results nested in objects', async () => {
+  await assert.rejects(
+    defineAsyncWorkflow({
+      name: 'execute-result-params',
+      run: async ctx => {
+        const source = await ctx.execute('source', {
+          executor: 'test',
+          outputs: { x: { mime: 'application/json' } },
+        });
+        await ctx.execute('target', { executor: 'test', params: { nested: source } });
+      },
+    }),
+    /traced values belong in inputs, not params/,
+  );
+});
+
+test('async project results returned at root lower to port references', async () => {
+  const { plan } = await defineAsyncWorkflow({
+    name: 'project-root',
+    run: async (ctx, input) => ctx.project('p', { a: input.__nodeId, b: 5 }),
+  });
+  assert.deepEqual(plan.subgraphs.root.output, {
+    a: { ref: { node: 'p', port: 'a' } },
+    b: { ref: { node: 'p', port: 'b' } },
+  });
+});
+
 test('async compilation omits empty execute collections for SDK digest parity', async () => {
   const { plan } = await defineAsyncWorkflow({
     name: 'parity',
