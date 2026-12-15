@@ -199,9 +199,25 @@ function zodTypeToJsonSchema(schema: z.ZodTypeAny): JSONSchema {
   }
   if (schema instanceof z.ZodRecord) {
     const def = (schema as any)._def;
+    const valueSchema = zodTypeToJsonSchema(def.valueType);
+    const keyType = def.keyType;
+    // Unconstrained string keys keep the historical shape (no propertyNames),
+    // so their plan digests are unchanged.
+    if (keyType instanceof z.ZodString && (keyType._def.checks ?? []).length === 0) {
+      return {
+        type: 'object',
+        additionalProperties: valueSchema,
+      };
+    }
+    // Constrained keys (enums, regex, length, ...) are expressed with
+    // `propertyNames`, which applies the subschema to every key name. The
+    // converted key schema already carries `enum`, `pattern`, `minLength`,
+    // `maxLength`, and other keywords the Go validator understands.
+    const keySchemaJson = zodTypeToJsonSchema(keyType);
     return {
       type: 'object',
-      additionalProperties: zodTypeToJsonSchema(def.valueType),
+      propertyNames: keySchemaJson,
+      additionalProperties: valueSchema,
     };
   }
   if (schema instanceof z.ZodTuple) {

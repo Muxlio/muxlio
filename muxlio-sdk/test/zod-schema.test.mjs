@@ -243,15 +243,30 @@ test('zod object defaults omit required and emit default values', () => {
 });
 
 // Model the JSON Schema keywords used by the omission cases below.
+// JSON Schema `propertyNames` applies a subschema to every object key name.
+function matchesPropertyNames(propertyNames, key) {
+  if (typeof key !== 'string') return false;
+  if (propertyNames.enum && !propertyNames.enum.includes(key)) return false;
+  if (propertyNames.const && propertyNames.const !== key) return false;
+  if (propertyNames.pattern && !new RegExp(propertyNames.pattern).test(key)) return false;
+  if (propertyNames.minLength != null && key.length < propertyNames.minLength) return false;
+  if (propertyNames.maxLength != null && key.length > propertyNames.maxLength) return false;
+  return true;
+}
+
 function matchesSchema(schema, value) {
   if (schema.not && matchesSchema(schema.not, value)) return false;
   if (schema.anyOf && !schema.anyOf.some((option) => matchesSchema(option, value))) return false;
   if (schema.type === 'string') return typeof value === 'string';
+  if (schema.type === 'number') return typeof value === 'number' && Number.isFinite(value);
+  if (schema.type === 'integer') return typeof value === 'number' && Number.isInteger(value);
+  if (schema.type === 'boolean') return typeof value === 'boolean';
   if (schema.type === 'null') return value === null;
   if (schema.type === 'object') {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
     if (schema.required?.some((key) => !Object.hasOwn(value, key))) return false;
     return Object.entries(value).every(([key, field]) => {
+      if (schema.propertyNames && !matchesPropertyNames(schema.propertyNames, key)) return false;
       if (schema.properties && Object.hasOwn(schema.properties, key)) return matchesSchema(schema.properties[key], field);
       if (schema.additionalProperties === false) return false;
       if (schema.additionalProperties && typeof schema.additionalProperties === 'object') {
@@ -379,4 +394,90 @@ test('zod wrapper and enum types compile to their underlying schema', () => {
   assert.deepEqual(zodToJsonSchema(z.string().brand('Id')), { type: 'string' });
   assert.deepEqual(zodToJsonSchema(z.string().pipe(z.string().min(1))), { type: 'string' });
   assert.deepEqual(zodToJsonSchema(z.number().catch(0)), { type: 'number' });
+});
+
+test('zod record with an enum key constrains allowed key names (record-key-contract)', () => {
+  const schema = zodToJsonSchema(z.record(z.enum(['x', 'y']), z.string()));
+  assert.deepEqual(schema, {
+    type: 'object',
+    propertyNames: { enum: ['x', 'y'] },
+    additionalProperties: { type: 'string' },
+  });
+  // Allowed keys, including the empty object (keys are not required).
+  assert.equal(matchesSchema(schema, {}), true);
+  assert.equal(matchesSchema(schema, { x: 'ok' }), true);
+  assert.equal(matchesSchema(schema, { x: 'ok', y: 'ok' }), true);
+  // Disallowed key name is rejected even though the value type would accept it.
+  assert.equal(matchesSchema(schema, { z: 'ok' }), false);
+  assert.equal(matchesSchema(schema, { x: 1 }), false);
+});
+
+test('zod record reuses the string converter for regex and length constrained keys', () => {
+  const regexSchema = zodToJsonSchema(z.record(z.string().regex(/^[a-z]+$/), z.string()));
+  assert.deepEqual(regexSchema, {
+    type: 'object',
+    propertyNames: { type: 'string', pattern: '^[a-z]+$' },
+    additionalProperties: { type: 'string' },
+  });
+  assert.equal(matchesSchema(regexSchema, {}), true);
+  assert.equal(matchesSchema(regexSchema, { a: 'x' }), true);
+  assert.equal(matchesSchema(regexSchema, { a1: 'x' }), false);
+  assert.equal(matchesSchema(regexSchema, { a: 1 }), false);
+
+  const lengthSchema = zodToJsonSchema(z.record(z.string().min(2).max(4), z.boolean()));
+  assert.deepEqual(lengthSchema, {
+    type: 'object',
+    propertyNames: { type: 'string', minLength: 2, maxLength: 4 },
+    additionalProperties: { type: 'boolean' },
+  });
+  assert.equal(matchesSchema(lengthSchema, { aa: true }), true);
+  assert.equal(matchesSchema(lengthSchema, { a: true }), false);
+  assert.equal(matchesSchema(lengthSchema, { aaaa: true }), true);
+  assert.equal(matchesSchema(lengthSchema, { aaaaa: true }), false);
+});
+
+test('zod record with an exact length key uses minLength and maxLength on propertyNames', () => {
+  const schema = zodToJsonSchema(z.record(z.string().length(3), z.number()));
+  assert.deepEqual(schema.propertyNames, { type: 'string', minLength: 3, maxLength: 3 });
+  assert.equal(matchesSchema(schema, { abc: 1 }), true);
+  assert.equal(matchesSchema(schema, { ab: 1 }), false);
+  assert.equal(matchesSchema(schema, { abcd: 1 }), false);
+});
+
+test('zod record value constraints remain enforced alongside constrained keys', () => {
+  const schema = zodToJsonSchema(z.record(z.enum(['x', 'y']), z.string()));
+  assert.deepEqual(schema.additionalProperties, { type: 'string' });
+  // Value type still constrains present values.
+  assert.equal(matchesSchema(schema, { x: 'ok' }), true);
+  assert.equal(matchesSchema(schema, { x: 1 }), false);
+  // A valid value is still rejected when its key name is not allowed.
+  assert.equal(matchesSchema(schema, { x: 'ok', z: 'ok' }), false);
+});
+
+test('zod unconstrained string record keeps its historical shape without propertyNames', () => {
+  const schema = zodToJsonSchema(z.record(z.string(), z.number()));
+  assert.deepEqual(schema, {
+    type: 'object',
+    additionalProperties: { type: 'number' },
+  });
+  // No key constraint: any string key is accepted.
+  assert.equal(matchesSchema(schema, {}), true);
+  assert.equal(matchesSchema(schema, { z: 1 }), true);
+  assert.equal(matchesSchema(schema, { 'weird-key.name': 1 }), true);
+});
+
+test('zod record with an enum key and number values accepts only permitted keys (record-key-contract)', () => {
+  const schema = zodToJsonSchema(z.record(z.enum(['x', 'y']), z.number()));
+  assert.deepEqual(schema, {
+    type: 'object',
+    propertyNames: { enum: ['x', 'y'] },
+    additionalProperties: { type: 'number' },
+  });
+  // Enum keys name the permitted properties. They are not required.
+  assert.equal(schema.required, undefined);
+  assert.equal(matchesSchema(schema, {}), true);
+  assert.equal(matchesSchema(schema, { x: 1 }), true);
+  assert.equal(matchesSchema(schema, { x: 1, y: 2 }), true);
+  assert.equal(matchesSchema(schema, { z: 1 }), false);
+  assert.equal(matchesSchema(schema, { x: '1' }), false);
 });
