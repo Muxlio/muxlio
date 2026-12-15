@@ -114,7 +114,7 @@ if (result.state !== 'succeeded') throw new Error(`Run state: ${result.state}`);
 
 The example executor is a fake capability. For live work, replace it with an
 advertised executor contract; the authoring client's name does not select it.
-Use `dryRun: true` to validate and return the plan without calling the CLI. The harness creates temporary plan/input/fake-config files and invokes `muxlio run --json` otherwise.
+Use `dryRun: true` to validate a serialized copy of the plan and return it without calling the CLI. Local checks cover the plan name, a dotted IR version, the subgraphs object, each subgraph's node array, node kinds (`execute`, `map`, `branch`, `loop`, `join`, `wait`, `child`, `project`), and nonempty node IDs unique within that subgraph. An omitted or empty `root` resolves to `root`. The root name, map and loop `bodyRef`, branch `thenRef`, an optional branch `elseRef`, and `childRef` must be own keys of `subgraphs`. That pass also reuses the SDK literal-credential and session-affinity checks, and compares a supplied digest with `computeDigest`. An omitted or empty digest is allowed. These checks do not run the interpreter: bindings, executor presence, loop bounds, and the rest of `muxlio check` stay on the CLI. The harness creates temporary plan/input/fake-config files and invokes `muxlio run --json` when `dryRun` is not set.
 
 ## Authoring rules and common validation errors
 
