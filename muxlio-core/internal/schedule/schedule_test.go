@@ -1,6 +1,7 @@
 package schedule
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -113,4 +114,95 @@ func TestIntervalUsesAbsoluteAnchor(t *testing.T) {
 			t.Fatalf("next=%v err=%v want=%s", next, err, tc.want)
 		}
 	}
+}
+
+func TestIntervalStopsBeforeYear10000(t *testing.T) {
+	assertOccurrences := func(t *testing.T, got []time.Time, want []string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("occurrences=%v want=%v", got, want)
+		}
+		for i, w := range want {
+			if !got[i].Equal(instant(t, w)) || got[i].UTC().Format(time.RFC3339Nano) != w {
+				t.Fatalf("occurrences[%d]=%v want=%s", i, got[i], w)
+			}
+		}
+		if _, err := json.Marshal(got); err != nil {
+			t.Fatalf("marshal occurrences: %v", err)
+		}
+	}
+
+	t.Run("example preview stops before year 10000", func(t *testing.T) {
+		d := Definition{Kind: "interval", StartAt: instant(t, "9990-01-01T00:00:00Z"), IntervalSeconds: 315360000}
+		occurrences, err := d.NextOccurrences(d.StartAt, 3)
+		if err != nil {
+			t.Fatalf("occurrences err=%v", err)
+		}
+		assertOccurrences(t, occurrences, []string{"9990-01-01T00:00:00Z", "9999-12-30T00:00:00Z"})
+		next, err := d.Next(instant(t, "9999-12-30T00:00:00Z"))
+		if err != nil || next != nil {
+			t.Fatalf("next=%v err=%v", next, err)
+		}
+	})
+
+	t.Run("candidate exactly at year 10000 is exhausted", func(t *testing.T) {
+		// 157766400s is 1826 days, so the second step from 9990-01-01 lands
+		// exactly on 10000-01-01T00:00:00Z and must not be returned.
+		d := Definition{Kind: "interval", StartAt: instant(t, "9990-01-01T00:00:00Z"), IntervalSeconds: 157766400}
+		occurrences, err := d.NextOccurrences(d.StartAt, 3)
+		if err != nil {
+			t.Fatalf("occurrences err=%v", err)
+		}
+		assertOccurrences(t, occurrences, []string{"9990-01-01T00:00:00Z", "9995-01-01T00:00:00Z"})
+		next, err := d.Next(instant(t, "9995-01-01T00:00:00Z"))
+		if err != nil || next != nil {
+			t.Fatalf("next=%v err=%v", next, err)
+		}
+	})
+
+	t.Run("final representable instant is returned", func(t *testing.T) {
+		final := instant(t, "9999-12-31T23:59:59.999999999Z")
+		d := Definition{Kind: "interval", StartAt: instant(t, "9990-01-01T00:00:00.999999999Z"), IntervalSeconds: 1}
+		next, err := d.Next(instant(t, "9999-12-31T23:59:58.999999999Z"))
+		if err != nil || next == nil || !next.Equal(final) || next.UTC().Format(time.RFC3339Nano) != "9999-12-31T23:59:59.999999999Z" {
+			t.Fatalf("next=%v err=%v want=%v", next, err, final)
+		}
+		if _, err := json.Marshal(next); err != nil {
+			t.Fatalf("marshal final: %v", err)
+		}
+		if next, err := d.Next(final); err != nil || next != nil {
+			t.Fatalf("next after final=%v err=%v", next, err)
+		}
+		occurrences, err := d.NextOccurrences(final, 3)
+		if err != nil {
+			t.Fatalf("occurrences err=%v", err)
+		}
+		assertOccurrences(t, occurrences, []string{"9999-12-31T23:59:59.999999999Z"})
+	})
+
+	t.Run("preview starting after last occurrence is empty", func(t *testing.T) {
+		d := Definition{Kind: "interval", StartAt: instant(t, "9990-01-01T00:00:00Z"), IntervalSeconds: 315360000}
+		for _, from := range []string{"9999-12-30T00:00:01Z", "9999-12-31T00:00:00Z"} {
+			occurrences, err := d.NextOccurrences(instant(t, from), 3)
+			if err != nil || len(occurrences) != 0 {
+				t.Fatalf("from=%s occurrences=%v err=%v", from, occurrences, err)
+			}
+			if _, err := json.Marshal(occurrences); err != nil {
+				t.Fatalf("marshal occurrences from %s: %v", from, err)
+			}
+		}
+	})
+
+	t.Run("fractional-second anchor is preserved", func(t *testing.T) {
+		d := Definition{Kind: "interval", StartAt: instant(t, "9990-01-01T00:00:00.5Z"), IntervalSeconds: 315360000}
+		occurrences, err := d.NextOccurrences(d.StartAt, 3)
+		if err != nil {
+			t.Fatalf("occurrences err=%v", err)
+		}
+		assertOccurrences(t, occurrences, []string{"9990-01-01T00:00:00.5Z", "9999-12-30T00:00:00.5Z"})
+		next, err := d.Next(instant(t, "9999-12-30T00:00:00.5Z"))
+		if err != nil || next != nil {
+			t.Fatalf("next=%v err=%v", next, err)
+		}
+	})
 }

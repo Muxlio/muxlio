@@ -155,6 +155,9 @@ func (d Definition) Next(t time.Time) (*time.Time, error) {
 		if !candidate.After(t) {
 			candidate = candidate.Add(step)
 		}
+		if candidate.UTC().Year() > 9999 {
+			return nil, nil
+		}
 		return &candidate, nil
 	case "cron":
 		c, err := parseCron(d.Cron)
