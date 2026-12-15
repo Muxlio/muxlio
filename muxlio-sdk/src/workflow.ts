@@ -492,7 +492,13 @@ function toExpr(value: unknown): Expr {
     return { op: 'object', fields } as Expr;
   }
   if (Array.isArray(value)) {
-    return { op: 'array', elements: value.map((v) => (v === undefined ? { op: 'literal', value: null } : toExpr(v))) } as Expr;
+    const elements: Expr[] = [];
+    const length = value.length;
+    for (let index = 0; index < length; index++) {
+      const element = value[index];
+      elements.push(toExpr(element === undefined ? null : element));
+    }
+    return { op: 'array', elements };
   }
   return { op: 'literal', value };
 }

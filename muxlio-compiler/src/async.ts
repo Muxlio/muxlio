@@ -128,7 +128,13 @@ function toExpr(value: unknown): Expr {
   }
   if (containsTraced(value)) {
     if (Array.isArray(value)) {
-      return { op: 'array', elements: value.map((v) => (v === undefined ? { op: 'literal', value: null } : toExpr(v))) };
+      const elements: Expr[] = [];
+      const length = value.length;
+      for (let index = 0; index < length; index++) {
+        const element = value[index];
+        elements.push(toExpr(element === undefined ? null : element));
+      }
+      return { op: 'array', elements };
     }
     const fields: Record<string, Expr> = {};
     for (const [key, val] of Object.entries(value as Record<string, unknown>)) {

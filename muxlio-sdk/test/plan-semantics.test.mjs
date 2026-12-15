@@ -87,3 +87,69 @@ test('executor exclusions compile identically through task and builder APIs', ()
   assert.deepEqual(symbolic.requiredExecutors, ['agent/any']);
   assert.equal(builder.digest, symbolic.digest);
 });
+
+test('array holes and explicit nulls compile to identical expressions', () => {
+  const name = 'sparse-expression-arrays';
+  const compile = (buildArray) => workflow(name, {
+    build: ({ input }) => ({ v: buildArray(input) }),
+  }).plan;
+  const serialized = (plan) => JSON.parse(JSON.stringify(plan.subgraphs.root.output.v.expr));
+  const field = (fieldName) => ({ op: 'field', expr: { op: 'input' }, name: fieldName });
+  const literalNull = { op: 'literal', value: null };
+
+  const leading = [
+    (input) => [, input.x],
+    (input) => [undefined, input.x],
+    (input) => [null, input.x],
+  ].map(compile);
+  const leadingExprs = leading.map(serialized);
+  assert.deepEqual(leadingExprs[1], leadingExprs[0]);
+  assert.deepEqual(leadingExprs[2], leadingExprs[0]);
+  assert.equal(leading[1].digest, leading[0].digest);
+  assert.equal(leading[2].digest, leading[0].digest);
+  assert.deepEqual(leadingExprs[0].elements[0], literalNull);
+  assert.deepEqual(leadingExprs[0].elements[1], field('x'));
+
+  const nested = [
+    (input) => [[, input.x]],
+    (input) => [[undefined, input.x]],
+    (input) => [[null, input.x]],
+  ].map(compile);
+  const nestedExprs = nested.map(serialized);
+  assert.deepEqual(nestedExprs[1], nestedExprs[0]);
+  assert.deepEqual(nestedExprs[2], nestedExprs[0]);
+  assert.equal(nested[1].digest, nested[0].digest);
+  assert.equal(nested[2].digest, nested[0].digest);
+  assert.deepEqual(nestedExprs[0].elements[0].elements[0], literalNull);
+  assert.deepEqual(nestedExprs[0].elements[0].elements[1], field('x'));
+
+  const trailing = [
+    (input) => [input.x,,],
+    (input) => [input.x, undefined],
+    (input) => [input.x, null],
+  ].map(compile);
+  const trailingExprs = trailing.map(serialized);
+  assert.deepEqual(trailingExprs[1], trailingExprs[0]);
+  assert.deepEqual(trailingExprs[2], trailingExprs[0]);
+  assert.equal(trailing[1].digest, trailing[0].digest);
+  assert.equal(trailing[2].digest, trailing[0].digest);
+  assert.deepEqual(trailingExprs[0].elements[0], field('x'));
+  assert.deepEqual(trailingExprs[0].elements[1], literalNull);
+});
+
+test('array expressions use indexed values even when the array has a custom iterator', () => {
+  const { plan } = workflow('indexed-array-expressions', {
+    build: ({ input }) => {
+      const values = [, input.x];
+      values[Symbol.iterator] = function* () { yield 'iterator value'; };
+      return { v: values };
+    },
+  });
+  assert.deepEqual(plan.subgraphs.root.output.v.expr, {
+    op: 'array',
+    elements: [
+      { op: 'literal', value: null },
+      { op: 'field', expr: { op: 'input' }, name: 'x' },
+    ],
+  });
+});
