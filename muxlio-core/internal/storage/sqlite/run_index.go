@@ -33,7 +33,11 @@ func (s *Store) ListRunPage(offset, limit int, search, status, order string, fil
 			scopeArgs = append(scopeArgs, f.CreatedBefore.UTC().Format(layout))
 		}
 	}
-	where := scope + ` AND instr(lower(id||' '||workflow_name),lower(?))>0 AND (?='' OR state=?)`
+	// Use go_lower for a Unicode-aware case-insensitive match so non-ASCII
+	// characters (for example "É" in "Équipe") still match their lower-case
+	// search terms. instr keeps the term a literal substring, so "%" and "_"
+	// in the search never act as wildcards.
+	where := scope + ` AND instr(go_lower(id||' '||workflow_name),go_lower(?))>0 AND (?='' OR state=?)`
 	args := append(append([]any{}, scopeArgs...), search, status, status)
 	var total int
 	if err := s.db.QueryRow(`SELECT count(*) FROM runs`+where, args...).Scan(&total); err != nil {

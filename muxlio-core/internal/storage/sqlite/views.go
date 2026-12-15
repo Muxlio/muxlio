@@ -27,6 +27,10 @@ func (s *Store) ListArtifactReferencePage(runID string, offset, limit int) ([]st
 func (s *Store) listOutputPage(runID string, offset, limit int, search string, referencesOnly bool) ([]state.OutputEntry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Use go_lower for a Unicode-aware case-insensitive match so non-ASCII
+	// characters (for example "É" in "RÉSUMÉ.txt") still match their lower-case
+	// search terms. instr keeps the term a literal substring, so "%" and "_" in
+	// the search never act as wildcards.
 	rows, err := s.db.Query(`WITH completions AS (SELECT run_id,subject_id,max(seq) AS seq FROM events WHERE type='activation.succeeded' AND (?='' OR run_id=?) GROUP BY run_id,subject_id),
  ports AS (SELECT a.id,a.run_id,a.node_id,a.rowid AS position,coalesce(c.seq,0) AS completed,j.key,
  coalesce(json_extract(CASE WHEN j.type='object' THEN j.value ELSE '{}' END,'$.digest'),'') AS digest,
@@ -34,7 +38,7 @@ func (s *Store) listOutputPage(runID string, offset, limit int, search string, r
  coalesce(json_extract(CASE WHEN j.type='object' THEN j.value ELSE '{}' END,'$.path'),'') AS path,
  CASE WHEN j.type='object' AND json_type(j.value,'$.size')='integer' THEN json_extract(j.value,'$.size') ELSE 0 END AS size
  FROM activations a LEFT JOIN completions c ON c.run_id=a.run_id AND c.subject_id=a.id,json_each(a.outputs_json) j WHERE (?='' OR a.run_id=?) AND j.key<>'`+state.LoopProgressOutputKey+`')
- SELECT id,run_id,node_id,key,digest,mime,path,CASE WHEN substr(digest,1,7)='sha256:' THEN size ELSE 0 END FROM ports WHERE (?<>'' OR digest LIKE 'sha256:%') AND (NOT ? OR substr(digest,1,7)='sha256:') AND instr(lower(run_id||' '||node_id||' '||key||' '||digest||' '||path||' '||mime),lower(?))>0 ORDER BY completed DESC,position DESC,key LIMIT ? OFFSET ?`, runID, runID, runID, runID, runID, referencesOnly, search, limit, offset)
+ SELECT id,run_id,node_id,key,digest,mime,path,CASE WHEN substr(digest,1,7)='sha256:' THEN size ELSE 0 END FROM ports WHERE (?<>'' OR digest LIKE 'sha256:%') AND (NOT ? OR substr(digest,1,7)='sha256:') AND instr(go_lower(run_id||' '||node_id||' '||key||' '||digest||' '||path||' '||mime),go_lower(?))>0 ORDER BY completed DESC,position DESC,key LIMIT ? OFFSET ?`, runID, runID, runID, runID, runID, referencesOnly, search, limit, offset)
 	if err != nil {
 		return nil, err
 	}
