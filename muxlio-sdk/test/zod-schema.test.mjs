@@ -135,6 +135,105 @@ test('zod number exclusive bounds and multipleOf are preserved', () => {
   });
 });
 
+// Faithful model of the JSON Schema numeric contract used by the Plan IR
+// validator for the subset exercised here: type, bounds, and multipleOf.
+function isMultiple(value, divisor) {
+  // Division instead of modulo keeps fractional divisors (e.g. 0.2) exact:
+  // 0.6 / 0.2 rounds cleanly, whereas 0.6 % 0.2 does not.
+  const quotient = value / divisor;
+  return Math.abs(quotient - Math.round(quotient)) <= 1e-9;
+}
+function numberMatchesSchema(schema, value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return false;
+  if (schema.type === 'integer' && !Number.isInteger(value)) return false;
+  const lower = schema.exclusiveMinimum ?? schema.minimum;
+  if (lower !== undefined) {
+    if (schema.exclusiveMinimum !== undefined && value <= lower) return false;
+    if (schema.minimum !== undefined && value < lower) return false;
+  }
+  const upper = schema.exclusiveMaximum ?? schema.maximum;
+  if (upper !== undefined) {
+    if (schema.exclusiveMaximum !== undefined && value >= upper) return false;
+    if (schema.maximum !== undefined && value > upper) return false;
+  }
+  const divisors = [schema.multipleOf, ...(schema.allOf ?? []).map((s) => s.multipleOf)]
+    .filter((divisor) => typeof divisor === 'number');
+  for (const divisor of divisors) {
+    if (!isMultiple(value, divisor)) return false;
+  }
+  return true;
+}
+
+test('chained multipleOf collects all divisors into an allOf conjunction', () => {
+  assert.deepEqual(zodToJsonSchema(z.number().multipleOf(2).multipleOf(3)), {
+    type: 'number',
+    allOf: [{ multipleOf: 2 }, { multipleOf: 3 }],
+  });
+  assert.deepEqual(zodToJsonSchema(z.number().multipleOf(3).multipleOf(2)), {
+    type: 'number',
+    allOf: [{ multipleOf: 3 }, { multipleOf: 2 }],
+  });
+});
+
+test('chained multipleOf accepts common multiples and rejects the individual divisors', () => {
+  for (const schema of [
+    zodToJsonSchema(z.number().multipleOf(2).multipleOf(3)),
+    zodToJsonSchema(z.number().multipleOf(3).multipleOf(2)),
+  ]) {
+    assert.equal(numberMatchesSchema(schema, 6), true);
+    assert.equal(numberMatchesSchema(schema, 12), true);
+    assert.equal(numberMatchesSchema(schema, 2), false);
+    assert.equal(numberMatchesSchema(schema, 3), false);
+  }
+});
+
+test('chained float multipleOf avoids a floating-point least common multiple', () => {
+  const schema = zodToJsonSchema(z.number().multipleOf(0.2).multipleOf(0.3));
+  assert.deepEqual(schema, {
+    type: 'number',
+    allOf: [{ multipleOf: 0.2 }, { multipleOf: 0.3 }],
+  });
+  assert.equal(numberMatchesSchema(schema, 0.6), true);
+  assert.equal(numberMatchesSchema(schema, 1.2), true);
+  assert.equal(numberMatchesSchema(schema, 0.3), false);
+  assert.equal(numberMatchesSchema(schema, 0.2), false);
+});
+
+test('multipleOf allOf preserves integer type and range bounds', () => {
+  const schema = zodToJsonSchema(
+    z.number().int().min(0).max(10).multipleOf(2).multipleOf(3),
+  );
+  assert.deepEqual(schema, {
+    type: 'integer',
+    minimum: 0,
+    maximum: 10,
+    allOf: [{ multipleOf: 2 }, { multipleOf: 3 }],
+  });
+  assert.equal(numberMatchesSchema(schema, 6), true);
+  assert.equal(numberMatchesSchema(schema, 0), true);
+  assert.equal(numberMatchesSchema(schema, 2), false);
+  assert.equal(numberMatchesSchema(schema, 11), false);
+  assert.equal(numberMatchesSchema(schema, 3.5), false);
+});
+
+test('single multipleOf keeps the plain multipleOf key', () => {
+  assert.deepEqual(zodToJsonSchema(z.number().multipleOf(4)), {
+    type: 'number',
+    multipleOf: 4,
+  });
+  const withBounds = zodToJsonSchema(z.number().min(1).max(20).multipleOf(4));
+  assert.deepEqual(withBounds, {
+    type: 'number',
+    minimum: 1,
+    maximum: 20,
+    multipleOf: 4,
+  });
+  assert.equal(numberMatchesSchema(withBounds, 4), true);
+  assert.equal(numberMatchesSchema(withBounds, 8), true);
+  assert.equal(numberMatchesSchema(withBounds, 6), false);
+  assert.equal(numberMatchesSchema(withBounds, 21), false);
+});
+
 test('zod object defaults omit required and emit default values', () => {
   const schema = zodToJsonSchema(
     z.object({ retries: z.number().default(3), label: z.string() }),

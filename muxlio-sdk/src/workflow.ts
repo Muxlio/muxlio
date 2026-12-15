@@ -83,6 +83,9 @@ function zodTypeToJsonSchema(schema: z.ZodTypeAny): JSONSchema {
   if (schema instanceof z.ZodNumber) {
     const out: JSONSchema = { type: 'number' };
     const checks = (schema as any)._def?.checks ?? [];
+    // Every chained multipleOf check is kept. A floating-point least common
+    // multiple would round and drop a divisor, so each value is emitted as-is.
+    const multipleOfDivisors: number[] = [];
     for (const check of checks) {
       if (check.kind === 'min') {
         const current = out['minimum'] ?? out['exclusiveMinimum'];
@@ -105,7 +108,14 @@ function zodTypeToJsonSchema(schema: z.ZodTypeAny): JSONSchema {
         }
       }
       if (check.kind === 'int') out['type'] = 'integer';
-      if (check.kind === 'multipleOf') out['multipleOf'] = check.value;
+      if (check.kind === 'multipleOf') multipleOfDivisors.push(check.value);
+    }
+    // One divisor stays on this schema. Several become an allOf conjunction,
+    // one multipleOf schema per divisor, with type and bounds left on the parent.
+    if (multipleOfDivisors.length === 1) {
+      out['multipleOf'] = multipleOfDivisors[0];
+    } else if (multipleOfDivisors.length > 1) {
+      out['allOf'] = multipleOfDivisors.map((divisor) => ({ multipleOf: divisor }));
     }
     return out;
   }
