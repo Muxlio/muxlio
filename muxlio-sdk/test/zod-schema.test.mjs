@@ -242,6 +242,91 @@ test('zod object defaults omit required and emit default values', () => {
   assert.deepEqual(schema.properties.retries, { type: 'number', default: 3 });
 });
 
+// Model the JSON Schema keywords used by the omission cases below.
+function matchesSchema(schema, value) {
+  if (schema.not && matchesSchema(schema.not, value)) return false;
+  if (schema.anyOf && !schema.anyOf.some((option) => matchesSchema(option, value))) return false;
+  if (schema.type === 'string') return typeof value === 'string';
+  if (schema.type === 'null') return value === null;
+  if (schema.type === 'object') {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+    if (schema.required?.some((key) => !Object.hasOwn(value, key))) return false;
+    return Object.entries(value).every(([key, field]) => {
+      if (schema.properties && Object.hasOwn(schema.properties, key)) return matchesSchema(schema.properties[key], field);
+      if (schema.additionalProperties === false) return false;
+      if (schema.additionalProperties && typeof schema.additionalProperties === 'object') {
+        return matchesSchema(schema.additionalProperties, field);
+      }
+      return true;
+    });
+  }
+  return true;
+}
+
+test('zod undefined and never emit schemas that reject every JSON value', () => {
+  assert.deepEqual(zodToJsonSchema(z.undefined()), { not: {} });
+  assert.deepEqual(zodToJsonSchema(z.never()), { not: {} });
+  assert.deepEqual(zodToJsonSchema(z.any()), {});
+  assert.deepEqual(zodToJsonSchema(z.unknown()), {});
+});
+
+test('zod unions with undefined allow omission and constrain present values', () => {
+  const schema = zodToJsonSchema(z.object({ v: z.union([z.string(), z.undefined()]) }));
+  assert.equal(matchesSchema(schema, {}), true);
+  assert.equal(matchesSchema(schema, { v: 'ok' }), true);
+  assert.equal(matchesSchema(schema, { v: 3 }), false);
+  assert.equal(matchesSchema(schema, { v: null }), false);
+});
+
+test('zod never makes a required field unsatisfiable and an optional field omittable', () => {
+  const required = zodToJsonSchema(z.object({ v: z.never() }));
+  const optional = zodToJsonSchema(z.object({ v: z.never().optional() }));
+  assert.equal(matchesSchema(required, {}), false);
+  assert.equal(matchesSchema(optional, {}), true);
+  for (const v of ['ok', 3, null, true, [], {}]) {
+    assert.equal(matchesSchema(required, { v }), false);
+    assert.equal(matchesSchema(optional, { v }), false);
+  }
+});
+
+test('zod void and literal undefined also reject every present JSON value', () => {
+  assert.deepEqual(zodToJsonSchema(z.void()), { not: {} });
+  assert.deepEqual(zodToJsonSchema(z.literal(undefined)), { not: {} });
+  for (const candidate of [z.undefined(), z.never(), z.void(), z.literal(undefined)]) {
+    const schema = zodToJsonSchema(candidate);
+    for (const v of ['ok', 3, null, true, [], {}]) {
+      assert.equal(matchesSchema(schema, v), false);
+    }
+  }
+  const voidUnion = zodToJsonSchema(z.object({ v: z.union([z.string(), z.void()]) }));
+  assert.equal(matchesSchema(voidUnion, {}), true);
+  assert.equal(matchesSchema(voidUnion, { v: 'ok' }), true);
+  assert.equal(matchesSchema(voidUnion, { v: 3 }), false);
+  assert.equal(matchesSchema(voidUnion, { v: null }), false);
+  const literalField = zodToJsonSchema(z.object({ v: z.literal(undefined) }));
+  assert.equal(matchesSchema(literalField, {}), true);
+  assert.equal(matchesSchema(literalField, { v: 3 }), false);
+  assert.equal(matchesSchema(literalField, { v: null }), false);
+});
+
+test('zod never as a record value allows only the empty object', () => {
+  const schema = zodToJsonSchema(z.record(z.string(), z.never()));
+  assert.deepEqual(schema.additionalProperties, { not: {} });
+  assert.equal(matchesSchema(schema, {}), true);
+  assert.equal(matchesSchema(schema, { a: 'ok' }), false);
+  assert.equal(matchesSchema(schema, { a: null }), false);
+});
+
+test('zod nullable strings accept null and object schemas preserve the unknown-key policy', () => {
+  const object = z.object({ v: z.string().nullable() });
+  const ordinary = zodToJsonSchema(object);
+  const strict = zodToJsonSchema(object.strict());
+  assert.equal(matchesSchema(ordinary, { v: null }), true);
+  assert.equal(matchesSchema(ordinary, { v: null, extra: 3 }), true);
+  assert.equal(matchesSchema(strict, { v: null }), true);
+  assert.equal(matchesSchema(strict, { v: null, extra: 3 }), false);
+});
+
 test('zod composite shapes preserve their JSON Schema constraints', () => {
   assert.deepEqual(zodToJsonSchema(z.intersection(z.object({ a: z.string() }), z.object({ b: z.number() }))), {
     allOf: [

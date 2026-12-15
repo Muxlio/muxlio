@@ -125,8 +125,8 @@ function zodTypeToJsonSchema(schema: z.ZodTypeAny): JSONSchema {
   if (schema instanceof z.ZodNull) {
     return { type: 'null' };
   }
-  if (schema instanceof z.ZodUndefined) {
-    return {};
+  if (schema instanceof z.ZodUndefined || schema instanceof z.ZodVoid || schema instanceof z.ZodNever) {
+    return { not: {} };
   }
   if (schema instanceof z.ZodOptional) {
     return zodTypeToJsonSchema((schema as any)._def.innerType);
@@ -216,7 +216,11 @@ function zodTypeToJsonSchema(schema: z.ZodTypeAny): JSONSchema {
     };
   }
   if (schema instanceof z.ZodLiteral) {
-    return { const: (schema as any)._def.value };
+    const literalValue = (schema as any)._def.value;
+    // JSON has no undefined value, and { const: undefined } serializes away
+    // to {}, which would accept any JSON value. Present values never match.
+    if (literalValue === undefined) return { not: {} };
+    return { const: literalValue };
   }
   if (schema instanceof z.ZodEnum) {
     return { enum: (schema as any)._def.values };
