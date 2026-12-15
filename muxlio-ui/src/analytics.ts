@@ -43,7 +43,9 @@ async function loadAnalyticsData(filters = analyticsFiltersFromURL(), signal) {
   if (totalRuns >= 3) {
     const prior = analyticsPriorRange(range);
     const priorFilters = { ...filters, page: 1 };
-    const priorQs = analyticsFiltersQueryString(priorFilters, prior);
+    const priorParams = new URLSearchParams(analyticsFiltersQueryString(priorFilters, prior));
+    priorParams.set('to', new Date(range.from.getTime() - 1).toISOString().replace(/Z$/, '999999Z'));
+    const priorQs = priorParams.toString();
     try {
       const priorData = await api(`/v1/analytics?${priorQs}`, { signal });
       const priorTotal = priorData.totalRuns ?? (priorData.runs || []).length;

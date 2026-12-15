@@ -2,13 +2,17 @@ package api
 
 import (
 	"encoding/json"
-	"github.com/muxlio/muxlio-adapters/contract"
-	"github.com/muxlio/muxlio-core/internal/testaccounting"
 	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/muxlio/muxlio-adapters/contract"
 	"github.com/muxlio/muxlio-core/internal/state"
+	"github.com/muxlio/muxlio-core/internal/storage/sqlite"
+	"github.com/muxlio/muxlio-core/internal/testaccounting"
 )
 
 func TestAnalyticsEndpointBoundedAndFiltered(t *testing.T) {
@@ -123,6 +127,82 @@ func TestAnalyticsQueryBoundaryInclusive(t *testing.T) {
 	}
 	if body.TotalRuns != 1 {
 		t.Fatalf("boundary inclusive count=%d", body.TotalRuns)
+	}
+}
+
+func TestAnalyticsComparisonBoundary(t *testing.T) {
+	for _, backend := range []string{"memory", "sqlite"} {
+		for _, window := range []struct {
+			name, start, priorEnd string
+		}{
+			{"midnight", "2026-01-02T00:00:00.000Z", "2026-01-01T23:59:59.999999999Z"},
+			{"fractional", "2026-01-02T00:00:00.123Z", "2026-01-02T00:00:00.122999999Z"},
+		} {
+			t.Run(backend+"/"+window.name, func(t *testing.T) {
+				var s state.Store
+				if backend == "sqlite" {
+					db, err := sqlite.Open(filepath.Join(t.TempDir(), "runs.db"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					s = db
+				} else {
+					s = state.New()
+				}
+				defer s.Close()
+
+				start, err := time.Parse(time.RFC3339, window.start)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, run := range []struct {
+					id     string
+					offset time.Duration
+				}{
+					{"before", -time.Nanosecond},
+					{"at", 0},
+					{"after-nanosecond", time.Nanosecond},
+					{"after-second", time.Second},
+				} {
+					at := start.Add(run.offset)
+					if err := s.CreateRun(&state.Run{ID: run.id, WorkflowName: "demo", State: "succeeded", CreatedAt: at, UpdatedAt: at}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				router := NewRouter(s, nil)
+				for _, period := range []struct {
+					name, from, to string
+					wantIDs        []string
+				}{
+					{"prior", start.Add(-24 * time.Hour).Format(time.RFC3339Nano), window.priorEnd, []string{"before"}},
+					{"current", window.start, start.Add(24 * time.Hour).Format(time.RFC3339Nano), []string{"after-nanosecond", "after-second", "at"}},
+				} {
+					t.Run(period.name, func(t *testing.T) {
+						query := url.Values{"from": {period.from}, "to": {period.to}}
+						w := httptest.NewRecorder()
+						router.ServeHTTP(w, httptest.NewRequest("GET", "/v1/analytics?"+query.Encode(), nil))
+						if w.Code != 200 {
+							t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+						}
+						var body struct {
+							Runs      []state.Run
+							TotalRuns int
+						}
+						if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+							t.Fatal(err)
+						}
+						ids := make([]string, 0, len(body.Runs))
+						for _, run := range body.Runs {
+							ids = append(ids, run.ID)
+						}
+						slices.Sort(ids)
+						if body.TotalRuns != len(period.wantIDs) || !slices.Equal(ids, period.wantIDs) {
+							t.Fatalf("runs=%v total=%d, want runs=%v total=%d", ids, body.TotalRuns, period.wantIDs, len(period.wantIDs))
+						}
+					})
+				}
+			})
+		}
 	}
 }
 

@@ -332,6 +332,61 @@ regression("analytics regression", async () => {
   ui.renderAnalytics(loaded);
   assert.match(container.innerHTML, />Next</);
   assert.doesNotMatch(container.innerHTML, />Previous</);
+
+  for (const [from, to, priorFrom, priorTo] of [
+    [
+      "2026-01-02T00:00:00.000Z",
+      "2026-01-03T00:00:00.000Z",
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T23:59:59.999999999Z",
+    ],
+    [
+      "2026-01-02T00:00:00.123Z",
+      "2026-01-03T00:00:00.123Z",
+      "2026-01-01T00:00:00.123Z",
+      "2026-01-02T00:00:00.122999999Z",
+    ],
+  ]) {
+    const urls: URL[] = [];
+    const comparisonLoader = getHelpers(
+      makeCtx({
+        api: async (path) => {
+          urls.push(new URL(path, "http://localhost"));
+          return { runs: [], totalRuns: urls.length === 1 ? 3 : 1 };
+        },
+      }),
+    );
+    const compared = await comparisonLoader.loadAnalyticsData({
+      ...filters,
+      from,
+      to,
+      states: ["succeeded", "failed"],
+      workflow: "example workflow",
+      executor: "executor/example",
+      page: 2,
+    });
+    assert.deepEqual(
+      urls.map((url) => url.pathname),
+      ["/v1/analytics", "/v1/analytics"],
+    );
+    const [current, prior] = urls.map((url) => url.searchParams);
+    assert.deepEqual(current.getAll("to"), [to]);
+    assert.deepEqual(prior.getAll("to"), [priorTo]);
+    for (const [params, expectedFrom, offset] of [
+      [current, from, "200"],
+      [prior, priorFrom, "0"],
+    ] as const) {
+      assert.equal(params.get("from"), expectedFrom);
+      assert.equal(params.get("state"), "succeeded,failed");
+      assert.equal(params.get("workflow"), "example workflow");
+      assert.equal(params.get("executor"), "executor/example");
+      assert.equal(params.get("limit"), "200");
+      assert.equal(params.get("offset"), offset);
+    }
+    assert.equal(compared.comparison.priorRunCount, 1);
+    assert.equal(compared.comparison.currentRunCount, 3);
+  }
+
   const failed = getHelpers(
     makeCtx({
       api: async () => {
