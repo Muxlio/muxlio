@@ -3,6 +3,7 @@ class Muxlio < Formula
   homepage "https://github.com/Muxlio/muxlio"
 
   # BEGIN MUXLIO STABLE VERSION
+  version "0.2.0"
   # END MUXLIO STABLE VERSION
 
   license "Apache-2.0"
@@ -19,6 +20,28 @@ class Muxlio < Formula
   depends_on "node"
 
   # BEGIN MUXLIO STABLE RELEASE
+  # Tested prebuilt archives from the immutable v0.2.0 release (d5bd2cd974243ba5b2b8ba6deab30556113472fd).
+  # URLs and SHA-256 values are the published release assets, not a source checkout.
+  on_macos do
+    on_arm do
+      url "https://github.com/Muxlio/muxlio/releases/download/v0.2.0/muxlio_0.2.0_darwin_arm64.tar.gz"
+      sha256 "7d2a065638e5807f222d7b933db8723aebbabb1fc3610f5cc746e6c440220729"
+    end
+    on_intel do
+      url "https://github.com/Muxlio/muxlio/releases/download/v0.2.0/muxlio_0.2.0_darwin_amd64.tar.gz"
+      sha256 "e7aa94ac1ffe60d268f2ceeb1ff4170844db4af32e2ae67d4d4f00a7167700fb"
+    end
+  end
+  on_linux do
+    on_arm do
+      url "https://github.com/Muxlio/muxlio/releases/download/v0.2.0/muxlio_0.2.0_linux_arm64.tar.gz"
+      sha256 "e6bffcfc6a797709fc2d43cad300e798e9ee0887e190d4f9fbc302d13adbea14"
+    end
+    on_intel do
+      url "https://github.com/Muxlio/muxlio/releases/download/v0.2.0/muxlio_0.2.0_linux_amd64.tar.gz"
+      sha256 "945b0b11b752a04ff95f9ae595c72e537b28a3443df52fc6990133164bdee098"
+    end
+  end
   # END MUXLIO STABLE RELEASE
 
   def install
