@@ -159,6 +159,20 @@ fi
 grep -q "non-dry-run authorization" "$tmp/fail-out.txt" || fail "dry-run refusal message"
 ok "assemble refuses a dry-run candidate (explicit non-dry-run authorization required)"
 
+node "$publish_script" assemble --repo "$fixture" --manifest "$tmp/dry-candidate.json" \
+  --artifacts-dir "$stable_artifacts" --output-dir "$tmp/dry-out" --expect-dry-run true >"$tmp/dry-assemble.json"
+(cd "$tmp/dry-out" && shasum -a 256 -c checksums.txt >/dev/null) || fail "dry-run asset checksums do not verify"
+for sbom in sbom.cyclonedx.json sbom-linux-arm64.cdx.json; do
+  cmp "$stable_out/$sbom" "$tmp/dry-out/$sbom" >/dev/null || fail "dry-run $sbom differs from release assembly"
+done
+printf '{}\n' > "$tmp/dry-github-state.json"
+if node "$publish_script" plan --manifest "$tmp/dry-out/release-manifest.json" \
+    --assets-dir "$tmp/dry-out" --github-state "$tmp/dry-github-state.json" >"$tmp/dry-plan.json"; then
+  fail "publication planning accepted assembled dry-run assets"
+fi
+grep -q "non-dry-run authorization" "$tmp/dry-plan.json" || fail "dry-run planning refusal message"
+ok "dry-run assembly generates release SBOMs and stays ineligible for publication"
+
 corrupt="$tmp/corrupt-artifacts"
 cp -R "$stable_artifacts" "$corrupt"
 printf 'tampered\n' >> "$corrupt/muxlio_1.2.3_linux_arm64.tar.gz"
@@ -348,7 +362,11 @@ const server = http.createServer(async (req, res) => {
     if (seg[0] !== 'repos' || seg.length < 3) return send(res, 404, { message: 'Not Found' });
     const rest = seg.slice(3);
     if (rest.length === 0 && req.method === 'GET') {
-      return send(res, 200, { full_name: `${seg[1]}/${seg[2]}`, immutable_releases: state.immutable_releases });
+      return send(res, 200, { full_name: `${seg[1]}/${seg[2]}` });
+    }
+    if (rest.length === 1 && rest[0] === 'immutable-releases' && req.method === 'GET') {
+      if (state.immutable_releases === null) return send(res, 403, { message: 'Resource not accessible by integration' });
+      return send(res, 200, { enabled: state.immutable_releases });
     }
     const withUploadUrl = (rel) => { if (rel) rel.upload_url = `http://${req.headers.host}/repos/${seg[1]}/${seg[2]}/releases/${rel.id}/assets{?name,label}`; return rel; };
     if (rest[0] === 'releases' && rest[1] === 'tags' && req.method === 'GET') {
@@ -548,13 +566,15 @@ resolve "$c_rc" false "$tmp/rc-candidate.json"
 rc_artifacts="$tmp/rc-artifacts"
 make_bundle "$rc_artifacts" "1.3.0-rc.1" "$c_rc"
 state_e="$tmp/state-e.json"; log_e="$tmp/log-e.txt"; port_e_file="$tmp/port-e.txt"
-printf '{"releases":[],"refs":{},"tagObjects":{},"immutable_releases":true}' > "$state_e"
+printf '{"releases":[],"refs":{},"tagObjects":{},"immutable_releases":null}' > "$state_e"
 : > "$log_e"
 start_fake "$state_e" "$log_e" "$port_e_file"
 port_e="$(cat "$port_e_file")"
 run_publish "$port_e" "$tmp/rc-candidate.json" "$rc_artifacts" "$tmp/pub-e-out" "$c_rc" >"$tmp/pub-e.json" 2>"$tmp/pub-e-err.txt" \
   || fail "prerelease publish failed: $(cat "$tmp/pub-e-err.txt")"
 stop_fake
+grep -q 'could not verify repository release immutability' "$tmp/pub-e.json" \
+  || fail "publication with limited token permissions must report that immutability could not be verified"
 node -e "
   const s=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));
   const rel=s.releases[0];

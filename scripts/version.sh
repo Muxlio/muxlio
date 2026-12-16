@@ -31,16 +31,30 @@ validate_product_tag() {
   validate_product_version "$version" && [[ "$tag" == "v$version" ]]
 }
 
+read_product_version_line() {
+  local label="$1" version
+  # Read to NUL or EOF so trailing newlines survive validation.
+  if IFS= read -r -d '' version; then
+    printf '%s must contain exactly one line\n' "$label" >&2
+    return 1
+  fi
+  version="${version%$'\n'}"
+  if [[ "$version" == *$'\n'* ]]; then
+    printf '%s must contain exactly one line\n' "$label" >&2
+    return 1
+  fi
+  if ! validate_product_version "$version"; then
+    printf 'Invalid product %s: %s\n' "$label" "$version" >&2
+    return 1
+  fi
+  printf '%s\n' "$version"
+}
+
 read_product_version() {
-  local repo="${1:-}" version
+  local repo="${1:-}"
   if [[ ! -f "$repo/VERSION" ]]; then
     printf 'Product VERSION not found: %s\n' "$repo/VERSION" >&2
     return 1
   fi
-  version="$(<"$repo/VERSION")"
-  if ! validate_product_version "$version"; then
-    printf 'Invalid product VERSION: %s\n' "$version" >&2
-    return 1
-  fi
-  printf '%s\n' "$version"
+  read_product_version_line VERSION < "$repo/VERSION"
 }

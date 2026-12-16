@@ -30,13 +30,16 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 # read_product_version accepts exactly one bare SemVer value from VERSION.
-mkdir -p "$tmp/valid" "$tmp/vprefix" "$tmp/short" "$tmp/space"
+mkdir -p "$tmp/valid" "$tmp/no-newline" "$tmp/vprefix" "$tmp/short" "$tmp/space" "$tmp/blank-line"
 printf '9.9.9\n' > "$tmp/valid/VERSION"
+printf '9.9.9' > "$tmp/no-newline/VERSION"
 printf 'v9.9.9\n' > "$tmp/vprefix/VERSION"
 printf '9.9\n' > "$tmp/short/VERSION"
 printf '9.9.9 \n' > "$tmp/space/VERSION"
+printf '9.9.9\n\n' > "$tmp/blank-line/VERSION"
 [[ "$(read_product_version "$tmp/valid")" == 9.9.9 ]]
-for bad in vprefix short space missing; do
+[[ "$(read_product_version "$tmp/no-newline")" == 9.9.9 ]]
+for bad in vprefix short space blank-line missing; do
   if read_product_version "$tmp/$bad" >/dev/null 2>&1; then
     printf 'read_product_version accepted the %s VERSION case\n' "$bad" >&2
     exit 1

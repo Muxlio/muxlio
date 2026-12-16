@@ -144,8 +144,8 @@ function gitObjectExists(repo, sha) {
 // Recheck candidate identity and the exact validated bytes. Returns the
 // candidate manifest plus per-platform archive records. This is the same
 // contract scripts/release-candidate.sh verify-candidate enforces, plus
-// commit-derived VERSION/changelog rechecks and the non-dry-run gate.
-export function verifyCandidate({ repo, manifestPath, artifactsDir, expectCommit = '', expectVersion = '' }) {
+// commit-derived VERSION/changelog rechecks and the expected dry-run mode.
+export function verifyCandidate({ repo, manifestPath, artifactsDir, expectCommit = '', expectVersion = '', expectDryRun = false }) {
   const errors = [];
   const candidate = readJson(manifestPath, 'Candidate manifest');
   const version = candidate.version;
@@ -162,8 +162,10 @@ export function verifyCandidate({ repo, manifestPath, artifactsDir, expectCommit
   if (expectedPrerelease !== null && candidate.prerelease !== expectedPrerelease) {
     errors.push(`manifest prerelease=${candidate.prerelease} disagrees with version ${version} (expected ${expectedPrerelease})`);
   }
-  if (candidate.dryRun !== false) {
-    errors.push('manifest dryRun is not false: publication requires explicit non-dry-run authorization (dispatch with dry_run=false)');
+  if (candidate.dryRun !== expectDryRun) {
+    errors.push(expectDryRun
+      ? 'manifest dryRun is not true: dry-run assembly requires a dry-run candidate'
+      : 'manifest dryRun is not false: publication requires explicit non-dry-run authorization (dispatch with dry_run=false)');
   }
   const expectedPlatforms = JSON.stringify(PLATFORMS);
   if (JSON.stringify(candidate.platforms) !== expectedPlatforms) {
@@ -177,11 +179,8 @@ export function verifyCandidate({ repo, manifestPath, artifactsDir, expectCommit
   const versionRaw = gitShow(repo, commit, 'VERSION');
   if (versionRaw === null) {
     errors.push(`no VERSION file at candidate commit ${commit}`);
-  } else {
-    const lines = versionRaw.replace(/\n$/, '').split('\n');
-    if (lines.length !== 1 || lines[0] !== version) {
-      errors.push(`VERSION at ${commit} is '${lines.join(' ')}', expected exactly '${version}'`);
-    }
+  } else if (versionRaw !== version && versionRaw !== `${version}\n`) {
+    errors.push(`VERSION at ${commit} is ${JSON.stringify(versionRaw)}, expected exactly one line containing '${version}'`);
   }
   const changelog = gitShow(repo, commit, 'CHANGELOG.md');
   if (changelog === null) {
@@ -436,8 +435,8 @@ function cyclonedx({ version, commit, platformLabel, components }) {
 
 // ── assemble ────────────────────────────────────────────────────────────────
 
-export function assembleRelease({ repo, manifestPath, artifactsDir, outputDir, expectCommit = '', expectVersion = '' }) {
-  const { candidate, platforms, changelog } = verifyCandidate({ repo, manifestPath, artifactsDir, expectCommit, expectVersion });
+export function assembleRelease({ repo, manifestPath, artifactsDir, outputDir, expectCommit = '', expectVersion = '', expectDryRun = false }) {
+  const { candidate, platforms, changelog } = verifyCandidate({ repo, manifestPath, artifactsDir, expectCommit, expectVersion, expectDryRun });
   const { version, commitSha: commit, tag, prerelease } = candidate;
   fs.mkdirSync(outputDir, { recursive: true });
 
@@ -528,7 +527,7 @@ export function assembleRelease({ repo, manifestPath, artifactsDir, outputDir, e
     mainSha: candidate.mainSha,
     candidateId: candidate.candidateId,
     prerelease: prerelease === true,
-    dryRun: false,
+    dryRun: candidate.dryRun,
     releaseName: expectedReleaseName,
     releaseBodySha256: sha256Buffer(Buffer.from(expectedReleaseBody, 'utf8')),
     upgradeBaselineCommit: candidate.upgradeBaselineCommit ?? null,
@@ -875,16 +874,18 @@ export async function publishRelease(opts) {
   });
   const { releaseManifest } = assembled;
   const warnings = [];
+  let immutability;
   try {
-    const repoInfo = await client.request('GET', `/repos/${slug}`);
-    if (repoInfo && repoInfo.immutable_releases === false) {
-      fail('repository immutable_releases is disabled; enable Settings > Releases > Enable release immutability before publishing (a mutable release would violate the immutable-release contract) — see muxlio-docs/release-candidate.md');
-    } else if (!repoInfo || typeof repoInfo.immutable_releases !== 'boolean') {
-      warnings.push('could not verify repository immutable_releases setting; ensure it is enabled in repository settings');
-    }
+    immutability = await client.request('GET', `/repos/${slug}/immutable-releases`);
   } catch (e) {
-    if (e instanceof PublishError) throw e;
-    warnings.push('could not read repository immutable_releases setting; ensure it is enabled in repository settings');
+    // The release token may lack Administration read permission.
+    if (e.status !== 403 && e.status !== 404) throw e;
+  }
+  if (immutability?.enabled === false) {
+    fail('repository immutable_releases is disabled. Enable release immutability in GitHub Settings before publishing. See muxlio-docs/release-candidate.md');
+  }
+  if (immutability?.enabled !== true) {
+    warnings.push('could not verify repository release immutability. Check Settings > Releases with a repository administrator');
   }
 
   const state = await fetchGhState(client, releaseManifest.tag);
@@ -966,7 +967,7 @@ export async function publishRelease(opts) {
 function usage() {
   return [
     'Usage:',
-    '  node scripts/release-publish.mjs assemble --repo DIR --manifest candidate.json --artifacts-dir DIR --output-dir DIR [--expect-commit SHA] [--expect-version VER]',
+    '  node scripts/release-publish.mjs assemble --repo DIR --manifest candidate.json --artifacts-dir DIR --output-dir DIR [--expect-commit SHA] [--expect-version VER] [--expect-dry-run true|false]',
     '  node scripts/release-publish.mjs plan --manifest release-manifest.json --assets-dir DIR --github-state state.json',
     '  node scripts/release-publish.mjs publish --repo DIR --manifest candidate.json --artifacts-dir DIR --output-dir DIR --repo-slug owner/repo [--api-base URL] [--expect-commit SHA] [--expect-version VER]',
   ].join('\n');
@@ -988,7 +989,9 @@ async function main(argv) {
     requireOpt(opts, 'manifest', 'candidate manifest path');
     requireOpt(opts, 'artifacts-dir', 'validated bundle directory');
     requireOpt(opts, 'output-dir', 'assembled release assets directory');
-    const result = assembleRelease(a);
+    const expectDryRun = opts['expect-dry-run'] ?? 'false';
+    if (expectDryRun !== 'true' && expectDryRun !== 'false') fail('--expect-dry-run must be true or false', 2);
+    const result = assembleRelease({ ...a, expectDryRun: expectDryRun === 'true' });
     console.log(JSON.stringify({
       ok: true, version: result.releaseManifest.version, tag: result.releaseManifest.tag,
       commitSha: result.releaseManifest.commitSha, prerelease: result.releaseManifest.prerelease,

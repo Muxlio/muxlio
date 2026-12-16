@@ -153,6 +153,12 @@ c_bad_version="$(git -C "$fixture" rev-parse HEAD)"
 expect_resolve_fail "invalid VERSION at candidate is rejected" "Invalid product VERSION" \
   --repo "$fixture" --ref "$c_bad_version" --dry-run true
 git -C "$fixture" update-ref refs/heads/main "$c_rc"
+printf '1.3.0-rc.1\n\n' > "$fixture/VERSION"
+git -C "$fixture" add VERSION
+git -C "$fixture" commit -q -m "VERSION with a trailing blank line"
+expect_resolve_fail "candidate with a trailing blank VERSION line is rejected" "VERSION .*must contain exactly one line" \
+  --repo "$fixture" --ref main --dry-run true
+git -C "$fixture" update-ref refs/heads/main "$c_rc"
 
 # ── Resolution: tag conflicts and same-candidate retries ─────────────────────
 

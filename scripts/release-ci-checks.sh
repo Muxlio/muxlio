@@ -53,6 +53,7 @@ cmd_typescript() {
   npm_ci
   (cd "$repo" && npm run test:release-version)
   (cd "$repo" && npm run test:release-candidate)
+  (cd "$repo" && npm run test:release-publish)
   (cd "$repo" && npm run build)
   (cd "$repo" && npm run test)
   # Synthetic archive suites (no MUXLIO_PACKAGE_* env): they validate the

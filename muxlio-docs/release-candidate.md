@@ -69,8 +69,8 @@ Inputs:
 
 2. **TypeScript and Go checks** — re-run the CI command sequences at the
    exact pinned SHA via `scripts/release-ci-checks.sh` (`typescript`:
-   dependency install, release-version and release-candidate fixture
-   tests, workspace build/test, packaging and release-acceptance
+   dependency install, release-version, release-candidate, and release-publication
+   fixture tests, workspace build/test, packaging and release-acceptance
    synthetic suites, UI tests; `go`: TypeScript build plus the adapters
    and core Go suites). The scripts fail if the checkout HEAD is not the
    pinned candidate, so no unrelated passing `main` run is relied on.
@@ -117,8 +117,9 @@ Inputs:
    manifest, and matching `.sha256` sidecar per platform, each
    per-platform manifest naming the candidate version and commit, and no
    unexpected archives. A missing platform, a checksum mismatch, or any
-   earlier failed check blocks this job and therefore publication. On
-   success it uploads the final bundle as
+   earlier failed check blocks this job and therefore publication. A dry run
+   also assembles the release assets locally, including checksums and SBOMs,
+   using the same assembly code as publication. On success it uploads the final bundle as
    `muxlio-release-candidate-<version>-<full-sha>`, containing the
    candidate manifest, the four archives with manifests and checksums,
    and the acceptance/upgrade reports.
@@ -226,10 +227,11 @@ SemVer prereleases are marked prerelease and explicitly do not become
 `latest`.
 
 Enable repository immutable releases in **Settings → Releases →
-Enable release immutability**. The publisher refuses to publish when the
-repository setting is reported disabled, and warns when it cannot verify
-the setting. The setting protects published releases; the publisher also
-refuses to edit published assets itself.
+Enable release immutability**. A repository administrator can verify the
+setting with `gh api repos/Muxlio/muxlio/immutable-releases --jq .enabled`.
+The publisher stops if GitHub reports that the setting is disabled. It warns
+if the workflow token lacks the Administration read permission needed to
+verify it. The setting protects published tags and assets from changes.
 
 Checksums establish **integrity**: they show that downloaded bytes match the
 recorded bytes. They do not prove who built the bytes. Verify authenticity

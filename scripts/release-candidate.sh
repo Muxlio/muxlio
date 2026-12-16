@@ -124,20 +124,10 @@ cmd_resolve() {
 
   # Version and changelog are read from the candidate commit itself, not
   # from the dispatch checkout, so a moved branch cannot change identity.
-  local version_raw
-  version_raw="$(git -C "$repo" show "$commit:VERSION" 2>/dev/null)" \
+  git -C "$repo" cat-file -e "$commit:VERSION" 2>/dev/null \
     || { echo "No VERSION file at candidate commit $commit" >&2; exit 1; }
-  local version="${version_raw%%$'\n'*}"
-  # `git show` output must be exactly one bare SemVer line.
-  if [[ "$version_raw" != "$version" && "$version_raw" != "$version"$'\n'* ]] \
-      || [[ "$(printf '%s' "$version_raw" | wc -l | tr -d ' ')" != "0" && -n "$(printf '%s\n' "$version_raw" | tail -n +2)" ]]; then
-    echo "VERSION at $commit must contain exactly one line" >&2
-    exit 1
-  fi
-  if ! validate_product_version "$version"; then
-    echo "Invalid product VERSION at candidate commit $commit: $version" >&2
-    exit 1
-  fi
+  local version
+  version="$(git -C "$repo" show "$commit:VERSION" | read_product_version_line "VERSION at candidate commit $commit")" || exit 1
 
   local changelog
   changelog="$(git -C "$repo" show "$commit:CHANGELOG.md" 2>/dev/null)" \

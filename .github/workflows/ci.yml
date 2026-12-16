@@ -49,6 +49,9 @@ jobs:
       - name: Test release candidate pipeline fixtures
         run: npm run test:release-candidate
 
+      - name: Test release publication fixtures
+        run: npm run test:release-publish
+
       - name: Build all workspaces
         run: npm run build
 
