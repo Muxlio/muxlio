@@ -63,6 +63,7 @@ jobs:
       - name: Update the formula from the published release
         id: formula
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           MUXLIO_HOMEBREW_FROM_RELEASE: "1"
         run: |
           bash scripts/release-formula.sh "${{ steps.version.outputs.version }}"

@@ -142,6 +142,8 @@ fi
 grep -Fq 'already-published' "$repo/scripts/release-formula.sh" || fail "release-formula.sh must describe an already-published release"
 grep -Fq 'HOMEBREW_FORMULA_TOKEN' "$repo/.github/workflows/homebrew-formula.yml" || fail "formula workflow must require a dedicated token"
 grep -Fq 'contents: read' "$repo/.github/workflows/homebrew-formula.yml" || fail "formula workflow must keep GITHUB_TOKEN read-only"
+grep -A6 'name: Update the formula from the published release' "$repo/.github/workflows/homebrew-formula.yml" \
+  | grep -Fq 'GITHUB_TOKEN: ${{ github.token }}' || fail "formula workflow must authenticate the release metadata lookup"
 if grep -q 'pull_request_target' "$repo/.github/workflows/homebrew-formula.yml"; then
   fail "formula workflow must not use pull_request_target"
 fi

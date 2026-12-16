@@ -67,9 +67,10 @@ else
   # The tag and release must already exist. Never create, move, or push one here.
   curl_args=(--fail --location --silent --show-error --retry 3 --retry-delay 2)
   curl_args+=(-H "User-Agent: muxlio-homebrew-formula" -H "Accept: application/vnd.github+json")
+  api_curl_args=("${curl_args[@]}")
   token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
   if [[ -n "$token" ]]; then
-    curl_args+=(-H "Authorization: Bearer ${token}")
+    api_curl_args+=(-H "Authorization: Bearer ${token}")
   fi
   if ! curl "${curl_args[@]}" \
     "https://github.com/Muxlio/muxlio/releases/download/${tag}/release-manifest.json" \
@@ -84,7 +85,7 @@ else
     echo "Could not download the published ${tag} checksums.txt." >&2
     exit 1
   fi
-  if ! curl "${curl_args[@]}" \
+  if ! curl "${api_curl_args[@]}" \
     "https://api.github.com/repos/Muxlio/muxlio/releases/tags/${tag}" \
     --output "$release_json"; then
     echo "Could not read the published ${tag} GitHub release." >&2
